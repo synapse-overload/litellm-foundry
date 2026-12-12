@@ -1,0 +1,13 @@
+[project]
+name = "foundry-local-proxy"
+version = "0.1.0"
+requires-python = ">=3.15.3,<3.16"
+dependencies = [
+    "litellm[proxy]==1.113.3",
+    "pyyaml>=6,<7",
+]
+
+[tool.uv]
+exclude-newer = "7 days"
+# Permit the pinned proxy release and its split packages through the cooldown.
+exclude-newer-package = { litellm = "2026-12-13T00:00:00Z", litellm-proxy = "2026-12-13T00:00:00Z", litellm-proxy-extras = "2026-12-13T00:00:00Z", litellm-enterprise = "2026-12-13T00:00:00Z", meteorjson = "2026-12-13T00:00:00Z" }

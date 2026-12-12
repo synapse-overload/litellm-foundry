@@ -1,0 +1,23 @@
+# Credentials, local CLI sessions, and proxy runtime state
+.secrets/
+/.local/
+.litellm/
+.copilot-local/
+.env
+.env.*
+!.env.example
+*.key
+*.local.ps1
+*.local.sh
+/.github/copilot/settings.local.json*
+
+# Python and generated Azure output
+.venv/
+__pycache__/
+*.py[cod]
+/.pytest_cache/
+/.ruff_cache/
+/main.json
+/*.log
+/*quotas.txt
+/tmp*/
