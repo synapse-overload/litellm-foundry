@@ -1,5 +1,6 @@
 """Private, same-volume atomic UTF-8 file publication."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sys
@@ -43,3 +44,26 @@ def atomic_write(path: Path, text: str, *, replace: bool = True) -> None:
             os.replace(source, path)
         else:
             os.link(source, path)
+
+
+@contextmanager
+def exclusive_lock(path):
+    """Serialize local writers; the OS releases the lock even if the process dies."""
+    _reject_links(path)
+    if not path.exists():
+        try:
+            atomic_write(path, "0", replace=False)
+        except FileExistsError:
+            pass
+    _reject_links(path)
+    with path.open("r+b") as stream:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise BlockingIOError(f"Another operation holds {path.name}.") from error
+        yield

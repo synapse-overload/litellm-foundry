@@ -1,4 +1,5 @@
 import contextlib
+from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 import json
 import os
@@ -8,7 +9,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import proxy
+import yaml
+
+from scripts import foundry_deployments, proxy
+
+
+def deployment(name, *, model="gpt-test", capabilities=None, rules=None, model_format="OpenAI"):
+    return {"name": name, "properties": {"provisioningState": "Succeeded",
+            "model": {"name": model, "format": model_format},
+            "capabilities": {"responses": True} if capabilities is None else capabilities,
+            "rateLimits": rules}}
 
 
 class ProxyTests(unittest.TestCase):
@@ -19,24 +29,40 @@ class ProxyTests(unittest.TestCase):
         self.key = self.directory / "space & O'Brien %x%!" / "proxy.key"
         self.enterContext(patch.object(proxy, "PROXY_KEY", self.key))
         self.enterContext(patch.object(proxy, "SECRETS", self.directory))
+        self.enterContext(patch.object(proxy, "ROOT", self.directory))
         self.enterContext(contextlib.redirect_stdout(StringIO()))
+        self.stderr = self.enterContext(contextlib.redirect_stderr(StringIO()))
+        self.enterContext(patch.dict(os.environ, clear=False))
+        os.environ.pop(proxy.BASE_VAR, None)
+        os.environ.pop(proxy.KEY_VAR, None)
+
+    def seed_catalog(self, *items, endpoint="https://test.example/openai/v1"):
+        credentials = self.directory / "foundry.json"
+        credentials.write_text(json.dumps({"endpoint": endpoint, "api_key": "test"}), encoding="utf-8")
+        foundry_deployments.save_snapshot(self.directory, endpoint, "account",
+                                          foundry_deployments.normalize_deployments(list(items)))
+        return credentials
 
     def test_register_preserves_other_providers_and_is_repeatable(self):
+        self.seed_catalog(deployment("astra"), deployment("new-route"))
         path = self.directory / "providers.json"
         unrelated = {"provider": "another", "id": "astra", "name": "My Astra"}
-        path.write_text(json.dumps({"models": [unrelated], "metadata": {"keep": True}}))
+        existing = {"provider": "litellm", "id": "astra", "wireModel": "astra",
+                    "modelId": "gpt-test", "name": "gpt-test (Foundry)"}
+        path.write_text(json.dumps({"models": [unrelated, existing], "metadata": {"keep": True}}))
         proxy.configure(path, 4011)
         registered = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(registered["metadata"], {"keep": True})
-        self.assertEqual(registered["models"][0], unrelated)
+        self.assertEqual(registered["models"][:2], [unrelated, existing])
         self.assertEqual(registered["providers"][0]["baseUrl"], "http://127.0.0.1:4011/v1")
-        self.assertEqual({m["wireModel"] for m in registered["models"][1:]},
-                         {"astra", "sol", "terra", "luna"})
+        self.assertEqual(registered["models"][2]["wireModel"], "new-route")
+        self.assertIn("new-route", registered["models"][2]["name"])
         self.assertFalse(self.key.exists())
         with patch.object(proxy, "atomic_write", side_effect=AssertionError("unnecessary write")):
             proxy.configure(path, 4011)
 
     def test_provider_conflict_and_invalid_json_leave_original_untouched(self):
+        self.seed_catalog(deployment("astra"))
         for original in ('{"providers":[{"name":"litellm","baseUrl":"elsewhere"}]}',
                          '{"models":[{"id":"astra","provider":"litellm","wireModel":"other"}]}',
                          '{', 'null'):
@@ -83,6 +109,7 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.key.read_text(), "unexpected")
 
     def test_check_rejects_missing_models_and_non_catalog_responses(self):
+        self.seed_catalog(deployment("astra"))
         token = proxy.proxy_key(self.key, create=True)
         for payload, error in ((b'{"data":[{"id":"terra"}]}', "Missing proxy models"),
                                (b'{"data":null}', "invalid /v1/models")):
@@ -95,7 +122,90 @@ class ProxyTests(unittest.TestCase):
                 connect.return_value.request.assert_called_once_with(
                     "GET", "/v1/models", headers={"Authorization": f"Bearer {token}"})
 
+    def test_bare_proxy_command_starts_with_default_settings(self):
+        with patch.object(proxy, "start", return_value=17) as start:
+            self.assertEqual(proxy.main([]), 17)
+        start.assert_called_once_with(4000, None, None)
+
+    def test_managed_launch_uses_isolated_state_checks_proxy_and_cleans_up(self):
+        credentials = self.seed_catalog(deployment("astra"))
+        home = self.directory / "isolated home"
+        os.environ.update(COPILOT_HOME=str(self.directory / "other"), COPILOT_PROVIDERS_CONFIG="unrelated.json",
+                          COPILOT_OFFLINE="true", COPILOT_PROVIDER_BASE_URL="https://unrelated.example",
+                          AZURE_API_KEY="do-not-forward")
+        events = []
+
+        def ready(process, port, token, models):
+            self.assertEqual(port, 4011)
+            self.assertEqual(token, spawn.call_args.kwargs["env"]["LITELLM_MASTER_KEY"])
+            self.assertEqual(set(models), {"astra"})
+            events.append("ready")
+
+        def copilot(command, env, check):
+            self.assertEqual(command, ["copilot-path", "--model", "litellm/astra"])
+            self.assertEqual(env["COPILOT_HOME"], str(home))
+            self.assertNotIn("COPILOT_OFFLINE", env)
+            self.assertNotIn("COPILOT_PROVIDER_BASE_URL", env)
+            self.assertNotIn("AZURE_API_KEY", env)
+            doc = json.loads(Path(env["COPILOT_PROVIDERS_CONFIG"]).read_bytes())
+            self.assertEqual(doc["providers"][0]["baseUrl"], "http://127.0.0.1:4011/v1")
+            self.assertEqual([model["id"] for model in doc["models"]], ["astra"])
+            self.assertFalse(self.key.exists())
+            events.append("copilot")
+            return subprocess.CompletedProcess(command, 17)
+
+        with (patch.object(proxy.shutil, "which", return_value="copilot-path"),
+              patch.object(proxy, "launch_port", return_value=4011),
+              patch.object(proxy.subprocess, "Popen") as spawn,
+              patch.object(proxy, "wait_for_proxy", side_effect=ready),
+              patch.object(proxy.subprocess, "run", side_effect=copilot),
+              patch.object(proxy, "stop_proxy", side_effect=lambda _: events.append("stop")) as stop):
+            result = proxy.main(["launch", "--home", str(home), "--credentials", str(credentials),
+                                 "--", "--model", "litellm/astra"])
+            stop.assert_called_once_with(spawn.return_value)
+        self.assertEqual(result, 17)
+        self.assertEqual(events, ["ready", "copilot", "stop"])
+        self.assertEqual(list(home.iterdir()), [])
+        self.assertEqual(os.environ["COPILOT_PROVIDERS_CONFIG"], "unrelated.json")
+
+    @unittest.skipUnless(os.name == "nt", "Windows npm launcher")
+    def test_managed_launch_uses_npm_loader_without_shell(self):
+        self.seed_catalog(deployment("astra"))
+        bin_dir = self.directory / "npm bin"
+        loader = bin_dir / "node_modules" / "@github" / "copilot" / "npm-loader.js"
+        loader.parent.mkdir(parents=True)
+        loader.touch()
+        (bin_dir / "copilot.cmd").touch()
+        node = bin_dir / "node.exe"
+        node.touch()
+        args = ["--prompt", "A & B | %PATH%"]
+        with (patch.dict(os.environ, {"PATH": str(bin_dir)}),
+              patch.object(proxy, "launch_port", return_value=4011),
+              patch.object(proxy.subprocess, "Popen"),
+              patch.object(proxy, "wait_for_proxy"),
+              patch.object(proxy.subprocess, "run") as run,
+              patch.object(proxy, "stop_proxy")):
+            run.return_value.returncode = 17
+            self.assertEqual(proxy.launch(self.directory / "isolated", 0, None, args), 17)
+        self.assertEqual(run.call_args.args[0], [str(node), str(loader), *args])
+        self.assertFalse(run.call_args.kwargs.get("shell", False))
+
+    def test_managed_launch_failure_never_starts_copilot_and_stops_its_proxy(self):
+        self.seed_catalog(deployment("astra"))
+        home = self.directory / "isolated"
+        with (patch.object(proxy.shutil, "which", return_value="copilot-path"),
+              patch.object(proxy, "launch_port", return_value=4011),
+              patch.object(proxy.subprocess, "Popen") as spawn,
+              patch.object(proxy, "wait_for_proxy", side_effect=ValueError("not ready")),
+              patch.object(proxy.subprocess, "run") as run,
+              patch.object(proxy, "stop_proxy") as stop):
+            self.assertEqual(proxy.main(["launch", "--home", str(home)]), 1)
+            run.assert_not_called()
+            stop.assert_called_once_with(spawn.return_value)
+        self.assertEqual(list(home.iterdir()), [])
+
     def test_start_passes_secrets_only_to_child_and_binds_loopback(self):
+        self.seed_catalog(deployment("test-route"))
         with (patch.dict(os.environ, {proxy.BASE_VAR: "https://test.example",
                                       proxy.KEY_VAR: "fake-upstream"}, clear=True),
               patch.object(proxy.shutil, "which", return_value="litellm"),
@@ -108,3 +218,115 @@ class ProxyTests(unittest.TestCase):
         self.assertNotIn("fake-upstream", args[0])
         self.assertEqual(kwargs["env"]["AZURE_API_KEY"], "fake-upstream")
         self.assertEqual(kwargs["env"]["LITELLM_MASTER_KEY"], proxy.proxy_key(self.key))
+
+    def test_synced_proxy_uses_matching_azure_limits_and_omits_missing_routes(self):
+        endpoint = "https://test.example/openai/v1"
+        tracked = yaml.safe_load(proxy.POLICY.read_text(encoding="utf-8"))
+        tracked["foundry_sync"] = {"local_caps": {"ASTRA": {"tpm": 80000}}}
+        path = self.directory / "policy.yaml"
+        path.write_text(yaml.safe_dump(tracked), encoding="utf-8")
+        paused = deployment("paused-route")
+        paused["properties"]["deploymentState"] = "Paused"
+        credentials = self.seed_catalog(
+            paused,
+            deployment("astra", model="updated-astra", rules=[
+                {"key": "token", "count": 123000.0, "renewalPeriod": 60.0},
+                {"key": "request", "count": 5.0, "renewalPeriod": 10.0},
+                {"key": "request", "count": 10.0, "renewalPeriod": 60.0,
+                 "matchPatterns": [{"path": "embeddings"}]},
+                {"key": "unrecognized", "count": 9, "renewalPeriod": 60}]),
+            deployment("Second-Astra", model="updated-astra", capabilities={"responses": "true"}),
+            deployment("embeddings", capabilities={"embeddings": "true"}),
+            deployment("third-party", model="vendor/model", model_format="Other"),
+            {"name": "terra", "properties": {"provisioningState": "Failed"}},
+        )
+        snapshot_path = foundry_deployments.snapshot_path(self.directory, endpoint)
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        snapshot["synced_at"] = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+        def launch(args, **kwargs):
+            generated = Path(args[2])
+            conf = yaml.safe_load(generated.read_text(encoding="utf-8"))
+            self.assertEqual(conf["router_settings"], tracked["router_settings"])
+            self.assertEqual(conf["litellm_settings"], tracked["litellm_settings"])
+            self.assertNotIn("foundry_sync", conf)
+            self.assertEqual([entry["model_name"] for entry in conf["model_list"]], ["astra", "Second-Astra"])
+            astra, second = conf["model_list"]
+            self.assertEqual(astra["model_info"]["base_model"], "azure/updated-astra")
+            self.assertEqual(astra["litellm_params"]["tpm"], 80000)
+            self.assertNotIn("rpm", astra["litellm_params"])
+            self.assertEqual(second["litellm_params"]["model"], "azure/Second-Astra")
+            self.assertNotIn("tpm", second["litellm_params"])
+            return subprocess.CompletedProcess(args, 0)
+
+        with (patch.object(proxy, "POLICY", path),
+              patch.object(proxy.shutil, "which", return_value="litellm"),
+              patch.object(proxy.subprocess, "run", side_effect=launch) as run):
+            self.assertEqual(proxy.start(4000, credentials), 0)
+            self.assertFalse(Path(run.call_args.args[0][2]).exists())
+            providers = self.directory / "providers.json"
+            proxy.configure(providers, 4000, credentials)
+            self.assertEqual([model["id"] for model in json.loads(providers.read_bytes())["models"]],
+                             ["astra", "Second-Astra"])
+            with patch.object(proxy, "HTTPConnection") as connect:
+                reply = BytesIO(b'{"data":[{"id":"astra"},{"id":"Second-Astra"},{"id":"luna"}]}')
+                reply.status = 200
+                connect.return_value.getresponse.return_value = reply
+                with self.assertRaisesRegex(ValueError, "Unexpected proxy models: luna"):
+                    proxy.check(4000, credentials=credentials)
+        for note in ("older than 24 hours", "Omitting embeddings", "Omitting third-party",
+                     "Omitting terra", "Omitting paused-route: Azure deployment is paused", "no usable Azure RPM"):
+            self.assertIn(note, self.stderr.getvalue())
+
+    def test_proxy_uses_same_snapshot_for_explicit_default_https_port(self):
+        endpoint = "https://test.example/openai/v1"
+        self.seed_catalog(deployment("astra"), endpoint=endpoint)
+        for override in ("https://TEST.example:443", "https://test.example:443/openai/v1/"):
+            with self.subTest(endpoint=override), patch.dict(os.environ, {proxy.BASE_VAR: override,
+                                                                          proxy.KEY_VAR: "test"}):
+                self.assertEqual(proxy.azure_credentials()[0], endpoint)
+                self.assertEqual(proxy.catalog(), {"astra": "gpt-test"})
+                self.assertEqual(foundry_deployments.snapshot_path(self.directory, override),
+                                 foundry_deployments.snapshot_path(self.directory, endpoint))
+        with patch.dict(os.environ, {proxy.BASE_VAR: "https://test.example:8443", proxy.KEY_VAR: "test"}):
+            with self.assertRaisesRegex(ValueError, "No deployment snapshot for this endpoint"):
+                proxy.catalog()
+
+    def test_proxy_does_not_apply_another_endpoints_snapshot(self):
+        endpoint = "https://test.example/openai/v1"
+        self.seed_catalog(deployment("astra"), endpoint=endpoint)
+        other = foundry_deployments.snapshot_path(self.directory, "https://other.example/openai/v1")
+        with patch.dict(os.environ, {proxy.BASE_VAR: "https://other.example", proxy.KEY_VAR: "test"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "No deployment snapshot for this endpoint"):
+                proxy.catalog()
+            other.write_bytes(foundry_deployments.snapshot_path(self.directory, endpoint).read_bytes())
+            with self.assertRaisesRegex(ValueError, "mismatched deployment snapshot"):
+                proxy.catalog()
+
+    def test_old_partial_or_empty_snapshot_does_not_resurrect_static_routes(self):
+        self.seed_catalog()
+        with self.assertRaisesRegex(ValueError, "No healthy Azure OpenAI Responses deployments"):
+            proxy.catalog()
+        path = foundry_deployments.snapshot_path(self.directory, "https://test.example/openai/v1")
+        snapshot = json.loads(path.read_bytes())
+        for schema in (1, 2):
+            with self.subTest(schema=schema):
+                snapshot["schema"] = schema
+                path.write_text(json.dumps(snapshot), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "rerun .*sync-deployments"):
+                    proxy.catalog()
+
+    def test_existing_session_key_is_read_only_and_does_not_create_a_new_key(self):
+        self.seed_catalog(deployment("astra"))
+        path = self.directory / "master.key"
+        old_key = "sk-" + "ab" * 24
+        with (patch.object(proxy.shutil, "which", return_value="litellm"),
+              patch.object(proxy.subprocess, "run") as run):
+            with self.assertRaises(FileNotFoundError):
+                proxy.start(4000, None, path)
+            run.assert_not_called()
+            path.write_text(old_key)
+            proxy.start(4000, None, path)
+            self.assertEqual(run.call_args.kwargs["env"]["LITELLM_MASTER_KEY"], old_key)
+            self.assertFalse(self.key.exists())

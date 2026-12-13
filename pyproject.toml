@@ -7,6 +7,19 @@ dependencies = [
     "pyyaml>=6,<7",
 ]
 
+[project.scripts]
+proxy = "scripts.proxy:main"
+foundry = "scripts.foundry:main"
+test = "scripts.test_runner:main"
+
+[build-system]
+requires = ["uv_build>=0.13.0,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "scripts"
+module-root = ""
+
 [tool.uv]
 exclude-newer = "7 days"
 # Permit the pinned proxy release and its split packages through the cooldown.

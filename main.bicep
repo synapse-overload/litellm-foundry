@@ -8,22 +8,26 @@ param foundryName string
 @description('The one IPv4 public egress IP permitted to call the Foundry endpoint, for example 203.0.113.10.')
 param allowedPublicIp string
 
-@description('Azure region with available capacity for all requested Global Standard deployments.')
+@description('Azure region for the account and any requested model deployments.')
 param location string = resourceGroup().location
 
-@description('Tokens per minute (in thousands) allocated to each Global Standard model deployment. Capacity availability is region/subscription dependent.')
-@minValue(1)
-param modelCapacity int = 10
+@description('Fixed Global Standard capacity for all models. Zero leaves models undeployed unless overridden in modelCapacities.')
+@minValue(0)
+param modelCapacity int = 0
+
+@description('Global Standard capacity overrides keyed by deployment alias. Zero leaves that model undeployed.')
+param modelCapacities object = {}
 
 @description('A short label used in resource tags.')
 param environment string = 'dev'
 
-var deploymentNames = {
-  luna: 'luna'
-  astra: 'astra'
-  sol: 'sol'
-  terra: 'terra'
-}
+var models = loadJsonContent('foundry-models.json')
+var requestedModels = filter(map(models, model => {
+  alias: model.alias
+  name: model.name
+  version: model.version
+  capacity: modelCapacities[?model.alias] ?? modelCapacity
+}), model => model.capacity > 0)
 
 var allowedPublicIpCidr = '${allowedPublicIp}/32'
 
@@ -62,82 +66,24 @@ resource foundry 'Microsoft.CognitiveServices/accounts@2025-06-01' = {
   }
 }
 
-resource luna 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
+// Serialize writes to child deployments on the same account.
+@batchSize(1)
+resource deployments 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = [for model in requestedModels: {
   parent: foundry
-  name: deploymentNames.luna
+  name: model.alias
   sku: {
     name: 'GlobalStandard'
-    capacity: modelCapacity
+    capacity: model.capacity
   }
   properties: {
     model: {
       format: 'OpenAI'
-      name: 'gpt-6-luna'
-      version: '2026-09-22'
+      name: model.name
+      version: model.version
     }
     raiPolicyName: 'Microsoft.DefaultV2'
   }
-}
-
-resource astra 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
-  parent: foundry
-  name: deploymentNames.astra
-  dependsOn: [
-    luna
-  ]
-  sku: {
-    name: 'GlobalStandard'
-    capacity: modelCapacity
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-6.2-astra'
-      version: '2026-11-17'
-    }
-    raiPolicyName: 'Microsoft.DefaultV2'
-  }
-}
-
-resource sol 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
-  parent: foundry
-  name: deploymentNames.sol
-  dependsOn: [
-    astra
-  ]
-  sku: {
-    name: 'GlobalStandard'
-    capacity: modelCapacity
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-6.2-sol'
-      version: '2026-11-17'
-    }
-    raiPolicyName: 'Microsoft.DefaultV2'
-  }
-}
-
-resource terra 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
-  parent: foundry
-  name: deploymentNames.terra
-  dependsOn: [
-    sol
-  ]
-  sku: {
-    name: 'GlobalStandard'
-    capacity: modelCapacity
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-6.1-terra'
-      version: '2026-10-26'
-    }
-    raiPolicyName: 'Microsoft.DefaultV2'
-  }
-}
+}]
 
 // This subnet/NSG is deliberately isolated from Foundry. It is ready for a
 // future private client or VPN design, but it does not secure the PaaS public
@@ -209,5 +155,5 @@ resource clientVnet 'Microsoft.Network/virtualNetworks@2025-01-01' = {
 output foundryResourceName string = foundry.name
 output openAiV1BaseUrl string = 'https://${foundry.name}.openai.azure.com/openai/v1'
 output allowedPublicIp string = allowedPublicIp
-output deploymentNames object = deploymentNames
+output deploymentNames object = toObject(requestedModels, model => model.alias, model => model.alias)
 output nsgResourceId string = clientNsg.id

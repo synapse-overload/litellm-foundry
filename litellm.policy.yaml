@@ -1,0 +1,21 @@
+# This is local proxy policy, not a deployment catalog. The proxy generates
+# litellm.yaml at startup from this file and the matching Azure snapshot.
+# Optional lower limits, keyed by Azure deployment name:
+# foundry_sync:
+#   local_caps:
+#     my-deployment: {tpm: 80000, rpm: 80}
+
+router_settings:
+  enable_pre_call_checks: true
+  optional_pre_call_checks: [enforce_model_rate_limits]
+  num_retries: 2
+  retry_policy:
+    RateLimitErrorRetries: 0
+
+litellm_settings:
+  callbacks: [scripts.foundry_backoff.handler]
+  drop_params: true
+  turn_off_message_logging: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

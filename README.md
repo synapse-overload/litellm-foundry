@@ -1,11 +1,76 @@
 # Azure Foundry models in GitHub Copilot CLI
 
 Use one Copilot login and one `/model` picker. GitHub-hosted models use your
-Copilot plan; `litellm/astra`, `litellm/sol`, `litellm/terra`, and `litellm/luna`
-use your Azure deployments through an authenticated loopback proxy. Selecting
-a Foundry model does not change your default model or subscription.
+Copilot plan; routes such as `litellm/astra` and `litellm/terra` use your Azure
+deployments through an authenticated loopback proxy. A synced proxy only serves
+routes whose deployments are available. Selecting a Foundry model does not
+change your default model or subscription.
 
-## Use an existing deployment
+## Bootstrap a fresh subscription
+
+From the checkout root, install Azure CLI with Bicep, [uv](https://docs.astral.sh/uv/)
+(0.13.15+), and GitHub Copilot CLI (tested with 1.0.125). Sign in to Azure CLI and
+replace the placeholders below. Register the resource providers once if they are
+not already registered; this needs subscription-level permission.
+
+```sh
+az login
+az provider register --namespace Microsoft.CognitiveServices --subscription SUB --wait
+az provider register --namespace Microsoft.Network --subscription SUB --wait
+uv sync --locked
+uv run foundry deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral
+```
+
+The default deploys **no models**. It creates an `AIServices` account whose public
+endpoint only allows the supplied public IPv4 (`--public-ip IP`, or detected via
+ipify). The separate VNet/NSG does not protect the account endpoint. Use a globally
+unique account name. The equivalent account-only deployment using Azure CLI directly:
+
+```sh
+az group create --subscription SUB --name RG --location francecentral
+az bicep build --file main.bicep --stdout
+az deployment group create --subscription SUB --resource-group RG --mode Incremental --template-file main.bicep --parameters foundryName=ACCOUNT allowedPublicIp=IP location=francecentral
+```
+
+To include models on that run, add `--max-quota` to `uv run foundry deploy`. It
+checks the exact four pinned `GlobalStandard` model versions in
+[`foundry-models.json`](foundry-models.json), unallocated subscription quota,
+regional capacity, and SKU constraints before any Azure writes. If any model
+cannot be deployed or an alias already exists, it stops rather than skipping or
+resizing it. Azure can still reject a deployment if availability changes after
+preflight; ARM deployments are not atomic. For an explicitly chosen fixed capacity,
+use `--capacity N` instead. With direct Bicep, set `modelCapacity=N` for a fixed
+capacity or supply the per-alias `modelCapacities` object in a parameters file.
+Account-only deployments in incremental mode leave existing models in place.
+
+Once the account has at least one healthy Azure OpenAI deployment with Responses
+API support, select it, then sync its catalog and launch Copilot:
+
+```sh
+uv run foundry target --subscription SUB --resource-group RG --name ACCOUNT
+uv run foundry sync-deployments
+uv run proxy launch
+```
+
+To generate a standalone **key-free** LiteLLM YAML file instead of only syncing,
+use `render-config` in place of `sync-deployments` (create `.local` first if
+needed). It syncs the snapshot too; warnings and progress go to stderr. The file
+references `FOUNDRY_BASE_URL`, `AZURE_API_KEY`, and `LITELLM_MASTER_KEY` rather than
+embedding their values. The launcher does not need this export.
+
+```sh
+uv run foundry render-config --subscription SUB --resource-group RG --name ACCOUNT > .local/litellm.yaml
+```
+
+`proxy launch` creates `.copilot-local` (or `--home PATH`), sets `COPILOT_HOME`
+for the Copilot child, and uses a temporary provider file, proxy key, and loopback
+port. It checks the model list without inference before starting Copilot, then
+stops only its own proxy and removes its temporary files when Copilot exits.
+An isolated home may prompt for GitHub sign-in. On Windows, the launcher supports
+both native Copilot CLI and standard npm installations. To pass CLI options, use
+`uv run proxy launch -- --model litellm/astra`.
+
+## Use an existing deployment with your regular Copilot home
 
 Run these commands from the checkout root on Windows or Linux. Install
 [uv](https://docs.astral.sh/uv/) (0.13.15 or newer) and GitHub Copilot CLI
@@ -17,21 +82,29 @@ between operating systems.
 
 ```text
 uv sync --locked
-uv run --locked python -m scripts.proxy configure
-uv run --locked python -m scripts.proxy start
+uv run foundry sync-deployments
+uv run proxy configure
+uv run proxy
 ```
 
-`configure` adds the four models to your normal `~/.copilot/providers.json`
-without writing any keys there. It preserves unrelated providers, models, and
-settings, does nothing on a repeat run, and refuses conflicting entries. Don't
-edit the provider list concurrently. It does not sign in, deploy anything,
-change defaults, or rewrite an active session.
+The first sync needs an Azure CLI login and a [selected account](#optional-azure-operations)
+(or explicit target flags for legacy credentials). The proxy works offline for
+configuration and startup once it has a snapshot for the upstream endpoint.
 
-`start` stays in the foreground. In a **second terminal**, optionally check the
-local model list without making a billable inference request, then launch Copilot:
+`configure` adds the available proxy models to your normal
+`~/.copilot/providers.json` without writing any keys there. It preserves existing
+entries, does nothing on a repeat run, and refuses conflicting entries. If a
+sync retires a model or changes its underlying model ID, remove just the affected
+`litellm` model entry and rerun `configure`; it will not prune or replace it for
+an existing session. Don't edit the provider list concurrently. It does not
+sign in, deploy anything, change defaults, or rewrite an active session.
+
+`uv run proxy` is shorthand for `uv run proxy start` and stays in the foreground.
+In a **second terminal**, optionally check the local model list without making
+a billable inference request, then launch Copilot:
 
 ```text
-uv run --locked python -m scripts.proxy check
+uv run proxy check
 copilot
 ```
 
@@ -44,6 +117,49 @@ Foundry models do. Stop your proxy with Ctrl+C.
 on **all three** `proxy` subcommands (`configure`, `start`, and `check`). The
 default is `127.0.0.1:4000`.
 
+**Reusing an existing local key:** `start --existing-proxy-key FILE` serves with
+the key that an already-open session's provider reads, without creating or
+replacing it. `check` accepts the same option. Do **not** rerun `configure` or
+replace the key while that session is open.
+
+### How 429 retries work
+
+Copilot retries the Responses request. LiteLLM does **not** also retry an
+Azure `RateLimitError`; its two router retries remain available for other
+retryable failures. Stock LiteLLM 1.113.3 relays Azure's millisecond hint on
+this error path as `llm_provider-retry-after-ms`, not `retry-after-ms`.
+Its router's native retry-delay parser reads `Retry-After`, not that
+millisecond hint.
+
+The [proxy callback](scripts/foundry_backoff.py) sends both `retry-after-ms`
+and standard `Retry-After` (seconds, rounded up) on 429s. It uses the longest
+valid provider hint, router cooldown, or **31-second floor**, plus up to one
+second of jitter. A short, missing, or malformed hint therefore cannot burn
+two retries in the same 60-second window: the earliest retry times are
+**31 and 62 seconds** after the first 429. A longer hint is never shortened.
+During cooldown, the local proxy returns 429 immediately with the remaining
+wait in both headers. It neither queues the request nor sends it upstream, and
+early retries do not extend the cooldown. Other deployments remain available.
+
+Copilot CLI 1.0.125 does not document a BYOK retry-count or delay setting.
+An offline loopback test of that build retried with either unprefixed header;
+through the configured proxy it recovered from two synthetic 429s after
+71 seconds. This did not require a live Azure throttle.
+
+**Azure API versions:** the pinned adapter sends
+`/openai/v1/responses?api-version=preview` for this catalog.
+[Microsoft's API lifecycle](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle)
+also documents versionless v1 GA and the introduction of Responses in
+`2025-03-01-preview`. The [v1](https://github.com/Azure/azure-rest-api-specs/blob/a6943a926f76b3a2f90371b3466157eddf760e25/specification/ai/data-plane/OpenAI.v1/azure-v1-v1-generated.json),
+[March](https://github.com/Azure/azure-rest-api-specs/blob/803d936c40c409ca5bb0106f3155ddb50fdb5408/specification/cognitiveservices/data-plane/AzureOpenAI/inference/preview/2025-03-01-preview/inference.json)
+and [April](https://github.com/Azure/azure-rest-api-specs/blob/803d936c40c409ca5bb0106f3155ddb50fdb5408/specification/cognitiveservices/data-plane/AzureOpenAI/inference/preview/2025-04-01-preview/inference.json)
+Responses specs list a default error, not guaranteed per-version 429 headers.
+Microsoft's [quota guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/quota)
+documents `retry-after-ms` in **milliseconds**; its [provisioned throughput guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/provisioned-get-started)
+documents both `retry-after-ms` and `Retry-After`. This setup uses
+GlobalStandard, so it handles either header or neither rather than switching
+API versions on the assumption that a different version guarantees one.
+
 ### Credentials and configuration
 
 - The proxy accepts `start --credentials FILE` for an explicit credentials
@@ -51,22 +167,20 @@ default is `127.0.0.1:4000`.
   **as a pair** if either is set. With neither set, it looks in `.secrets` for
   `foundry.json`, then `foundry.env.ps1`, then `foundry.env.sh`. The old files
   are read as data, never executed. An existing working key needs no lookup.
-- A new `foundry.json` uses `{"endpoint":"https://RESOURCE.openai.azure.com","api_key":"..."}`.
-  The endpoint may already end in `/openai/v1`. Keep the file private; the
-  [credential helper](#optional-azure-operations) writes it with restricted
-  permissions. After you rotate the upstream key yourself, refresh this local
-  file or the environment pair before restarting the proxy.
+- The [Foundry CLI](#optional-azure-operations) saves the selected account, endpoint,
+  and upstream key together in a private `foundry.json`. Older JSON files with just
+  `endpoint` and `api_key` still work. After switching accounts or refreshing a key,
+  restart the proxy. An explicit credentials file or environment override is not rewritten.
 - On first start the proxy generates a **separate local** `.secrets/proxy.key`.
   It reuses that key on restart. Copilot's provider configuration contains a
   command that reads only the local key, not the Azure key. Keep the checkout
   somewhere only trusted users can write. If you move it, remove the old
   `litellm` provider entries and rerun `configure` so the key path is correct.
-- [`litellm.yaml`](litellm.yaml) is the model catalog for both tools. Azure
-  receives deployment aliases, not base model IDs. The TPM/RPM entries are
-  local routing limits, **not** Azure quota allocations. Match them to your
-  deployments, especially after a fresh deployment. After editing the catalog,
-  restart the proxy and rerun `configure`; resolve any conflicting or retired
-  entries explicitly rather than overwriting other providers.
+- [`litellm.policy.yaml`](litellm.policy.yaml) contains retry settings and
+  optional local caps, not a model list. The proxy generates its own LiteLLM
+  configuration from the [Azure deployment snapshot](#sync-deployments-from-azure).
+  Use the same `--credentials FILE` on `start`, `configure`, and `check` when
+  overriding the upstream so they use the same catalog.
 
 **Optional per-launch provider file:** `configure --providers-file PATH` writes
 to an alternate file. Set `COPILOT_PROVIDERS_CONFIG` to its absolute path only
@@ -79,28 +193,107 @@ providers; `COPILOT_PROVIDER_BASE_URL` alone is legacy routing, and
 
 ## Optional Azure operations
 
-Only these commands require a signed-in Azure CLI. They target an explicit
-subscription without changing the CLI's default. Replace the uppercase values:
+`uv run foundry` manages the Azure account used by this checkout. It does not
+change VS Code, the Azure CLI's default subscription, or the proxy's local client
+key. To select an existing account, sign in with Azure CLI and replace the
+uppercase placeholders below. Selecting an account **reads** its keys; it does
+not deploy, rename an Azure resource, or regenerate credentials.
 
-| Purpose | Command |
+```sh
+uv run foundry target --subscription SUBSCRIPTION_ID --resource-group GROUP --name RESOURCE
+uv run foundry target
+```
+
+The second command shows the saved subscription, group, and account without
+contacting Azure or revealing a key. To switch accounts in the same group, use
+`uv run foundry target --name NEW_RESOURCE` and restart the proxy. For a different
+subscription or group, pass the full target. With the same model aliases, no
+provider reconfiguration is needed.
+
+| Operation on the selected account | Command |
 | --- | --- |
-| Read the existing `key1` into `.secrets/foundry.json` without printing or rotating it | `uv run --locked python -m scripts.foundry credentials --subscription SUBSCRIPTION_ID --resource-group GROUP --name RESOURCE` |
-| Report unallocated quota (not remaining TPM in the current minute) | `uv run --locked python -m scripts.foundry quotas --subscription SUBSCRIPTION_ID --region francecentral --deployment-type GlobalStandard --json` |
-| **Create or update Azure resources** | `uv run --locked python -m scripts.foundry deploy --subscription SUBSCRIPTION_ID --resource-group GROUP --name RESOURCE --location francecentral --capacity 10` |
+| Refresh the local upstream key **without rotating** | `uv run foundry credentials` |
+| Switch the local credential to an existing slot | `uv run foundry credentials --slot key2` |
+| **Regenerate** one Azure key and refresh the local copy | `uv run foundry rotate-key --slot key1 --yes` |
+| Update the firewall to this machine's current public IPv4 | `uv run foundry firewall` |
+| Adopt an existing firewall rule on first use | `uv run foundry firewall --old-ip PREVIOUS_PUBLIC_IPV4` |
+| Read deployment models, versions, and rate limits into the local proxy snapshot | `uv run foundry sync-deployments` |
+| Report unallocated quota (not remaining TPM this minute) | `uv run foundry quotas --region francecentral --deployment-type GlobalStandard --json` |
+| **Deploy an account without models** | `uv run foundry deploy --location francecentral` |
+| **Deploy an account and four models at their largest preflighted capacity** | `uv run foundry deploy --location francecentral --max-quota` |
+| Export key-free LiteLLM YAML from the current Azure deployments | `uv run foundry render-config` |
 
-The Azure helpers also run with plain Python 3.13+ (`python -m scripts.foundry`
-or `python3 -m scripts.foundry`); they do not import LiteLLM or need `uv`.
-For quotas, omit `--region` for discovery; repeat `--region` or `--model` to
-include several. For deployment, reuse the **same name and group** on reruns:
-omitting `--name` generates a new resource name. The deploy helper looks up
-your public IPv4 via ipify unless you pass `--public-ip`.
+**Key rotation affects every client using the specified Azure slot.** For a
+planned rotation of `key1`, first use `credentials --slot key2`, restart the
+proxy, and move other clients off `key1`. Then run `rotate-key --slot key1 --yes`.
+It leaves `key2` valid and saves the new `key1` privately. Restart the proxy when
+ready to use it. On an interrupted or ambiguous rotation, run
+`uv run foundry credentials --slot key1` to refresh from Azure; do **not**
+regenerate again just to recover. Without
+`--slot`, `credentials` keeps a matching local key, otherwise it uses `key1`.
 
-[`main.bicep`](main.bicep) provisions the Foundry account and four
-GlobalStandard deployments. The account firewall denies access except from
-the supplied egress IP; rerunning deployment replaces that allow-list entry.
-The NSG protects a separate future-client subnet, not the public Foundry
-endpoint. Local key authentication is enabled. Model availability and capacity
-depend on the subscription and region.
+**Firewall:** `firewall` adds and verifies the new host rule before removing
+only the previous managed host. Other IP ranges, VNet rules, and network access
+settings are preserved. If the new IP already has a host rule, the command uses
+it without taking ownership, so a later update leaves it alone. To explicitly
+adopt that rule when no IP is managed, pass the same IP to `--old-ip` and
+`--public-ip`. If there is no ownership record and other rules already exist,
+use `--old-ip` to identify the previous rule. Older records require the same
+confirmation before removing a rule. Use `--public-ip NEW_PUBLIC_IPV4` to skip
+IP discovery. If an update is interrupted, repeat it with the same new IP.
+Allow-list ownership is stored per account under `.local/foundry-firewall`;
+avoid simultaneous firewall edits from other tools or checkouts.
+
+**Deployment is different from a firewall update.** [`main.bicep`](main.bicep)
+replaces the account's allow-list with the supplied egress IP. `deploy` journals
+the ARM request before submitting it. If deployment fails or is interrupted,
+`firewall` checks ARM and the live ACL before replacing a rule. A successful
+account write is tracked even if a model failed. If ARM is still running, retry
+after it finishes. If there is no ARM record, retry the deployment with the same
+IP. If a completed deployment leaves ownership unclear, redeploy with that IP or
+explicitly confirm the existing rule with `--old-ip`. With no selected target,
+pass `--subscription` and optionally `--resource-group` and `--name`; omitting `--name`
+generates a new account name. `deploy` does not switch the local proxy. Without
+a target, `quotas` accepts `--subscription`; omit `--region` for discovery, or
+repeat `--region` or `--model` to filter. Azure commands other than
+`render-config` also run with plain Python 3.13+ (`python -m scripts.foundry`).
+
+### Sync deployments from Azure
+
+```sh
+uv run foundry sync-deployments
+uv run proxy
+```
+
+The sync reads the selected account via Azure CLI. If you still use a legacy
+credentials file, pass `--subscription`, `--resource-group`, and `--name` to
+`sync-deployments`; there is no need to switch credentials first. The command
+reports what Azure returned and which routes changed since the previous sync.
+It changes neither Azure resources nor local credentials. The key-free snapshot
+is saved under `.local/foundry-deployments` and applied when the proxy restarts.
+
+- Only a snapshot for the effective upstream endpoint is used. An explicit
+  HTTPS port `443` matches the default; different hosts or nondefault ports
+  do not. Startup never requires Azure CLI or a management-plane request, but
+  it needs a matching snapshot. Rerun the sync once when upgrading from a
+  snapshot that did not record paused deployments. The proxy warns but keeps
+  using snapshots over 24 hours old; rerun the sync after deployment or quota
+  changes. A failed sync leaves the last snapshot intact.
+- Synced routes use Azure's base model and reported per-deployment limits. Only
+  deployment-wide 60-second `token` and `request` rules are used; if a limit is
+  missing or unrecognized, it is reported and no limit is inferred from SKU
+  capacity, subscription quota, or the other metric. These values are not live
+  remaining capacity and do not prevent all 429s.
+- To deliberately cap traffic below Azure's allocation, set
+  `foundry_sync.local_caps` in [`litellm.policy.yaml`](litellm.policy.yaml),
+  keyed by Azure deployment name with `tpm` and/or `rpm`. A local cap never
+  raises an Azure-reported limit and works even if Azure omits that limit.
+- Each unpaused Azure OpenAI deployment that has succeeded and advertises
+  Responses API support becomes a route under its Azure deployment name, even
+  when multiple deployments use the same base model. Paused, deleted, unhealthy,
+  and unsupported deployments are omitted. If no routes are available, startup
+  fails. After syncing, restart the proxy and rerun `proxy configure` to add
+  newly discovered routes to Copilot CLI.
 
 ## Source control and local checks
 
@@ -109,5 +302,5 @@ Credentials, virtual environments, session histories, quota exports, and
 generated ARM templates stay local.
 
 ```text
-uv run --locked python -m unittest discover -s tests
+uv run test
 ```
