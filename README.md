@@ -181,6 +181,12 @@ API versions on the assumption that a different version guarantees one.
   configuration from the [Azure deployment snapshot](#sync-deployments-from-azure).
   Use the same `--credentials FILE` on `start`, `configure`, and `check` when
   overriding the upstream so they use the same catalog.
+- LiteLLM does not drop unsupported request parameters. Responses API parameters
+  such as reasoning effort are forwarded to Azure; if the deployment does not
+  support one, Azure can reject the request. The generated Copilot CLI model
+  entries advertise vision, tool calls, thinking, token limits, and reasoning
+  effort levels for the GPT-6.1 and GPT-6.2 models configured here. Other model
+  IDs are left to Copilot's own capability defaults rather than guessed.
 
 **Optional per-launch provider file:** `configure --providers-file PATH` writes
 to an alternate file. Set `COPILOT_PROVIDERS_CONFIG` to its absolute path only

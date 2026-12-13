@@ -14,7 +14,7 @@ router_settings:
 
 litellm_settings:
   callbacks: [scripts.foundry_backoff.handler]
-  drop_params: true
+  drop_params: false
   turn_off_message_logging: true
 
 general_settings:

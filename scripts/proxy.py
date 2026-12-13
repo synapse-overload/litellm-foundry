@@ -35,6 +35,24 @@ SECRETS = ROOT / ".secrets"
 PROXY_KEY = SECRETS / "proxy.key"
 HOST = "127.0.0.1"
 PROVIDER = "litellm"
+MODEL_CAPABILITIES = {
+    "gpt-6.2": {
+        "supports": {
+            "vision": True,
+            "toolCalls": True,
+            "thinking": True,
+            "reasoning_effort": ["minimal", "low", "medium", "high", "xhigh", "max"],
+        },
+    },
+    "gpt-6.1": {
+        "supports": {
+            "vision": True,
+            "toolCalls": True,
+            "thinking": True,
+            "reasoning_effort": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        },
+    },
+}
 
 
 def models_for(config):
@@ -105,8 +123,14 @@ def providers_path():
 def provider_entries(port, key_path, catalog):
     provider = {"name": PROVIDER, "type": "openai", "baseUrl": f"http://{HOST}:{port}/v1",
                 "wireApi": "responses", "apiKeyCommand": key_command(key_path)}
-    models = [{"id": alias, "provider": PROVIDER, "wireModel": alias, "modelId": model,
-               "name": f"{model} (Foundry: {alias})"} for alias, model in catalog.items()]
+    models = []
+    for alias, model in catalog.items():
+        entry = {"id": alias, "provider": PROVIDER, "wireModel": alias, "modelId": model,
+                 "name": f"{model} (Foundry: {alias})"}
+        if capabilities := MODEL_CAPABILITIES.get(model.casefold()):
+            entry.update(maxPromptTokens=922000, maxOutputTokens=128000,
+                         capabilities=capabilities)
+        models.append(entry)
     return provider, models
 
 

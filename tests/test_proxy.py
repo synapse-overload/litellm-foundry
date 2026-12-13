@@ -61,6 +61,22 @@ class ProxyTests(unittest.TestCase):
         with patch.object(proxy, "atomic_write", side_effect=AssertionError("unnecessary write")):
             proxy.configure(path, 4011)
 
+    def test_provider_models_advertise_known_responses_capabilities(self):
+        provider, models = proxy.provider_entries(
+            4000, self.key, {"sol": "gpt-6.2", "terra": "gpt-6.1", "other": "gpt-test"})
+        self.assertEqual(provider["wireApi"], "responses")
+        for model in models[:2]:
+            self.assertEqual(model["maxPromptTokens"], 922000)
+            self.assertEqual(model["maxOutputTokens"], 128000)
+            self.assertTrue(model["capabilities"]["supports"]["vision"])
+            self.assertTrue(model["capabilities"]["supports"]["toolCalls"])
+            self.assertTrue(model["capabilities"]["supports"]["thinking"])
+        self.assertEqual(models[0]["capabilities"]["supports"]["reasoning_effort"],
+                         ["minimal", "low", "medium", "high", "xhigh", "max"])
+        self.assertEqual(models[1]["capabilities"]["supports"]["reasoning_effort"],
+                         ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+        self.assertNotIn("capabilities", models[2])
+
     def test_provider_conflict_and_invalid_json_leave_original_untouched(self):
         self.seed_catalog(deployment("astra"))
         for original in ('{"providers":[{"name":"litellm","baseUrl":"elsewhere"}]}',
@@ -250,6 +266,7 @@ class ProxyTests(unittest.TestCase):
             conf = yaml.safe_load(generated.read_text(encoding="utf-8"))
             self.assertEqual(conf["router_settings"], tracked["router_settings"])
             self.assertEqual(conf["litellm_settings"], tracked["litellm_settings"])
+            self.assertFalse(conf["litellm_settings"]["drop_params"])
             self.assertNotIn("foundry_sync", conf)
             self.assertEqual([entry["model_name"] for entry in conf["model_list"]], ["astra", "Second-Astra"])
             astra, second = conf["model_list"]
