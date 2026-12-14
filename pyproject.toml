@@ -39,6 +39,8 @@ exclude-newer-package = { litellm = "2026-12-13T00:00:00Z", litellm-proxy = "202
 # (see the README). Targeting 3.13 stops ruff from introducing newer syntax.
 target-version = "py313"
 line-length = 88
+# Vendored third-party skills are kept exactly as published.
+extend-exclude = [".agents"]
 
 [tool.ruff.lint]
 select = [

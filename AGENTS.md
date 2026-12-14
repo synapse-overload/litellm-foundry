@@ -22,6 +22,7 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `scripts/foundry_deployments.py`, `scripts/foundry_capacity.py` | deployment snapshot and capacity preflight |
 | `scripts/foundry_backoff.py` | retry pacing inside the proxy |
 | `main.bicep`, `foundry-models.json` | infrastructure and the pinned models |
+| `.agents/skills/` | third-party agent skills for this project only; see its `README.md` |
 
 ## Commands
 
@@ -61,6 +62,12 @@ The earliest commits predate this rule.
 - Tests never call Azure. Patch `scripts.foundry_azure.az`, and patch
   `scripts.foundry_account.ROOT` to redirect files to a temporary directory.
 - Never print or log keys, or the output of Azure CLI credential commands.
+
+## Agent skills and prompts
+
+Keep project-specific skills, agents and prompts inside this repository
+(`.agents/skills/`, `.github/`), never in the home directory, where they would
+apply to every project.
 
 ## Never commit
 
