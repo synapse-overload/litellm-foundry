@@ -2,6 +2,8 @@
 
 import argparse
 import base64
+from collections.abc import Set
+from contextlib import suppress
 from http.client import HTTPConnection, HTTPException
 import json
 import os
@@ -16,14 +18,21 @@ import sys
 import sysconfig
 from tempfile import TemporaryDirectory
 import time
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
-if __package__:
+if TYPE_CHECKING or __package__:
     from .foundry_deployments import effective_config
     from .private_files import _reject_links, atomic_write
-    from .upstream_credentials import BASE_VAR, KEY_VAR, legacy_pair, responses_endpoint
+    from .upstream_credentials import (
+        BASE_VAR,
+        KEY_VAR,
+        legacy_pair,
+        responses_endpoint,
+    )
 else:
+    # Run directly from the scripts directory, without the package.
     from foundry_deployments import effective_config
     from private_files import _reject_links, atomic_write
     from upstream_credentials import BASE_VAR, KEY_VAR, legacy_pair, responses_endpoint
@@ -33,80 +42,117 @@ ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / "litellm.policy.yaml"
 SECRETS = ROOT / ".secrets"
 PROXY_KEY = SECRETS / "proxy.key"
+
 HOST = "127.0.0.1"
 PROVIDER = "litellm"
+STARTUP_TIMEOUT_SECONDS = 60
+
+CREDENTIAL_FILES = ("foundry.json", "foundry.env.ps1", "foundry.env.sh")
+
+# Variables that must not leak from this shell into a managed Copilot session.
+# Every COPILOT_PROVIDER_* variable is removed as well.
+HIDDEN_FROM_COPILOT = {
+    "COPILOT_OFFLINE",
+    BASE_VAR,
+    KEY_VAR,
+    "AZURE_API_KEY",
+    "FOUNDRY_BASE_URL",
+    "LITELLM_MASTER_KEY",
+}
+
+# What Copilot should know about the models this checkout deploys. Other model
+# IDs are left to Copilot's own defaults.
+MAX_PROMPT_TOKENS = 922000
+MAX_OUTPUT_TOKENS = 128000
+
+
+def _capabilities(reasoning_efforts: list[str]) -> dict[str, Any]:
+    return {
+        "supports": {
+            "vision": True,
+            "toolCalls": True,
+            "thinking": True,
+            "reasoning_effort": reasoning_efforts,
+        },
+    }
+
+
 MODEL_CAPABILITIES = {
-    "gpt-6.2": {
-        "supports": {
-            "vision": True,
-            "toolCalls": True,
-            "thinking": True,
-            "reasoning_effort": ["minimal", "low", "medium", "high", "xhigh", "max"],
-        },
-    },
-    "gpt-6.1": {
-        "supports": {
-            "vision": True,
-            "toolCalls": True,
-            "thinking": True,
-            "reasoning_effort": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
-        },
-    },
+    "gpt-6.2": _capabilities(["minimal", "low", "medium", "high", "xhigh", "max"]),
+    "gpt-6.1": _capabilities(
+        ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    ),
 }
 
 
-def models_for(config):
-    return {entry["model_name"]: entry["model_info"]["base_model"].removeprefix("azure/")
-            for entry in config["model_list"]}
+# --- Credentials and keys -----------------------------------------------------
 
 
-def catalog(credentials=None):
-    endpoint, _ = azure_credentials(credentials)
-    config, _ = effective_config(POLICY, ROOT, endpoint)
-    return models_for(config)
+def azure_credentials(path: Path | None = None) -> tuple[str, str]:
+    """Return the upstream (endpoint, key).
 
-
-def azure_credentials(path=None):
+    An explicit file wins, then the environment variables, then the first file
+    found in .secrets.
+    """
     if path is None and (BASE_VAR in os.environ or KEY_VAR in os.environ):
         endpoint, key = os.getenv(BASE_VAR), os.getenv(KEY_VAR)
     else:
         if path is None:
-            candidates = [SECRETS / name for name in
-                          ("foundry.json", "foundry.env.ps1", "foundry.env.sh")]
-            path = next((candidate for candidate in candidates if candidate.is_file()), None)
-            if path is None:
-                raise FileNotFoundError("No Foundry credentials. Run the credentials helper or set "
-                                 f"{BASE_VAR} and {KEY_VAR} for this process.")
-        if path.suffix == ".json":
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-            if not isinstance(data, dict):
-                raise ValueError("Expected a credentials JSON object with endpoint and api_key.")
-            endpoint, key = data.get("endpoint"), data.get("api_key")
-        elif path.suffix in (".ps1", ".sh"):
-            endpoint, key = legacy_pair(path)
-        else:
-            raise ValueError("Expected a credentials JSON or legacy .ps1/.sh file.")
+            path = _find_credentials_file()
+        endpoint, key = _read_credentials_file(path)
 
     if not isinstance(key, str) or not key or any(c.isspace() for c in key):
-        raise ValueError("A nonempty Foundry API key and its matching endpoint are required.")
+        raise ValueError(
+            "A nonempty Foundry API key and its matching endpoint are required."
+        )
     return responses_endpoint(endpoint), key
 
 
-def proxy_key(path, *, create=False):
+def _find_credentials_file() -> Path:
+    for name in CREDENTIAL_FILES:
+        candidate = SECRETS / name
+        if candidate.is_file():
+            return candidate
+
+    raise FileNotFoundError(
+        "No Foundry credentials. Run the credentials helper or set "
+        f"{BASE_VAR} and {KEY_VAR} for this process."
+    )
+
+
+def _read_credentials_file(path: Path) -> tuple[Any, Any]:
+    if path.suffix in (".ps1", ".sh"):
+        return legacy_pair(path)
+
+    if path.suffix != ".json":
+        raise ValueError("Expected a credentials JSON or legacy .ps1/.sh file.")
+
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(
+            "Expected a credentials JSON object with endpoint and api_key."
+        )
+    return data.get("endpoint"), data.get("api_key")
+
+
+def proxy_key(path: Path, *, create: bool = False) -> str:
+    """Read the local client key, generating one first when ``create`` is set."""
     if create and not path.exists():
-        try:
+        # FileExistsError: a concurrent start published its key first.
+        with suppress(FileExistsError):
             atomic_write(path, f"sk-{secrets.token_hex(32)}\n", replace=False)
-        except FileExistsError:
-            pass  # A concurrent start published its key first.
+
     key = path.read_text(encoding="ascii").strip()
     if not re.fullmatch("sk-(?:[0-9a-f]{48}|[0-9a-f]{64})", key):
         raise ValueError(f"Invalid local proxy key: {path}; refusing to replace it.")
     return key
 
 
-def key_command(path):
+def key_command(path: Path) -> str:
+    """Return the shell command Copilot runs to read the local key."""
     if os.name != "nt":
         return f"/bin/cat -- {shlex.quote(str(path))}"
+
     # EncodedCommand keeps arbitrary checkout names out of cmd.exe expansion.
     literal = str(path).replace("'", "''")
     command = f"[Console]::Write([IO.File]::ReadAllText('{literal}').Trim())"
@@ -114,139 +160,442 @@ def key_command(path):
     return f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}"
 
 
-def providers_path():
+# --- Model catalog ------------------------------------------------------------
+
+
+def models_for(config: dict[str, Any]) -> dict[str, str]:
+    """Map each route name to the Azure model behind it."""
+    return {
+        entry["model_name"]: entry["model_info"]["base_model"].removeprefix("azure/")
+        for entry in config["model_list"]
+    }
+
+
+def catalog(credentials: Path | None = None) -> dict[str, str]:
+    """Return the routes the proxy would serve for these credentials."""
+    endpoint, _ = azure_credentials(credentials)
+    config, _ = effective_config(POLICY, ROOT, endpoint)
+    return models_for(config)
+
+
+# --- Copilot provider configuration -------------------------------------------
+
+
+def providers_path() -> Path:
+    """Return Copilot's providers.json, honouring its environment overrides."""
     override = os.getenv("COPILOT_PROVIDERS_CONFIG")
     home = os.getenv("COPILOT_HOME") or Path.home() / ".copilot"
     return Path(override or Path(home) / "providers.json").expanduser()
 
 
-def provider_entries(port, key_path, catalog):
-    provider = {"name": PROVIDER, "type": "openai", "baseUrl": f"http://{HOST}:{port}/v1",
-                "wireApi": "responses", "apiKeyCommand": key_command(key_path)}
+def provider_entries(
+    port: int, key_path: Path, models_by_alias: dict[str, str]
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """Build the provider and model entries Copilot needs for this proxy."""
+    provider = {
+        "name": PROVIDER,
+        "type": "openai",
+        "baseUrl": f"http://{HOST}:{port}/v1",
+        "wireApi": "responses",
+        "apiKeyCommand": key_command(key_path),
+    }
+
     models = []
-    for alias, model in catalog.items():
-        entry = {"id": alias, "provider": PROVIDER, "wireModel": alias, "modelId": model,
-                 "name": f"{model} (Foundry: {alias})"}
+    for alias, model in models_by_alias.items():
+        entry: dict[str, Any] = {
+            "id": alias,
+            "provider": PROVIDER,
+            "wireModel": alias,
+            "modelId": model,
+            "name": f"{model} (Foundry: {alias})",
+        }
         if capabilities := MODEL_CAPABILITIES.get(model.casefold()):
-            entry.update(maxPromptTokens=922000, maxOutputTokens=128000,
-                         capabilities=capabilities)
+            entry.update(
+                maxPromptTokens=MAX_PROMPT_TOKENS,
+                maxOutputTokens=MAX_OUTPUT_TOKENS,
+                capabilities=capabilities,
+            )
         models.append(entry)
+
     return provider, models
 
 
-def configure(path, port, credentials=None):
+def configure(path: Path, port: int, credentials: Path | None = None) -> None:
+    """Add this proxy's entries to providers.json without changing existing ones."""
     original = path.read_bytes() if path.exists() else None
-    doc = json.loads(original) if original is not None else {}
-    if not isinstance(doc, dict):
+    document = json.loads(original) if original is not None else {}
+    if not isinstance(document, dict):
         raise ValueError("Expected an object in providers.json; file left unchanged.")
+
     provider, models = provider_entries(port, PROXY_KEY, catalog(credentials))
-    changed = False
-    for field, additions, identity in (("providers", [provider], ("name",)),
-                                       ("models", models, ("provider", "id"))):
-        entries = doc.setdefault(field, [])
-        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
-            raise ValueError(f"Expected a list of objects in {field}; file left unchanged.")
-        for addition in additions:
-            matches = [e for e in entries if all(e.get(k) == addition[k] for k in identity)]
-            if not matches:
-                entries.append(addition)
-                changed = True
-            else:
-                expected = addition
-                if field == "models" and matches[0].get("name") == f"{addition['modelId']} (Foundry)":
-                    expected = dict(addition, name=matches[0]["name"])
-                if len(matches) != 1 or any(matches[0].get(k) != v for k, v in expected.items()):
-                    raise ValueError(f"Conflicting {field} entry for {addition['name']} in {path}. "
-                                     "Resolve it or choose --providers-file; nothing was written.")
+
+    added_providers = _add_entries(
+        document, "providers", [provider], identity=("name",), path=path
+    )
+    added_models = _add_entries(
+        document, "models", models, identity=("provider", "id"), path=path
+    )
+
+    changed = added_providers or added_models
     if changed:
         if original != (path.read_bytes() if path.exists() else None):
             raise ValueError("Providers file changed during configuration; retry.")
-        atomic_write(path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
-                     replace=original is not None)
+
+        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        atomic_write(path, text, replace=original is not None)
+
     print(f"{'Configured' if changed else 'Already configured'}: {path}")
 
 
-def prepare_proxy(credentials):
+def _add_entries(
+    document: dict[str, Any],
+    field: str,
+    additions: list[Any],
+    *,
+    identity: tuple[str, ...],
+    path: Path,
+) -> bool:
+    """Append the missing entries to ``document[field]``.
+
+    Returns whether anything was added. An entry with the same identity but
+    different settings is a conflict, and nothing should be written.
+    """
+    entries = document.setdefault(field, [])
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise ValueError(f"Expected a list of objects in {field}; file left unchanged.")
+
+    changed = False
+    for addition in additions:
+        matches = [
+            entry
+            for entry in entries
+            if all(entry.get(key) == addition[key] for key in identity)
+        ]
+        if not matches:
+            entries.append(addition)
+            changed = True
+            continue
+
+        expected = addition
+        # Accept the display name that earlier versions of this command wrote.
+        if field == "models":
+            old_name = f"{addition['modelId']} (Foundry)"
+            if matches[0].get("name") == old_name:
+                expected = dict(addition, name=old_name)
+
+        differs = any(matches[0].get(key) != value for key, value in expected.items())
+        if len(matches) != 1 or differs:
+            raise ValueError(
+                f"Conflicting {field} entry for {addition['name']} in {path}. "
+                "Resolve it or choose --providers-file; nothing was written."
+            )
+
+    return changed
+
+
+# --- Running the proxy --------------------------------------------------------
+
+
+def prepare_proxy(
+    credentials: Path | None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Return the LiteLLM configuration and the environment to run it with."""
     endpoint, upstream_key = azure_credentials(credentials)
     config, notes = effective_config(POLICY, ROOT, endpoint)
+
     for note in notes:
         print(f"Warning: {note}", file=sys.stderr)
-    return config, dict(os.environ, FOUNDRY_BASE_URL=endpoint, AZURE_API_KEY=upstream_key)
+
+    environment = dict(
+        os.environ, FOUNDRY_BASE_URL=endpoint, AZURE_API_KEY=upstream_key
+    )
+    return config, environment
 
 
-def write_config(directory, config):
+def write_config(directory: str | Path, config: dict[str, Any]) -> Path:
     path = Path(directory) / "litellm.yaml"
     path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     return path
 
 
-def start(port, credentials, existing_key=None):
-    config, env = prepare_proxy(credentials)
+def start(port: int, credentials: Path | None, existing_key: Path | None = None) -> int:
+    """Run LiteLLM in the foreground and return its exit status."""
+    config, environment = prepare_proxy(credentials)
+
     executable = shutil.which("litellm", path=str(Path(sys.executable).parent))
     if not executable:
         raise ValueError("LiteLLM not found next to Python. Use uv run --locked.")
-    env["LITELLM_MASTER_KEY"] = proxy_key(existing_key) if existing_key else proxy_key(PROXY_KEY, create=True)
+
+    if existing_key:
+        master_key = proxy_key(existing_key)
+    else:
+        master_key = proxy_key(PROXY_KEY, create=True)
+    environment["LITELLM_MASTER_KEY"] = master_key
+
     with TemporaryDirectory(prefix="foundry-proxy-") as directory:
         path = write_config(directory, config)
-        result = subprocess.run([executable, "--config", str(path), "--host", HOST,
-                                 "--port", str(port)], env=env, cwd=ROOT, check=False)
+        command = [
+            executable,
+            "--config",
+            str(path),
+            "--host",
+            HOST,
+            "--port",
+            str(port),
+        ]
+        result = subprocess.run(command, env=environment, cwd=ROOT, check=False)
         return result.returncode
 
 
-def check_models(port, token, expected, *, timeout=10):
+# --- Checking a running proxy -------------------------------------------------
+
+
+def check_models(
+    port: int, token: str, expected: Set[str], *, timeout: float = 10
+) -> None:
+    """Require the proxy to list exactly the expected models."""
+    available = _listed_models(port, token, timeout=timeout)
+
+    if missing := expected - available:
+        raise ValueError(f"Missing proxy models: {', '.join(sorted(missing))}")
+
+    if extra := available - expected:
+        raise ValueError(
+            f"Unexpected proxy models: {', '.join(sorted(extra))}. "
+            "Restart the proxy to apply changes."
+        )
+
+
+def _listed_models(port: int, token: str, *, timeout: float) -> set[str]:
+    """Read the model IDs from the proxy's /v1/models endpoint."""
     connection = HTTPConnection(HOST, port, timeout=timeout)
     try:
-        connection.request("GET", "/v1/models", headers={"Authorization": f"Bearer {token}"})
+        headers = {"Authorization": f"Bearer {token}"}
+        connection.request("GET", "/v1/models", headers=headers)
+
         response = connection.getresponse()
         if response.status != 200:
-            raise ValueError(f"Local proxy returned HTTP {response.status} for /v1/models.")
+            raise ValueError(
+                f"Local proxy returned HTTP {response.status} for /v1/models."
+            )
+
         document = json.load(response)
         models = document.get("data") if isinstance(document, dict) else None
         if not isinstance(models, list) or not all(
-                isinstance(m, dict) and isinstance(m.get("id"), str) for m in models):
+            isinstance(model, dict) and isinstance(model.get("id"), str)
+            for model in models
+        ):
             raise ValueError("Local proxy returned an invalid /v1/models catalog.")
-        available = {model["id"] for model in models}
+
+        return {model["id"] for model in models}
     finally:
         connection.close()
-    if missing := expected - available:
-        raise ValueError(f"Missing proxy models: {', '.join(sorted(missing))}")
-    if extra := available - expected:
-        raise ValueError(f"Unexpected proxy models: {', '.join(sorted(extra))}. Restart the proxy to apply changes.")
 
 
-def check(port, existing_key=None, credentials=None):
+def check(
+    port: int, existing_key: Path | None = None, credentials: Path | None = None
+) -> None:
     expected = catalog(credentials).keys()
-    check_models(port, proxy_key(existing_key or PROXY_KEY), expected)
+    token = proxy_key(existing_key or PROXY_KEY)
+    check_models(port, token, expected)
     print(f"Local proxy is ready: {', '.join(sorted(expected))}")
 
 
-def launch_port(port):
+# --- Launching an isolated Copilot session ------------------------------------
+
+
+def launch(
+    home: Path, port: int, credentials: Path | None, copilot_args: list[str]
+) -> int:
+    """Run Copilot against a private proxy, using its own Copilot home.
+
+    The proxy, its key and the provider file exist only for this session.
+    Returns Copilot's exit status.
+    """
+    copilot = copilot_command()
+    home = _isolated_home(home)
+
+    # Fail on bad credentials or a busy port before creating anything.
+    config, proxy_environment = prepare_proxy(credentials)
+    models_by_alias = models_for(config)
+    port = launch_port(port)
+
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _reject_links(home)
+
+    with TemporaryDirectory(prefix="foundry-session-", dir=home) as directory:
+        runtime = Path(directory)
+        key_path = runtime / "proxy.key"
+        token = proxy_key(key_path, create=True)
+        config_path = write_config(runtime, config)
+
+        provider, models = provider_entries(port, key_path, models_by_alias)
+        providers_file = runtime / "providers.json"
+        document = {"providers": [provider], "models": models}
+        atomic_write(providers_file, json.dumps(document) + "\n")
+
+        proxy_environment.update(LITELLM_MASTER_KEY=token, LITELLM_RUST_FIRST="false")
+        proxy_environment.pop("_LITELLM_GATEWAY_SUPERVISED", None)
+        process = _spawn_proxy(config_path, port, proxy_environment)
+
+        try:
+            wait_for_proxy(process, port, token, models_by_alias.keys())
+            print(f"LiteLLM ready at {HOST}:{port}; Copilot home: {home}", flush=True)
+
+            result = subprocess.run(
+                [*copilot, *copilot_args],
+                env=_copilot_environment(home, providers_file),
+                check=False,
+            )
+            return result.returncode
+        finally:
+            stop_proxy(process)
+
+
+def copilot_command() -> list[str]:
+    """Find Copilot CLI, avoiding the npm batch shim on Windows."""
+    name = "copilot.exe" if os.name == "nt" else "copilot"
+    if executable := shutil.which(name):
+        return [executable]
+
+    if os.name == "nt" and (shim := shutil.which("copilot.cmd")):
+        return _npm_command(Path(shim).parent)
+
+    raise ValueError("GitHub Copilot CLI was not found. Install it before launching.")
+
+
+def _npm_command(directory: Path) -> list[str]:
+    """Run the npm entry point with Node.js directly.
+
+    Going through the shim would let cmd.exe reinterpret Copilot's arguments.
+    """
+    loader = directory / "node_modules" / "@github" / "copilot" / "npm-loader.js"
+    node = directory / "node.exe"
+    executable = str(node) if node.is_file() else shutil.which("node.exe")
+
+    if not executable or not loader.is_file():
+        raise ValueError(
+            "The Copilot npm shim was found, but Node.js or the Copilot npm "
+            "loader is missing."
+        )
+    return [executable, str(loader)]
+
+
+def _isolated_home(home: Path) -> Path:
+    """Return the absolute session home, which must not be Copilot's default."""
+    home = Path(os.path.abspath(home.expanduser()))
+
+    if home.resolve() == (Path.home() / ".copilot").resolve():
+        raise ValueError("Choose an isolated Copilot home, not the default ~/.copilot.")
+
+    _reject_links(home)
+    return home
+
+
+def _copilot_environment(home: Path, providers_file: Path) -> dict[str, str]:
+    """Point Copilot at the session's files and hide unrelated settings."""
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith("COPILOT_PROVIDER_") and name not in HIDDEN_FROM_COPILOT
+    }
+    environment.update(
+        COPILOT_HOME=str(home), COPILOT_PROVIDERS_CONFIG=str(providers_file)
+    )
+    return environment
+
+
+def launch_port(port: int) -> int:
+    """Check that the port is free; 0 picks one. Returns the port to use."""
     with socket.socket() as server:
-        if os.name == "nt":
+        # sys.platform, not os.name, so that mypy can follow the branch.
+        if sys.platform == "win32":
             server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
             server.bind((HOST, port))
         except OSError as error:
-            raise ValueError(f"Cannot bind the managed proxy to {HOST}:{port}: {error}") from None
-        return server.getsockname()[1]
+            raise ValueError(
+                f"Cannot bind the managed proxy to {HOST}:{port}: {error}"
+            ) from None
+
+        bound_port: int = server.getsockname()[1]
+        return bound_port
 
 
-def wait_for_proxy(process, port, token, expected):
-    deadline = time.monotonic() + 60
+def _spawn_proxy(
+    config_path: Path, port: int, environment: dict[str, str]
+) -> subprocess.Popen[bytes]:
+    """Start a silent LiteLLM process in its own process group."""
+    command = [sys.executable, "-m", "litellm.proxy.proxy_cli"]
+    new_group = 0
+
+    if sys.platform == "win32":
+        new_group = subprocess.CREATE_NEW_PROCESS_GROUP
+        # Bypass the venv redirector but still process its site-packages .pth
+        # files (e.g. pywin32).
+        bootstrap = (
+            "import site, sys; site.addsitedir(sys.argv.pop(1)); "
+            "from litellm.proxy.proxy_cli import run_server; run_server()"
+        )
+        command = [
+            sys._base_executable,  # type: ignore[attr-defined]
+            "-c",
+            bootstrap,
+            sysconfig.get_path("purelib"),
+        ]
+
+    arguments = [
+        "--config",
+        str(config_path),
+        "--host",
+        HOST,
+        "--port",
+        str(port),
+        "--num_workers",
+        "1",
+    ]
+    return subprocess.Popen(
+        [*command, *arguments],
+        env=environment,
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
+        start_new_session=sys.platform != "win32",
+        creationflags=new_group,
+    )
+
+
+def wait_for_proxy(
+    process: subprocess.Popen[bytes], port: int, token: str, expected: Set[str]
+) -> None:
+    """Poll until the proxy lists its models, exits, or takes too long."""
+    deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+
     while time.monotonic() < deadline:
         if (code := process.poll()) is not None:
-            raise ValueError(f"The managed LiteLLM process exited with status {code} before it was ready.")
+            raise ValueError(
+                f"The managed LiteLLM process exited with status {code} "
+                "before it was ready."
+            )
+
         try:
             check_models(port, token, expected, timeout=1)
             return
         except (OSError, HTTPException):
             time.sleep(0.2)
-    raise ValueError("The managed LiteLLM process was not ready after 60 seconds.")
+
+    raise ValueError(
+        "The managed LiteLLM process was not ready after "
+        f"{STARTUP_TIMEOUT_SECONDS} seconds."
+    )
 
 
-def stop_proxy(process):
+def stop_proxy(process: subprocess.Popen[bytes]) -> None:
+    """Terminate the proxy, killing it if it has not exited after 5 seconds."""
     if process.poll() is not None:
         return
+
     process.terminate()
     try:
         process.wait(timeout=5)
@@ -255,99 +604,88 @@ def stop_proxy(process):
         process.wait()
 
 
-def copilot_command():
-    if executable := shutil.which("copilot.exe" if os.name == "nt" else "copilot"):
-        return [executable]
-    if os.name == "nt" and (shim := shutil.which("copilot.cmd")):
-        directory = Path(shim).parent
-        loader = directory / "node_modules" / "@github" / "copilot" / "npm-loader.js"
-        node = directory / "node.exe"
-        executable = str(node) if node.is_file() else shutil.which("node.exe")
-        if executable and loader.is_file():
-            # Invoke the npm entry point directly so cmd.exe cannot reinterpret Copilot arguments.
-            return [executable, str(loader)]
-        raise ValueError("The Copilot npm shim was found, but Node.js or the Copilot npm loader is missing.")
-    raise ValueError("GitHub Copilot CLI was not found. Install it before launching.")
+# --- Command line -------------------------------------------------------------
 
 
-def launch(home, port, credentials, copilot_args):
-    copilot = copilot_command()
-    home = Path(os.path.abspath(home.expanduser()))
-    if home.resolve() == (Path.home() / ".copilot").resolve():
-        raise ValueError("Choose an isolated Copilot home, not the default ~/.copilot.")
-    _reject_links(home)
-    config, proxy_env = prepare_proxy(credentials)
-    catalog = models_for(config)
-    port = launch_port(port)
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _reject_links(home)
-    copilot_env = {k: v for k, v in os.environ.items()
-                   if not k.startswith("COPILOT_PROVIDER_") and k not in {
-                       "COPILOT_OFFLINE", BASE_VAR, KEY_VAR, "AZURE_API_KEY", "FOUNDRY_BASE_URL",
-                       "LITELLM_MASTER_KEY"}}
-    with TemporaryDirectory(prefix="foundry-session-", dir=home) as directory:
-        runtime = Path(directory)
-        key_path = runtime / "proxy.key"
-        token = proxy_key(key_path, create=True)
-        path = write_config(runtime, config)
-        provider, models = provider_entries(port, key_path, catalog)
-        providers = runtime / "providers.json"
-        atomic_write(providers, json.dumps({"providers": [provider], "models": models}) + "\n")
-        copilot_env.update(COPILOT_HOME=str(home), COPILOT_PROVIDERS_CONFIG=str(providers))
-        proxy_env.update(LITELLM_MASTER_KEY=token, LITELLM_RUST_FIRST="false")
-        proxy_env.pop("_LITELLM_GATEWAY_SUPERVISED", None)
-        command = [sys.executable, "-m", "litellm.proxy.proxy_cli"]
-        if os.name == "nt":
-            # Bypass the venv redirector but still process its site-packages .pth files (e.g. pywin32).
-            command = [sys._base_executable, "-c", "import site, sys; site.addsitedir(sys.argv.pop(1)); "
-                       "from litellm.proxy.proxy_cli import run_server; run_server()", sysconfig.get_path("purelib")]
-        process = subprocess.Popen([*command, "--config", str(path), "--host", HOST,
-                                    "--port", str(port), "--num_workers", "1"],
-                                   env=proxy_env, cwd=ROOT, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
-                                   start_new_session=os.name != "nt",
-                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
-        try:
-            wait_for_proxy(process, port, token, catalog.keys())
-            print(f"LiteLLM ready at {HOST}:{port}; Copilot home: {home}", flush=True)
-            return subprocess.run([*copilot, *copilot_args], env=copilot_env, check=False).returncode
-        finally:
-            stop_proxy(process)
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog="proxy", description=__doc__,
-                                     epilog="With no arguments, start the proxy on the default port.")
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="proxy",
+        description=__doc__,
+        epilog="With no arguments, start the proxy on the default port.",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
-    setup = commands.add_parser("configure", help="add models without changing login or defaults")
+
+    setup = commands.add_parser(
+        "configure", help="add models without changing login or defaults"
+    )
     setup.add_argument("--providers-file", type=Path, default=providers_path())
-    serve = commands.add_parser("start", help="run the authenticated proxy in the foreground")
-    probe = commands.add_parser("check", help="read /v1/models without running inference")
-    managed = commands.add_parser("launch", help="start a private proxy and launch Copilot in an isolated home",
-                                  epilog="Pass Copilot arguments after --, e.g. -- --model litellm/astra.")
-    managed.add_argument("--home", type=Path, default=ROOT / ".copilot-local",
-                         help="Copilot state directory (default: .copilot-local in the checkout)")
-    managed.add_argument("--port", type=int, default=0, help="loopback port (default: automatically selected)")
+
+    serve = commands.add_parser(
+        "start", help="run the authenticated proxy in the foreground"
+    )
+    probe = commands.add_parser(
+        "check", help="read /v1/models without running inference"
+    )
+
+    managed = commands.add_parser(
+        "launch",
+        help="start a private proxy and launch Copilot in an isolated home",
+        epilog="Pass Copilot arguments after --, e.g. -- --model litellm/astra.",
+    )
+    managed.add_argument(
+        "--home",
+        type=Path,
+        default=ROOT / ".copilot-local",
+        help="Copilot state directory (default: .copilot-local in the checkout)",
+    )
+    managed.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="loopback port (default: automatically selected)",
+    )
+
+    # Options shared between commands. Their order here is their order in --help.
     for command in (setup, serve, probe, managed):
-        command.add_argument("--credentials", type=Path, help="use this file instead of auto-discovery")
+        command.add_argument(
+            "--credentials", type=Path, help="use this file instead of auto-discovery"
+        )
     for command in (serve, probe):
-        command.add_argument("--existing-proxy-key", type=Path,
-                             help="reuse a session's local proxy key file; never create or replace it")
+        command.add_argument(
+            "--existing-proxy-key",
+            type=Path,
+            help="reuse a session's local proxy key file; never create or replace it",
+        )
     for command in (setup, serve, probe):
-        command.add_argument("--port", type=int, default=4000, help="loopback port (default: 4000)")
+        command.add_argument(
+            "--port", type=int, default=4000, help="loopback port (default: 4000)"
+        )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    copilot_args = []
+
+    # Everything after "launch ... --" belongs to Copilot, not to this parser.
+    copilot_args: list[str] = []
     if argv[:1] == ["launch"] and "--" in argv:
         split = argv.index("--")
-        argv, copilot_args = argv[:split], argv[split + 1:]
+        argv, copilot_args = argv[:split], argv[split + 1 :]
+
+    parser = _parser()
     args = parser.parse_args(argv or ["start"])
-    if not (0 if args.command == "launch" else 1) <= args.port <= 65535:
+
+    lowest_port = 0 if args.command == "launch" else 1
+    if not lowest_port <= args.port <= 65535:
         parser.error("port must be between 1 and 65535 (0 selects a port for launch)")
+
     try:
         if args.command == "start":
             return start(args.port, args.credentials, args.existing_proxy_key)
         if args.command == "launch":
             return launch(args.home, args.port, args.credentials, copilot_args)
+
         if args.command == "configure":
             configure(args.providers_file, args.port, args.credentials)
         else:

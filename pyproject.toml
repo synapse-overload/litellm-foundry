@@ -11,6 +11,8 @@ dependencies = [
 proxy = "scripts.proxy:main"
 foundry = "scripts.foundry:main"
 test = "scripts.test_runner:main"
+lint = "scripts.dev_tools:lint"
+typecheck = "scripts.dev_tools:typecheck"
 
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14"]
@@ -20,7 +22,58 @@ build-backend = "uv_build"
 module-name = "scripts"
 module-root = ""
 
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "ruff>=0.17.6",
+    "types-pyyaml>=6.0.12.20261206",
+]
+
 [tool.uv]
 exclude-newer = "7 days"
 # Permit the pinned proxy release and its split packages through the cooldown.
 exclude-newer-package = { litellm = "2026-12-13T00:00:00Z", litellm-proxy = "2026-12-13T00:00:00Z", litellm-proxy-extras = "2026-12-13T00:00:00Z", litellm-enterprise = "2026-12-13T00:00:00Z", meteorjson = "2026-12-13T00:00:00Z" }
+
+[tool.ruff]
+# The project runs on Python 3.15, but the Azure commands also run on plain 3.13
+# (see the README). Targeting 3.13 stops ruff from introducing newer syntax.
+target-version = "py313"
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # import sorting
+    "B",   # likely bugs
+    "UP",  # outdated syntax
+    "C4",  # comprehensions
+    "SIM", # simplifications
+    "PIE", # misc. cleanups
+    "RUF", # ruff's own rules
+]
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+known-first-party = ["scripts"]
+
+[tool.ruff.format]
+line-ending = "lf"
+
+[tool.mypy]
+files = ["scripts", "tests"]
+# Name modules from the project root, so that the "tests.*" override matches.
+explicit_package_bases = true
+mypy_path = "."
+python_version = "3.13"
+strict = true
+# Tests read module attributes such as foundry.az in order to patch them.
+implicit_reexport = true
+
+[[tool.mypy.overrides]]
+# Test methods are checked, but are not required to be fully annotated.
+module = "tests.*"
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false

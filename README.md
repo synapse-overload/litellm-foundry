@@ -240,26 +240,32 @@ regenerate again just to recover. Without
 
 **Firewall:** `firewall` adds and verifies the new host rule before removing
 only the previous managed host. Other IP ranges, VNet rules, and network access
-settings are preserved. If the new IP already has a host rule, the command uses
-it without taking ownership, so a later update leaves it alone. To explicitly
-adopt that rule when no IP is managed, pass the same IP to `--old-ip` and
-`--public-ip`. If there is no ownership record and other rules already exist,
-use `--old-ip` to identify the previous rule. Older records require the same
+settings are preserved. The command stops if public network access is disabled;
+an IP rule cannot grant public access in that state. If the new IP already has
+an exact host rule, the command uses it without taking ownership, so a later
+update leaves it alone. To explicitly adopt that rule when no IP is managed,
+pass the same IP to `--old-ip` and `--public-ip`. If there is no ownership record
+and other rules already exist, use `--old-ip` to identify the previous rule.
+Older records require the same
 confirmation before removing a rule. Use `--public-ip NEW_PUBLIC_IPV4` to skip
 IP discovery. If an update is interrupted, repeat it with the same new IP.
 Allow-list ownership is stored per account under `.local/foundry-firewall`;
 avoid simultaneous firewall edits from other tools or checkouts.
 
 **Deployment is different from a firewall update.** [`main.bicep`](main.bicep)
-replaces the account's allow-list with the supplied egress IP. `deploy` journals
-the ARM request before submitting it. If deployment fails or is interrupted,
+replaces the account's allow-list with the supplied egress IP and enables public
+network access and key authentication. Redeploying an existing account requires
+both `--name ACCOUNT` and `--allow-existing-account`. `deploy` journals the ARM
+request before submitting it. If deployment fails or is interrupted,
 `firewall` checks ARM and the live ACL before replacing a rule. A successful
 account write is tracked even if a model failed. If ARM is still running, retry
 after it finishes. If there is no ARM record, retry the deployment with the same
 IP. If a completed deployment leaves ownership unclear, redeploy with that IP or
 explicitly confirm the existing rule with `--old-ip`. With no selected target,
-pass `--subscription` and optionally `--resource-group` and `--name`; omitting `--name`
-generates a new account name. `deploy` does not switch the local proxy. Without
+pass `--subscription` and optionally `--resource-group` and `--name`; omitting
+`--name` generates a new account name. If an account is selected, `deploy`
+requires `--name` rather than implicitly reusing that account. `deploy` does
+not switch the local proxy. Without
 a target, `quotas` accepts `--subscription`; omit `--region` for discovery, or
 repeat `--region` or `--model` to filter. Azure commands other than
 `render-config` also run with plain Python 3.13+ (`python -m scripts.foundry`).
@@ -309,4 +315,14 @@ generated ARM templates stay local.
 
 ```text
 uv run test
+uv run lint
+uv run typecheck
 ```
+
+`lint` checks the [ruff](https://docs.astral.sh/ruff/) rules and formatting
+without changing files. `uv run lint --fix` applies the safe fixes, reformats,
+and reports whatever still needs a manual change. `typecheck` runs
+[mypy](https://mypy.readthedocs.io/) twice, for Windows and for Linux; extra
+arguments are passed to it. Both tools are configured in
+[`pyproject.toml`](pyproject.toml). Ruff and mypy target Python 3.13 rather than
+the project's 3.15, so that the Azure commands keep running on plain 3.13.

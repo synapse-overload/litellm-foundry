@@ -5,46 +5,88 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from typing import Any
 import unittest
 from unittest import mock
 
-from scripts import foundry, foundry_azure as transport, foundry_firewall as firewall
+from scripts import foundry, foundry_account, foundry_deploy
+from scripts import foundry_azure as transport
+from scripts import foundry_firewall as firewall
 
-
-SUB, GROUP, NAME = "12345678-1234-1234-1234-123456789abc", "Resource.Group", "my-foundry"
+SUB, GROUP, NAME = (
+    "12345678-1234-1234-1234-123456789abc",
+    "Resource.Group",
+    "my-foundry",
+)
 OLD, NEW = "8.8.8.8", "1.1.1.1"
-ACCOUNT_ID = f"/subscriptions/{SUB}/resourceGroups/{GROUP}/providers/Microsoft.CognitiveServices/accounts/{NAME}"
+OMITTED = object()
+ACCOUNT_ID = (
+    f"/subscriptions/{SUB}/resourceGroups/{GROUP}"
+    f"/providers/Microsoft.CognitiveServices/accounts/{NAME}"
+)
 
 
 class FakeAzure:
+    """An in-memory stand-in for the Azure CLI calls the firewall code makes."""
+
     def __init__(self, rules=None):
-        self.acl = {"defaultAction": "Deny", "ipRules": rules or [],
-                    "virtualNetworkRules": [{"id": "/subscriptions/example/subnets/s"}],
-                    "bypass": "AzureServices"}
+        # Any: some tests replace it with a malformed value.
+        self.acl: Any = {
+            "defaultAction": "Deny",
+            "ipRules": rules or [],
+            "virtualNetworkRules": [{"id": "/subscriptions/example/subnets/s"}],
+            "bypass": "AzureServices",
+        }
+        self.public_network_access: object = "Enabled"
+
+        # (action, arguments) for every account command, in order.
         self.calls = []
+
+        # Set to (action, "before" or "after") to fail that change once.
         self.fail = None
+
+        # ARM deployment name to its state, and to its list of operations.
         self.deployment_status = {}
         self.operations = {}
 
     def __call__(self, args, subscription, output="json"):
         assert subscription == SUB
+
         if args[:3] == ["deployment", "group", "list"]:
-            deployment_name = args[-1].split("'")[1]
-            status = self.deployment_status.get(deployment_name)
-            return [{"state": status}] if status else []
+            return self._deployment_states(args)
+
         if args[:4] == ["deployment", "operation", "group", "list"]:
             return self.operations[args[args.index("--name") + 1]]
+
         assert args[args.index("--name") + 1] == NAME
         assert args[args.index("--resource-group") + 1] == GROUP
+
         action = args[3] if args[2] == "network-rule" else "show"
         self.calls.append((action, args[:]))
+
         if action == "show":
-            return {"properties": {"networkAcls": copy.deepcopy(self.acl)}}
+            return self._show()
+
         assert output == "none"
-        ip = args[args.index("--ip-address") + 1]
-        if self.fail == (action, "before"):
-            self.fail = None
-            raise foundry.FoundryError("simulated failure before mutation")
+        self._change_rule(action, args[args.index("--ip-address") + 1])
+
+    def _deployment_states(self, args):
+        # The name is quoted inside the --query argument.
+        deployment_name = args[-1].split("'")[1]
+        status = self.deployment_status.get(deployment_name)
+        return [{"state": status}] if status else []
+
+    def _show(self):
+        properties: dict[str, object] = {"networkAcls": copy.deepcopy(self.acl)}
+
+        if self.public_network_access is not OMITTED:
+            properties["publicNetworkAccess"] = self.public_network_access
+
+        return {"properties": properties}
+
+    def _change_rule(self, action, ip):
+        self._fail_if_requested(action, "before")
+
         if action == "add":
             if self.acl["ipRules"] is None:
                 self.acl["ipRules"] = []
@@ -53,16 +95,21 @@ class FakeAzure:
             self.acl["ipRules"] = [r for r in self.acl["ipRules"] if r["value"] != ip]
         else:
             raise AssertionError(action)
-        if self.fail == (action, "after"):
+
+        self._fail_if_requested(action, "after")
+
+    def _fail_if_requested(self, action, moment):
+        if self.fail == (action, moment):
             self.fail = None
-            raise foundry.FoundryError("simulated failure after mutation")
+            raise foundry.FoundryError(f"simulated failure {moment} mutation")
 
 
 class FirewallTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.azure = FakeAzure([{"value": OLD + "/32"}, {"value": "9.9.9.0/24"},
-                                {"value": "4.2.2.2"}])
+        self.azure = FakeAzure(
+            [{"value": OLD + "/32"}, {"value": "9.9.9.0/24"}, {"value": "4.2.2.2"}]
+        )
         self.enterContext(mock.patch.object(transport, "az", side_effect=self.azure))
 
     def update(self, **kwargs):
@@ -78,48 +125,73 @@ class FirewallTests(unittest.TestCase):
     def test_add_before_remove_and_preserve_acl_and_idempotence(self):
         self.remember()
         before = copy.deepcopy(self.azure.acl)
+
         self.assertEqual(self.update(public_ip=NEW), NEW)
+
         actions = [action for action, _ in self.azure.calls]
+
         self.assertLess(actions.index("add"), actions.index("remove"))
-        remove_args = next(args for action, args in self.azure.calls if action == "remove")
+
+        remove_args = next(
+            args for action, args in self.azure.calls if action == "remove"
+        )
+
         self.assertEqual(remove_args[-1], OLD + "/32")
-        self.assertEqual(self.azure.acl["ipRules"], before["ipRules"][1:] + [{"value": NEW + "/32"}])
+        self.assertEqual(
+            self.azure.acl["ipRules"], [*before["ipRules"][1:], {"value": NEW + "/32"}]
+        )
+
         for key in ("defaultAction", "virtualNetworkRules", "bypass"):
             self.assertEqual(self.azure.acl[key], before[key])
+
         self.azure.calls.clear()
         self.update(public_ip=NEW)
-        self.assertFalse(any(action in ("add", "remove") for action, _ in self.azure.calls))
+
+        self.assertFalse(
+            any(action in ("add", "remove") for action, _ in self.azure.calls)
+        )
         self.assertEqual(json.loads(self.state_path().read_text())["managed"], NEW)
 
     def test_adoption_requires_old_and_never_guesses(self):
         with self.assertRaises(foundry.FoundryError):
             self.update(public_ip=NEW)
+
         self.assertEqual([x[0] for x in self.azure.calls], ["show"])
+
         with self.assertRaisesRegex(foundry.FoundryError, "does not match"):
             self.update(public_ip=NEW, old_ip="4.2.2.3")
+
         self.update(public_ip=NEW, old_ip=OLD)
+
         self.assertIn({"value": "4.2.2.2"}, self.azure.acl["ipRules"])
         self.assertIn({"value": "9.9.9.0/24"}, self.azure.acl["ipRules"])
+
         with self.assertRaises(foundry.FoundryError):
             self.update(public_ip=OLD, old_ip="4.2.2.2")
 
     def test_empty_acl_and_existing_new_rule(self):
         self.azure.acl["ipRules"] = None
         self.azure.acl["virtualNetworkRules"] = None
+
         self.assertEqual(self.update(public_ip=NEW), NEW)
         self.assertIsNone(self.azure.acl["virtualNetworkRules"])
+
         self.azure.calls.clear()
         self.update(public_ip=NEW)
+
         self.assertNotIn("add", [x[0] for x in self.azure.calls])
 
     def test_existing_new_rule_is_not_adopted_even_after_retry(self):
         self.remember()
         unrelated = {"value": "4.2.2.2"}
         self.azure.fail = ("remove", "after")
+
         with self.assertRaises(foundry.FoundryError):
             self.update(public_ip=unrelated["value"])
+
         self.update(public_ip=unrelated["value"])
         self.update(public_ip=NEW)
+
         self.assertIn(unrelated, self.azure.acl["ipRules"])
         self.assertNotIn({"value": OLD + "/32"}, self.azure.acl["ipRules"])
 
@@ -128,27 +200,41 @@ class FirewallTests(unittest.TestCase):
         path = self.state_path()
         data = json.loads(path.read_bytes())
         path.write_text(json.dumps(dict(data, version=1)), encoding="utf-8")
+
         with self.assertRaisesRegex(foundry.FoundryError, "Specify --old-ip"):
             self.update(public_ip=NEW)
+
         self.assertEqual([action for action, _ in self.azure.calls], ["show"])
+
         self.update(public_ip=NEW, old_ip=OLD)
+
         self.assertNotIn({"value": OLD + "/32"}, self.azure.acl["ipRules"])
 
     def test_legacy_pending_update_requires_confirmation_before_removing_old_rule(self):
         self.remember()
         path = self.state_path()
         data = json.loads(path.read_bytes())
-        path.write_text(json.dumps(dict(data, version=1, pending={"old": OLD, "new": NEW})), encoding="utf-8")
+        path.write_text(
+            json.dumps(dict(data, version=1, pending={"old": OLD, "new": NEW})),
+            encoding="utf-8",
+        )
+
         with self.assertRaisesRegex(foundry.FoundryError, f"--old-ip {OLD}"):
             self.update(public_ip=NEW)
+
         self.assertEqual([action for action, _ in self.azure.calls], ["show"])
+
         self.update(public_ip=NEW, old_ip=OLD)
+
         self.assertNotIn({"value": OLD + "/32"}, self.azure.acl["ipRules"])
 
     def test_explicitly_adopt_existing_rule_without_changing_remote_rules(self):
         self.update(public_ip=OLD, old_ip=OLD)
+
         self.assertFalse(any(action != "show" for action, _ in self.azure.calls))
+
         self.update(public_ip=NEW)
+
         self.assertNotIn({"value": OLD + "/32"}, self.azure.acl["ipRules"])
 
     def test_failed_mutations_retry_after_ambiguous_outcomes(self):
@@ -157,19 +243,28 @@ class FirewallTests(unittest.TestCase):
                 with self.subTest(action=action, when=when):
                     root = self.root / (action + when)
                     azure = FakeAzure([{"value": OLD + "/32"}, {"value": "9.9.9.0/24"}])
+
                     with mock.patch.object(transport, "az", side_effect=azure):
                         with firewall.deployment(root, SUB, GROUP, NAME, OLD) as begin:
                             begin()
+
                         azure.fail = (action, when)
+
                         with self.assertRaises(foundry.FoundryError):
                             firewall.update(root, SUB, GROUP, NAME, public_ip=NEW)
+
                         if action == "add":
                             self.assertIn({"value": OLD + "/32"}, azure.acl["ipRules"])
+
                         with self.assertRaises(foundry.FoundryError):
                             firewall.update(root, SUB, GROUP, NAME, public_ip="4.2.2.2")
+
                         firewall.update(root, SUB, GROUP, NAME, public_ip=NEW)
-                    self.assertEqual(azure.acl["ipRules"], [{"value": "9.9.9.0/24"},
-                                                            {"value": NEW + "/32"}])
+
+                    self.assertEqual(
+                        azure.acl["ipRules"],
+                        [{"value": "9.9.9.0/24"}, {"value": NEW + "/32"}],
+                    )
 
     def test_unconfirmed_add_never_removes_old(self):
         self.remember()
@@ -179,14 +274,83 @@ class FirewallTests(unittest.TestCase):
             if args[:4] == ["cognitiveservices", "account", "network-rule", "add"]:
                 real_azure.calls.append(("add", args))
                 return None
+
             return real_azure(args, subscription, output)
 
-        with mock.patch.object(transport, "az", side_effect=stale_add):
-            with self.assertRaises(foundry.FoundryError):
-                self.update(public_ip=NEW)
+        with (
+            mock.patch.object(transport, "az", side_effect=stale_add),
+            self.assertRaises(foundry.FoundryError),
+        ):
+            self.update(public_ip=NEW)
+
         self.assertIn({"value": OLD + "/32"}, self.azure.acl["ipRules"])
         self.assertNotIn("remove", [action for action, _ in self.azure.calls])
+
         self.update(public_ip=NEW)
+
+    def test_disabled_public_access_preserves_rules_and_ownership(self):
+        self.remember()
+        self.azure.public_network_access = "Disabled"
+        state = self.state_path().read_bytes()
+        self.azure.acl["ipRules"].append({"value": NEW + "/32"})
+
+        with self.assertRaisesRegex(foundry.FoundryError, "cannot grant public access"):
+            self.update(public_ip=NEW)
+
+        self.assertEqual([action for action, _ in self.azure.calls], ["show"])
+        self.assertEqual(self.state_path().read_bytes(), state)
+        self.assertIn({"value": OLD + "/32"}, self.azure.acl["ipRules"])
+
+    def interrupt_deployment(self, ip, status):
+        """Journal a deployment to ``ip`` that stops before it can report success."""
+
+        with (
+            self.assertRaises(KeyboardInterrupt),
+            firewall.deployment(self.root, SUB, GROUP, NAME, ip) as begin,
+        ):
+            deployment_name = begin()
+            raise KeyboardInterrupt
+
+        self.azure.deployment_status[deployment_name] = status
+        self.azure.operations[deployment_name] = []
+
+    def test_redeploy_recovers_interrupted_deployment_while_public_access_disabled(
+        self,
+    ):
+        for status in ("Succeeded", "Failed"):
+            with self.subTest(status=status):
+                self.azure.public_network_access = "Enabled"
+                self.remember()
+                self.interrupt_deployment(NEW, status)
+                self.azure.public_network_access = "Disabled"
+
+                self.remember("4.4.4.4")
+
+                state = json.loads(self.state_path().read_text())
+
+                self.assertEqual(state["managed"], "4.4.4.4")
+                self.assertIsNone(state["pending"])
+
+    def test_update_refuses_disabled_public_access_after_interrupted_deployment(self):
+        self.remember()
+        self.interrupt_deployment(NEW, "Failed")
+        self.azure.public_network_access = "Disabled"
+        self.azure.calls.clear()
+
+        with self.assertRaisesRegex(foundry.FoundryError, "cannot grant public access"):
+            self.update(public_ip=NEW)
+
+        self.assertNotIn("add", [action for action, _ in self.azure.calls])
+        self.assertNotIn("remove", [action for action, _ in self.azure.calls])
+
+    def test_unreported_public_network_access_means_enabled(self):
+        for value, ip in ((None, NEW), (OMITTED, "4.4.4.4")):
+            with self.subTest(value=value):
+                self.azure.public_network_access = "Enabled"
+                self.remember()
+                self.azure.public_network_access = value
+
+                self.assertEqual(self.update(public_ip=ip, old_ip=OLD), ip)
 
     def test_persist_failure_before_and_after_mutation(self):
         self.remember()
@@ -196,47 +360,84 @@ class FirewallTests(unittest.TestCase):
         def save(*args):
             nonlocal calls
             calls += 1
+
             if calls == 2:
                 raise OSError("disk full")
+
             return actual_save(*args)
 
-        with mock.patch.object(firewall, "_save", side_effect=save):
-            with self.assertRaises(OSError):
-                self.update(public_ip=NEW)
-        self.assertEqual(json.loads(self.state_path().read_text())["pending"],
-                         {"old": OLD, "new": NEW, "manage_new": True})
+        with (
+            mock.patch.object(firewall, "_save", side_effect=save),
+            self.assertRaises(OSError),
+        ):
+            self.update(public_ip=NEW)
+
+        self.assertEqual(
+            json.loads(self.state_path().read_text())["pending"],
+            {"old": OLD, "new": NEW, "manage_new": True},
+        )
+
         self.update(public_ip=NEW)
+
         self.assertEqual(json.loads(self.state_path().read_text())["managed"], NEW)
+
         with mock.patch.object(firewall, "_save", side_effect=OSError("disk full")):
             self.azure.calls.clear()
+
             with self.assertRaises(OSError):
                 self.update(public_ip=OLD)
+
             self.assertNotIn("add", [x[0] for x in self.azure.calls])
 
     def test_malformed_rules_and_state_fail_closed(self):
         self.remember()
-        for acl in (None, {"defaultAction": "Deny", "ipRules": [{"value": "garbage"}]},
-                    {"defaultAction": "invalid", "ipRules": []}):
+
+        for acl in (
+            None,
+            {"defaultAction": "Deny", "ipRules": [{"value": "garbage"}]},
+            {"defaultAction": "invalid", "ipRules": []},
+        ):
             self.azure.acl = acl
             self.azure.calls.clear()
+
             with self.assertRaises(foundry.FoundryError):
                 self.update(public_ip=NEW)
+
             self.assertEqual([x[0] for x in self.azure.calls], ["show"])
+
         self.state_path().write_text('{"broken": true}', encoding="utf-8")
         self.azure.calls.clear()
+
         with self.assertRaises(foundry.FoundryError):
             self.update(public_ip=NEW)
+
         self.assertEqual(self.azure.calls, [])
 
     def test_invalid_inputs_and_target_isolation(self):
-        for bad in ("127.0.0.1", "10.0.0.1", "224.0.0.1", "8.8.8.8/32", "::1", "nope", ""):
+        for bad in (
+            "127.0.0.1",
+            "10.0.0.1",
+            "224.0.0.1",
+            "8.8.8.8/32",
+            "::1",
+            "nope",
+            "",
+        ):
             with self.subTest(bad=bad), self.assertRaises(foundry.FoundryError):
                 self.update(public_ip=bad)
+
         self.assertFalse(self.azure.calls)
+
         self.remember()
-        self.assertEqual(firewall._state_path(self.root, firewall._target(SUB.upper(), GROUP.lower(), NAME.upper())),
-                         self.state_path())
+
+        self.assertEqual(
+            firewall._state_path(
+                self.root, firewall._target(SUB.upper(), GROUP.lower(), NAME.upper())
+            ),
+            self.state_path(),
+        )
         self.assertNotEqual(self.state_path("another-group"), self.state_path())
+
         if os.name != "nt":
             self.assertEqual(self.state_path().stat().st_mode & 0o777, 0o600)
 
@@ -244,86 +445,187 @@ class FirewallTests(unittest.TestCase):
         self.remember()
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = (NEW + "\n").encode("ascii")
-        with mock.patch.object(transport.urllib.request, "urlopen", return_value=response) as get:
+
+        with mock.patch.object(
+            transport.urllib.request, "urlopen", return_value=response
+        ) as get:
             self.update()
+
         get.assert_called_once_with("https://api.ipify.org", timeout=10)
-        with mock.patch.object(transport.urllib.request, "urlopen", side_effect=OSError):
-            with self.assertRaises(foundry.FoundryError):
-                self.update()
+
+        with (
+            mock.patch.object(transport.urllib.request, "urlopen", side_effect=OSError),
+            self.assertRaises(foundry.FoundryError),
+        ):
+            self.update()
 
     def test_concurrent_operation_rejected_and_lock_released(self):
-        with firewall._locked(self.state_path()):
-            with self.assertRaises(BlockingIOError):
-                self.remember()
+        with (
+            firewall._locked(self.state_path()),
+            self.assertRaises(BlockingIOError),
+        ):
+            self.remember()
+
         self.remember()
 
     def test_partial_deploy_recovers_account_acl_after_model_failure(self):
         self.remember()
         unrelated = self.azure.acl["ipRules"][1:]
 
-        def deploy(command, subscription, output):
-            if command[:2] == ["group", "create"]:
-                return
+        def deploy(command, subscription, output="json"):
+            if command[:2] == ["group", "exists"]:
+                return True
+
+            if command[:2] == ["resource", "list"]:
+                return [ACCOUNT_ID]
+
             self.assertEqual(command[:3], ["deployment", "group", "create"])
+
             deployment_name = command[command.index("--name") + 1]
             journal = json.loads(self.state_path().read_bytes())
-            self.assertEqual(journal["pending"], {"deployment": deployment_name, "new": NEW})
+
+            self.assertEqual(
+                journal["pending"], {"deployment": deployment_name, "new": NEW}
+            )
+
             self.azure.deployment_status[deployment_name] = "Failed"
             self.azure.operations[deployment_name] = [
-                {"resource": ACCOUNT_ID.upper(), "action": "Create", "state": "Succeeded"},
-                {"resource": ACCOUNT_ID + "/deployments/astra", "action": "Create", "state": "Failed"},
+                {
+                    "resource": ACCOUNT_ID.upper(),
+                    "action": "Create",
+                    "state": "Succeeded",
+                },
+                {
+                    "resource": ACCOUNT_ID + "/deployments/astra",
+                    "action": "Create",
+                    "state": "Failed",
+                },
             ]
             self.azure.acl["ipRules"] = [{"value": NEW + "/32"}, *unrelated]
             raise foundry.FoundryError("simulated model deployment failure")
 
-        with (mock.patch.object(foundry, "ROOT", self.root), mock.patch.object(foundry, "az", side_effect=deploy),
-              redirect_stdout(StringIO())):
-            args = foundry.parser().parse_args(["deploy", "--subscription", SUB, "--resource-group", GROUP,
-                                                "--name", NAME, "--public-ip", NEW, "--capacity", "10"])
-            with self.assertRaisesRegex(foundry.FoundryError, "model deployment failure"):
-                foundry.deploy(args)
-        self.update(public_ip=OLD)
-        self.assertEqual(self.azure.acl["ipRules"], [*unrelated, {"value": OLD + "/32"}])
+        with (
+            mock.patch.object(foundry_account, "ROOT", self.root),
+            mock.patch.object(transport, "az", side_effect=deploy),
+            redirect_stdout(StringIO()),
+        ):
+            args = foundry.parser().parse_args(
+                [
+                    "deploy",
+                    "--subscription",
+                    SUB,
+                    "--resource-group",
+                    GROUP,
+                    "--name",
+                    NAME,
+                    "--public-ip",
+                    NEW,
+                    "--capacity",
+                    "10",
+                    "--allow-existing-account",
+                ]
+            )
 
-    def test_interrupted_arm_does_not_adopt_unconfirmed_rule_or_race_running_write(self):
+            with self.assertRaisesRegex(
+                foundry.FoundryError, "model deployment failure"
+            ):
+                foundry_deploy.deploy(args)
+
+        self.update(public_ip=OLD)
+
+        self.assertEqual(
+            self.azure.acl["ipRules"], [*unrelated, {"value": OLD + "/32"}]
+        )
+
+    def test_interrupted_arm_does_not_adopt_unconfirmed_rule_or_race_running_write(
+        self,
+    ):
         self.remember()
         existing = "4.2.2.2"
-        with self.assertRaises(KeyboardInterrupt), firewall.deployment(self.root, SUB, GROUP, NAME, existing) as begin:
+
+        with (
+            self.assertRaises(KeyboardInterrupt),
+            firewall.deployment(self.root, SUB, GROUP, NAME, existing) as begin,
+        ):
             deployment_name = begin()
             raise KeyboardInterrupt
+
         with self.assertRaisesRegex(foundry.FoundryError, "was not found"):
             self.update(public_ip=NEW)
+
         self.assertEqual(self.azure.calls, [])
 
         self.azure.deployment_status[deployment_name] = "Running"
+
         with self.assertRaisesRegex(foundry.FoundryError, "not confirmed finished"):
             self.update(public_ip=NEW, old_ip=existing)
+
         self.assertEqual(self.azure.calls, [])
 
         self.azure.deployment_status[deployment_name] = "Failed"
         self.azure.operations[deployment_name] = [
             {"resource": ACCOUNT_ID, "action": "Read", "state": "Succeeded"},
-            {"resource": ACCOUNT_ID + "/deployments/astra", "action": "Create", "state": "Succeeded"},
+            {
+                "resource": ACCOUNT_ID + "/deployments/astra",
+                "action": "Create",
+                "state": "Succeeded",
+            },
         ]
-        with self.assertRaisesRegex(foundry.FoundryError, f"confirm with --old-ip {existing}"):
+
+        with self.assertRaisesRegex(
+            foundry.FoundryError, f"confirm with --old-ip {existing}"
+        ):
             self.update(public_ip=NEW)
+
         self.assertTrue(all(action == "show" for action, _ in self.azure.calls))
         self.assertIn({"value": existing}, self.azure.acl["ipRules"])
+
         self.update(public_ip=NEW, old_ip=existing)
+
         self.assertNotIn({"value": existing}, self.azure.acl["ipRules"])
         self.assertIn({"value": OLD + "/32"}, self.azure.acl["ipRules"])
 
     def test_deploy_then_firewall_reuses_managed_ip_and_selected_account(self):
-        group_flags = ["--subscription", "dev subscription", "--resource-group", GROUP, "--name", NAME]
-        target = {"target": {"subscription": SUB, "resource_group": GROUP, "name": NAME},
-                  "endpoint": "https://my-foundry.openai.azure.com", "api_key": "test-only"}
-        with mock.patch.object(foundry, "ROOT", self.root), redirect_stdout(StringIO()):
-            path = foundry.credentials_path()
+        group_flags = [
+            "--subscription",
+            "dev subscription",
+            "--resource-group",
+            GROUP,
+            "--name",
+            NAME,
+        ]
+        target = {
+            "target": {"subscription": SUB, "resource_group": GROUP, "name": NAME},
+            "endpoint": "https://my-foundry.openai.azure.com",
+            "api_key": "test-only",
+        }
+
+        with (
+            mock.patch.object(foundry_account, "ROOT", self.root),
+            redirect_stdout(StringIO()),
+        ):
+            path = foundry_account.credentials_path()
             path.parent.mkdir()
             path.write_text(json.dumps(target))
-            with mock.patch.object(foundry, "az", side_effect=[SUB, None, None]):
-                self.assertEqual(foundry.main(["deploy", *group_flags, "--public-ip", OLD]), 0)
+
+            with mock.patch.object(
+                transport, "az", side_effect=[SUB, True, [ACCOUNT_ID], None]
+            ):
+                self.assertEqual(
+                    foundry.main(
+                        [
+                            "deploy",
+                            *group_flags,
+                            "--public-ip",
+                            OLD,
+                            "--allow-existing-account",
+                        ]
+                    ),
+                    0,
+                )
+
             self.assertEqual(foundry.main(["firewall", "--public-ip", NEW]), 0)
+
         self.assertNotIn({"value": OLD + "/32"}, self.azure.acl["ipRules"])
         self.assertIn({"value": "9.9.9.0/24"}, self.azure.acl["ipRules"])
 

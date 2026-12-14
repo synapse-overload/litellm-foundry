@@ -17,7 +17,11 @@ __pycache__/
 *.py[cod]
 /.pytest_cache/
 /.ruff_cache/
+/.mypy_cache/
 /main.json
 /*.log
 /*quotas.txt
 /tmp*/
+
+# Local work notes kept by coding agents
+/work/
