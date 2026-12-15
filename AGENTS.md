@@ -20,8 +20,12 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `scripts/foundry_firewall.py` | IP rule replacement and the deployment journal |
 | `scripts/foundry_azure.py` | the only place that runs Azure CLI |
 | `scripts/foundry_deployments.py`, `scripts/foundry_capacity.py` | deployment snapshot and capacity preflight |
-| `scripts/foundry_backoff.py` | retry pacing inside the proxy |
+| `scripts/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
+| `scripts/foundry_backoff.py` | LiteLLM integration of admission: dispatch, retries, callbacks |
+| `scripts/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |
+| `scripts/foundry_budget.py`, `scripts/foundry_estimate.py`, `scripts/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
 | `main.bicep`, `foundry-models.json` | infrastructure and the pinned models |
+| `docs/admission-control.md` | why admission control works the way it does |
 | `.agents/skills/` | third-party agent skills for this project only; see its `README.md` |
 
 ## Commands
