@@ -8,10 +8,12 @@ import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING or __package__:
+    from .foundry_admission import settings_for
     from .private_files import _reject_links, atomic_write
     from .upstream_credentials import responses_endpoint
 else:
     # Run directly from the scripts directory, without the package.
+    from foundry_admission import settings_for
     from private_files import _reject_links, atomic_write
     from upstream_credentials import responses_endpoint
 
@@ -30,10 +32,13 @@ Row = dict[str, Any]
 # --- Proxy policy -------------------------------------------------------------
 
 
-def load_policy(path: Path) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
-    """Read the proxy policy and split off the local rate caps.
+def load_policy(
+    path: Path,
+) -> tuple[dict[str, Any], dict[str, dict[str, int]], dict[str, Any] | None]:
+    """Read the proxy policy and split off the parts LiteLLM does not know.
 
-    Returns the LiteLLM settings and the caps keyed by casefolded deployment name.
+    Returns the LiteLLM settings, the local caps keyed by casefolded deployment
+    name, and the ``foundry_admission`` section (None when absent).
     """
     import yaml
 
@@ -52,7 +57,29 @@ def load_policy(path: Path) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
     if not isinstance(policy, dict) or set(policy) - {"local_caps"}:
         raise ValueError("Expected only local_caps under foundry_sync.")
 
-    return config, _normalize_caps(policy.get("local_caps", {}))
+    admission = config.pop("foundry_admission", None)
+    _check_admission(admission)
+
+    return config, _normalize_caps(policy.get("local_caps", {})), admission
+
+
+def _check_admission(admission: Any) -> None:
+    """Validate foundry_admission now, so a mistake stops startup."""
+    if admission is None:
+        return
+    if not isinstance(admission, dict):
+        raise ValueError("foundry_admission must be a map of settings.")
+
+    overrides = admission.get("deployments") or {}
+    if not isinstance(overrides, dict) or not all(
+        isinstance(name, str) and MODEL_NAME.fullmatch(name) for name in overrides
+    ):
+        raise ValueError("foundry_admission.deployments must map deployment names.")
+
+    # Checking the defaults and each override validates every value.
+    settings_for(admission, "")
+    for name in overrides:
+        settings_for(admission, name)
 
 
 def _normalize_caps(caps: Any) -> dict[str, dict[str, int]]:
@@ -319,7 +346,7 @@ def effective_config(
             "'uv run foundry sync-deployments' for the account used by the proxy."
         )
 
-    config, caps = load_policy(path)
+    config, caps, admission = load_policy(path)
     notes: list[str] = []
     routes = []
 
@@ -335,7 +362,10 @@ def effective_config(
             notes.append(f"Omitting {row['name']}: {reason} (per deployment snapshot).")
             continue
 
-        routes.append(_route(row, caps.get(key, {}), notes))
+        route = _route(row, caps.get(key, {}), notes)
+        if (settings := settings_for(admission, row["name"])) is not None:
+            route["model_info"]["foundry_admission"] = settings.as_dict()
+        routes.append(route)
 
     if not routes:
         raise ValueError(

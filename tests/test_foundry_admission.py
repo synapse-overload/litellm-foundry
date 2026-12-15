@@ -1,0 +1,537 @@
+import asyncio
+from dataclasses import replace
+import unittest
+from unittest.mock import patch
+
+from scripts import foundry_admission as admission
+from scripts import foundry_budget
+from scripts.foundry_admission import (
+    AdmissionController,
+    AdmissionRejected,
+    AdmissionSettings,
+    settings_for,
+)
+from scripts.foundry_estimate import Estimate
+from scripts.foundry_ratelimit import RateLimitHeaders
+from tests.fakes import FakeClock, settle
+
+
+def estimate(
+    tokens, *, output=0, prior=0, continuation="none", confidence="calibrated"
+):
+    return Estimate(
+        input_tokens=tokens,
+        input_reserved=tokens,
+        output_reserved=output,
+        max_output_tokens=None,
+        prior_context_tokens=prior,
+        raw_body_tokens=tokens - prior,
+        continuation=continuation,
+        confidence=confidence,
+        effort="default",
+        images=0,
+    )
+
+
+class AdmissionTestCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # Exact one-minute windows keep the expected times readable; the guard
+        # itself is tested with the budget.
+        self.enterContext(patch.object(foundry_budget, "EXPIRY_GUARD_SECONDS", 0.0))
+        self.clock = FakeClock()
+        self.controller = AdmissionController(self.clock)
+
+    def deployment(self, tpm=100_000, rpm=None, **settings):
+        return self.controller.deployment(
+            "astra",
+            tpm=tpm,
+            rpm=rpm,
+            settings=AdmissionSettings(**settings),
+        )
+
+    def admit(self, deployment, tokens, *, flow="-", wait=180.0, call_id=None):
+        """Start one admission as a task; returns the task."""
+        cost = deployment.admission_cost(estimate(tokens))
+        return asyncio.create_task(
+            deployment.admit(
+                estimate(tokens),
+                cost,
+                flow=flow,
+                arrival=self.controller.next_arrival(),
+                deadline=self.clock.now() + wait,
+                call_id=call_id,
+            )
+        )
+
+    def window_tokens(self, deployment):
+        return deployment.budget.tokens_used(self.clock.now())
+
+
+class SharedBudgetTests(AdmissionTestCase):
+    async def test_concurrent_sessions_share_one_coherent_budget(self):
+        d = self.deployment(tpm=100_000)
+        tasks = [self.admit(d, 30_000, flow=f"session-{n}") for n in range(5)]
+        await settle()
+
+        done = [t for t in tasks if t.done()]
+        self.assertEqual(len(done), 3)
+        self.assertEqual(self.window_tokens(d), 90_000)
+        self.assertEqual(len(d.waiters), 2)
+
+        await self.clock.advance(60)
+        self.assertTrue(all(t.done() for t in tasks))
+        self.assertEqual(self.window_tokens(d), 60_000)
+
+    async def test_waiting_uses_one_timer_instead_of_polling(self):
+        d = self.deployment(tpm=10_000)
+        first = self.admit(d, 10_000)
+        waiting = [self.admit(d, 1_000) for _ in range(10)]
+        await settle()
+
+        self.assertTrue(first.done())
+        self.assertEqual(self.clock.pending_sleepers, 1)
+        self.assertEqual(self.clock.sleeps, [60.0])
+
+        await self.clock.advance(60)
+        self.assertTrue(all(t.done() for t in waiting))
+        self.assertEqual(len(self.clock.sleeps), 1)
+
+    async def test_settling_below_the_reservation_admits_waiters_at_once(self):
+        d = self.deployment(tpm=100_000)
+        running = self.admit(d, 60_000)
+        waiting = self.admit(d, 50_000)
+        await settle()
+        self.assertFalse(waiting.done())
+
+        d.settle_success(running.result(), 9_000, 1_000, None)
+        await settle()
+
+        self.assertTrue(waiting.done())
+        self.assertEqual(self.window_tokens(d), 60_000)
+
+    async def test_usage_above_the_reservation_is_charged_when_it_is_known(self):
+        d = self.deployment(tpm=100_000)
+        task = self.admit(d, 10_000)
+        await settle()
+
+        await self.clock.advance(30)
+        d.settle_success(task.result(), 40_000, 5_000, "resp_1")
+
+        self.assertEqual(self.window_tokens(d), 45_000)
+        await self.clock.advance(31)  # The original charge has aged out.
+        self.assertEqual(self.window_tokens(d), 35_000)
+        self.assertEqual(
+            self.controller.estimator.estimate(
+                "astra", {"previous_response_id": "resp_1"}, d.settings.estimator()
+            ).prior_context_tokens,
+            45_000,
+        )
+
+    async def test_requests_arriving_in_a_burst_are_paced_by_short_rpm_windows(self):
+        d = self.deployment(tpm=None, rpm=60, rpm_intervals_seconds=[1.0, 10.0])
+        tasks = [self.admit(d, 10) for _ in range(12)]
+        await settle()
+        self.assertEqual(sum(t.done() for t in tasks), 1)  # 1 per second, 10 per 10 s
+
+        for _ in range(9):
+            await self.clock.advance(1)
+        self.assertEqual(sum(t.done() for t in tasks), 10)
+
+        await self.clock.advance(1)  # The 10-second window is still full.
+        self.assertEqual(sum(t.done() for t in tasks), 11)
+
+
+class FairnessTests(AdmissionTestCase):
+    async def test_a_new_session_is_not_stuck_behind_a_long_running_one(self):
+        d = self.deployment(tpm=10_000)
+        agent = [self.admit(d, 2_000, flow="agent") for _ in range(10)]
+        await settle()
+        self.assertEqual(sum(t.done() for t in agent), 5)
+
+        newcomer = self.admit(d, 2_000, flow="newcomer")
+        await settle()
+        await self.clock.advance(60)
+
+        # The newcomer used nothing in the last minute, so it goes first.
+        self.assertTrue(newcomer.done())
+        self.assertEqual(sum(t.done() for t in agent), 9)
+
+    async def test_sustained_competition_shares_capacity_evenly(self):
+        d = self.deployment(tpm=12_000)
+        served = {"a": 0, "b": 0, "c": 0}
+
+        async def client(flow):
+            while True:
+                await d.admit(
+                    estimate(1_000),
+                    1_000,
+                    flow=flow,
+                    arrival=self.controller.next_arrival(),
+                    deadline=self.clock.now() + 1_000,
+                    call_id=None,
+                )
+                served[flow] += 1
+                await self.clock.sleep(5)  # The request itself takes time.
+
+        # Flow "a" starts first and would take everything under plain FIFO.
+        clients = [asyncio.create_task(client(flow)) for flow in ("a", "b", "c")]
+        for _ in range(10):
+            await self.clock.advance(60)
+        for task in clients:
+            task.cancel()
+        await settle()
+
+        counts = sorted(served.values())
+        self.assertGreater(counts[0], 30)
+        self.assertLessEqual(counts[-1] - counts[0], 12)
+
+    async def test_small_requests_backfill_without_delaying_the_head(self):
+        d = self.deployment(tpm=100_000)
+        early = self.admit(d, 50_000)
+        await settle()
+        await self.clock.advance(30)
+        late = self.admit(d, 20_000)
+        await settle()
+
+        # 30,000 tokens are free. The head needs 60,000, which it gets when the
+        # early charge leaves at t=60, leaving 20,000 + 60,000 in the window.
+        big = self.admit(d, 60_000)
+        await settle()
+        # Fits now, and 20,000 + 15,000 + 60,000 still fits at t=60.
+        small = self.admit(d, 15_000)
+        # Fits now too, but 20,000 + 15,000 + 10,000 + 60,000 would not.
+        delayer = self.admit(d, 10_000)
+        await settle()
+
+        self.assertTrue(early.done() and late.done() and small.done())
+        self.assertFalse(big.done())
+        self.assertFalse(delayer.done())
+
+        await self.clock.advance(30)
+        self.assertTrue(big.done())
+        self.assertFalse(delayer.done())
+        self.assertLessEqual(self.window_tokens(d), 100_000)
+
+    async def test_a_large_request_is_not_starved_by_a_stream_of_small_ones(self):
+        d = self.deployment(tpm=50_000)
+        filler = self.admit(d, 45_000)
+        await settle()
+        large = self.admit(d, 40_000)
+        await settle()
+
+        smalls = []
+        for _ in range(30):
+            smalls.append(self.admit(d, 4_000, flow="chatty"))
+            await self.clock.advance(2)
+
+        self.assertTrue(filler.done() and large.done())
+        self.assertLessEqual(self.window_tokens(d), 50_000)
+
+
+class CancellationAndExpiryTests(AdmissionTestCase):
+    async def test_client_cancellation_while_queued_leaves_no_trace(self):
+        d = self.deployment(tpm=10_000)
+        self.admit(d, 10_000)
+        queued = self.admit(d, 5_000)
+        await settle()
+
+        queued.cancel()
+        await settle()
+
+        self.assertTrue(queued.cancelled())
+        self.assertEqual(d.waiters, [])
+        self.assertEqual(self.window_tokens(d), 10_000)
+        self.assertEqual(d.counters["cancelled_in_queue"], 1)
+
+    async def test_cancellation_after_admission_but_before_dispatch_refunds(self):
+        d = self.deployment(tpm=10_000)
+        running = self.admit(d, 10_000)
+        queued = self.admit(d, 5_000)
+        await settle()
+
+        # Free capacity and cancel in the same step, before the waiter resumes.
+        d.settle_success(running.result(), 1_000, 0, None)
+        queued.cancel()
+        await settle()
+
+        self.assertTrue(queued.cancelled())
+        self.assertEqual(self.window_tokens(d), 1_000)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_maximum_wait_returns_429_with_retry_hints_and_diagnostics(self):
+        d = self.deployment(tpm=10_000)
+        self.admit(d, 10_000)
+        queued = self.admit(d, 6_000, wait=20)
+        await settle()
+
+        await self.clock.advance(20)
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            queued.result()
+        rejected = caught.exception
+        self.assertEqual((rejected.status, rejected.code), (429, "queue_timeout"))
+        self.assertEqual(
+            rejected.headers(), {"retry-after-ms": "40000", "retry-after": "40"}
+        )
+        self.assertEqual(rejected.diagnostics["reason"], "tpm")
+        self.assertEqual(rejected.diagnostics["effective_tpm"], 10_000)
+        self.assertEqual(d.waiters, [])
+        self.assertEqual(d.counters["expired_in_queue"], 1)
+
+    async def test_a_full_queue_refuses_immediately(self):
+        d = self.deployment(tpm=10_000, max_queue=2)
+        self.admit(d, 10_000)
+        first, second = self.admit(d, 1), self.admit(d, 1)
+        third = self.admit(d, 1)
+        await settle()
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            third.result()
+        self.assertEqual(caught.exception.code, "queue_full")
+        self.assertFalse(first.done() or second.done())
+
+    async def test_cooldown_past_the_deadline_refuses_without_queueing(self):
+        d = self.deployment()
+        d.cooldown(300_000)
+        task = self.admit(d, 1, wait=180)
+        await settle()
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            task.result()
+        self.assertEqual(caught.exception.code, "deployment_cooling_down")
+        self.assertEqual(caught.exception.retry_after_ms, 300_000)
+
+    async def test_a_temporarily_reduced_limit_is_reported_when_waiting_fails(self):
+        d = self.deployment(tpm=100_000, reduction_hold_seconds=600)
+        first = self.admit(d, 10_000)
+        await settle()
+        d.observe(RateLimitHeaders(limit_tokens=20_000), first.result())
+
+        queued = self.admit(d, 15_000, wait=30)
+        await settle()
+        await self.clock.advance(30)
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            queued.result()
+        self.assertEqual(
+            caught.exception.diagnostics["reason"], "tpm_temporarily_reduced"
+        )
+        self.assertEqual(caught.exception.diagnostics["effective_tpm"], 20_000)
+        self.assertEqual(d.counters["reductions_detected"], 1)
+
+    async def test_a_waiter_resumes_when_the_reduction_expires(self):
+        d = self.deployment(tpm=100_000, reduction_hold_seconds=30)
+        first = self.admit(d, 0)
+        await settle()
+        d.observe(RateLimitHeaders(limit_tokens=20_000), first.result())
+
+        queued = self.admit(d, 50_000)
+        await settle()
+        self.assertFalse(queued.done())
+
+        await self.clock.advance(30)
+        self.assertTrue(queued.done())
+
+
+class SizeTests(AdmissionTestCase):
+    def test_input_larger_than_the_whole_tpm_budget_is_refused_at_once(self):
+        d = self.deployment(tpm=100_000)
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            d.admission_cost(estimate(120_000, output=4_000))
+
+        rejected = caught.exception
+        self.assertEqual(
+            (rejected.status, rejected.code), (413, "request_exceeds_tpm_budget")
+        )
+        self.assertEqual(
+            {
+                key: rejected.diagnostics[key]
+                for key in (
+                    "input_tokens",
+                    "output_reserved",
+                    "admission_cost",
+                    "effective_tpm",
+                    "context_tokens",
+                    "reason",
+                )
+            },
+            {
+                "input_tokens": 120_000,
+                "output_reserved": 4_000,
+                "admission_cost": 124_000,
+                "effective_tpm": 100_000,
+                "context_tokens": None,
+                "reason": "request_exceeds_tpm_budget",
+            },
+        )
+        self.assertIn("admission model", rejected.message)
+        self.assertIsNone(rejected.retry_after_ms)
+
+    def test_only_the_output_reservation_is_clamped_to_the_budget(self):
+        d = self.deployment(tpm=100_000)
+        self.assertEqual(d.admission_cost(estimate(90_000, output=30_000)), 100_000)
+
+    def test_an_uncertain_estimate_gets_a_tolerance_before_refusal(self):
+        d = self.deployment(tpm=100_000)
+        uncertain = estimate(120_000, confidence="default")
+        # 120,000 less 25% is below the budget, so the request may still run.
+        self.assertEqual(d.admission_cost(uncertain), 100_000)
+
+    def test_context_window_overflow_is_a_separate_error(self):
+        d = self.deployment(tpm=10_000_000, context_tokens=400_000)
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            d.admission_cost(estimate(500_000))
+
+        rejected = caught.exception
+        self.assertEqual(
+            (rejected.status, rejected.code), (400, "context_length_exceeded")
+        )
+        self.assertEqual(rejected.diagnostics["context_tokens"], 400_000)
+        self.assertIn("does not shorten", rejected.message)
+        self.assertEqual(d.admission_cost(estimate(390_000)), 390_000)
+
+    def test_server_side_truncation_is_not_refused_for_its_length(self):
+        d = self.deployment(tpm=10_000_000, context_tokens=400_000)
+        truncating = replace(estimate(500_000), server_truncation=True)
+
+        self.assertEqual(d.admission_cost(truncating), 500_000)
+
+
+class ReservationTests(AdmissionTestCase):
+    async def admitted(self, d, tokens, **kwargs):
+        task = self.admit(d, tokens, **kwargs)
+        await settle()
+        return task.result()
+
+    async def test_failure_outcomes_release_what_azure_did_not_use(self):
+        d = self.deployment(tpm=100_000, rpm=1_000, rpm_intervals_seconds=[])
+        now = self.clock.now
+
+        rejected = await self.admitted(d, 10_000)
+        d.settle_rejected(rejected)
+        self.assertEqual(
+            (d.budget.tokens_used(now()), d.budget.requests_used(now(), 60)), (0, 1)
+        )
+
+        unsent = await self.admitted(d, 10_000)
+        d.release_unsent(unsent)
+        # Only the rejected request reached Azure and keeps its request slot.
+        self.assertEqual(d.budget.requests_used(now(), 60), 1)
+        self.assertEqual(d.budget.tokens_used(now()), 0)
+
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_settle_failed_keeps_the_input_reservation(self):
+        d = self.deployment(tpm=100_000)
+        reservation = await self.admitted(d, 8_000)
+        reservation.charge.tokens = 12_000  # input 8,000 plus output 4,000
+        d.settle_failed(reservation)
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 8_000)
+
+    async def test_abandoned_requests_keep_their_charge_until_usage_or_lease(self):
+        d = self.deployment(tpm=100_000, reservation_lease_seconds=600)
+        abandoned = await self.admitted(d, 20_000, call_id="call-1")
+        d.abandon(abandoned)
+
+        self.assertIs(self.controller.by_call_id["call-1"], abandoned)
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 20_000)
+
+        # Usage that arrives later still settles it.
+        d.settle_success(abandoned, 5_000, 1_000, None)
+        self.assertNotIn("call-1", self.controller.by_call_id)
+        self.assertEqual(d.counters["cancelled_in_flight"], 1)
+
+        forgotten = await self.admitted(d, 1_000, call_id="call-2")
+        forgotten.state = "streaming"
+        await self.clock.advance(601)
+        self.controller.expire_leases(self.clock.now())
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.counters["lease_expired"], 1)
+
+    async def test_settling_twice_has_no_effect(self):
+        d = self.deployment(tpm=100_000)
+        reservation = await self.admitted(d, 10_000)
+        d.settle_success(reservation, 1_000, 0, None)
+        d.settle_success(reservation, 50_000, 0, None)
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1_000)
+
+
+class ReportingTests(AdmissionTestCase):
+    async def test_snapshot_shows_limits_queue_reservations_and_estimator(self):
+        d = self.deployment(tpm=10_000, rpm=100)
+        running = self.admit(d, 10_000, call_id="c")
+        self.admit(d, 5_000, flow="other")
+        await settle()
+        d.observe(
+            RateLimitHeaders(
+                limit_tokens=10_000, remaining_tokens=0, remaining_requests=99
+            ),
+            running.result(),
+        )
+
+        snapshot = self.controller.snapshot()["deployments"]["astra"]
+
+        self.assertEqual(snapshot["configured"], {"tpm": 10_000, "rpm": 100})
+        self.assertEqual(snapshot["local"]["tokens_used_60s"], 10_000)
+        self.assertEqual(snapshot["azure"]["remaining_tokens"], 0)
+        self.assertEqual(snapshot["queue"]["depth"], 1)
+        self.assertEqual(snapshot["queue"]["head_blocked_by"], "tpm")
+        self.assertEqual(snapshot["queue"]["next_admission_in_seconds"], 60.0)
+        self.assertEqual(snapshot["reservations"]["active"], 1)
+        self.assertEqual(snapshot["counters"]["queued"], 1)
+        self.assertIn("input_ratio", snapshot["estimator"])
+        self.assertEqual(snapshot["settings"]["max_queue"], 64)
+
+    def test_flow_keys_are_hashed_and_default_to_one_shared_flow(self):
+        key = admission.flow_key({"prompt_cache_key": "conversation-123"})
+        self.assertEqual(len(key), 12)
+        self.assertNotIn("conversation", key)
+        self.assertEqual(admission.flow_key({}), admission.ANONYMOUS_FLOW)
+        self.assertEqual(admission.flow_key({"prompt_cache_key": ""}), "-")
+
+    def test_events_are_json_without_request_contents(self):
+        with self.assertLogs("foundry.admission", "WARNING") as logs:
+            admission.event(30, "upstream_429", deployment="astra", kind="tpm")
+        self.assertIn('"event": "upstream_429"', logs.output[0])
+
+
+class SettingsTests(unittest.TestCase):
+    def test_policy_defaults_merge_with_deployment_overrides(self):
+        policy = {
+            "max_wait_seconds": 60,
+            "rpm_intervals_seconds": [10],
+            "deployments": {"Astra": {"context_tokens": 400_000, "max_queue": 8}},
+        }
+
+        astra = settings_for(policy, "astra")
+        sol = settings_for(policy, "sol")
+
+        assert astra is not None and sol is not None
+        self.assertEqual(
+            (astra.max_wait_seconds, astra.context_tokens, astra.max_queue),
+            (60.0, 400_000, 8),
+        )
+        self.assertEqual(astra.rpm_intervals_seconds, (10.0,))
+        self.assertEqual((sol.context_tokens, sol.max_queue), (None, 64))
+        self.assertIsNone(settings_for(None, "astra"))
+        self.assertEqual(
+            AdmissionSettings.from_mapping(astra.as_dict()), astra
+        )  # Round-trips through the generated configuration.
+
+    def test_invalid_settings_name_the_key(self):
+        for values, fragment in (
+            ({"max_queue": 0}, "max_queue"),
+            ({"max_queue": True}, "max_queue"),
+            ({"max_wait_seconds": "soon"}, "max_wait_seconds"),
+            ({"output_reservation": "all"}, "output_reservation"),
+            ({"rpm_intervals_seconds": [60]}, "rpm_intervals_seconds"),
+            ({"input_safety_margin": 2}, "input_safety_margin"),
+            ({"surprise": 1}, "Unknown"),
+        ):
+            with (
+                self.subTest(values=values),
+                self.assertRaisesRegex(ValueError, fragment),
+            ):
+                AdmissionSettings.from_mapping(values)

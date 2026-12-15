@@ -1,90 +1,328 @@
-"""Wait for temporary quota limits before starting an inference response."""
+"""Admit, dispatch and retry inference requests inside the LiteLLM proxy.
 
-from asyncio import sleep
+``with_backoff`` wraps LiteLLM's ``route_request``. Every Responses or Chat
+Completions request is estimated, waits for capacity in its deployment's queue,
+and is retried after an Azure 429 until its stream is handed to LiteLLM. The
+accounting itself lives in ``foundry_admission``; this module only connects it
+to LiteLLM's objects and callbacks.
+"""
+
+import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from datetime import UTC
-from email.utils import parsedate_to_datetime
+from dataclasses import replace
+import logging
 import math
 import random
-from time import monotonic, time
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 from litellm import RateLimitError
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
 )
 from litellm.types.router import RouterRateLimitError
 
+from scripts.foundry_admission import (
+    AdmissionController,
+    AdmissionRejected,
+    AdmissionSettings,
+    Clock,
+    Deployment,
+    Reservation,
+    SystemClock,
+    event,
+    flow_key,
+)
+from scripts.foundry_estimate import TokenEstimator, reasoning_tokens, usage_tokens
+from scripts.foundry_ratelimit import (
+    RETRY_HEADER_NAMES,
+    ThrottleKind,
+    backoff_delay_ms,
+    classify_throttle,
+    normalize_headers,
+    parse_rate_limit_headers,
+    retry_delay_ms,
+    retry_headers,
+)
+
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.route_llm_request import LitellmRouter, RouteType
 
+__all__ = ["retry_delay_ms", "retry_headers"]  # Kept importable from here.
 
-MAX_WAIT_SECONDS = 180
-HEADERLESS_DELAY_MS = 31_000
 
-# Random extra wait, so that clients do not all retry at the same moment.
+MAX_WAIT_SECONDS = AdmissionSettings().max_wait_seconds
+
+# Random extra wait after a server hint, so that clients do not all retry at
+# the same moment.
 MAXIMUM_JITTER_MS = 1000
 
-RETRY_HEADER_NAMES = ("retry-after", "retry-after-ms")
+# LiteLLM's own pre-call limiter keys usage by UTC minute; its errors carry this
+# pseudo method. The policy no longer enables it, but it can be re-enabled.
+_LOCAL_LIMITER_METHOD = "MODEL_RATE_LIMIT_CHECK"
 
 
-class _CooldownActive(HTTPException):
-    """A 429 this proxy raises itself, without calling Azure."""
+class AdmissionError(HTTPException):
+    """A refusal this proxy sends without calling Azure."""
 
-    def __init__(self, delay_ms: int) -> None:
+    def __init__(self, rejected: AdmissionRejected) -> None:
         super().__init__(
-            429,
-            detail="Foundry deployment is cooling down.",
-            headers=retry_headers(delay_ms),
+            rejected.status,
+            detail=rejected.body()["error"],
+            headers=rejected.headers() or None,
         )
+        self.rejected = rejected
 
 
 class FoundryBackoff(CustomLogger):
-    """Share a cooldown between requests for the same deployment."""
+    """The admission controller, its retry loop, and LiteLLM's callbacks."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        clock: Clock | None = None,
+        *,
+        uniform: Callable[[], float] = random.random,
+        jitter_ms: Callable[[], int] = lambda: random.randint(0, MAXIMUM_JITTER_MS),
+    ) -> None:
         super().__init__()
-        # Model name to the monotonic() time when its cooldown ends.
-        self.not_before: dict[str, float] = {}
+        self.controller = AdmissionController(
+            clock or SystemClock(),
+            estimator=TokenEstimator(canonical_id=canonical_response_id),
+        )
+        self.uniform = uniform
+        self.jitter_ms = jitter_ms
+
+    @property
+    def clock(self) -> Clock:
+        return self.controller.clock
+
+    def deployment_for(self, model: str, router: object = None) -> Deployment:
+        """The model's deployment, configured from the router on first use."""
+        existing = self.controller.deployments.get(model)
+        if existing is not None:
+            return existing
+
+        tpm, rpm, settings = route_limits(router, model)
+        return self.controller.deployment(model, tpm=tpm, rpm=rpm, settings=settings)
 
     async def run(
         self,
         model: str,
         dispatch: Callable[[], Awaitable[object]],
+        data: Mapping[str, object] | None = None,
+        router: object = None,
     ) -> object:
-        """Retry before any stream is sent, or return 429 when waiting is too long."""
-        stop_waiting = monotonic() + MAX_WAIT_SECONDS
+        """Admit, dispatch and retry one request until its response starts.
+
+        Retries stop once ``dispatch`` returns, because a returned stream may
+        already be on its way to the client.
+        """
+        body: Mapping[str, object] = data or {}
+        deployment = self.deployment_for(model, router)
+        estimate = self.controller.estimator.estimate(
+            model, body, deployment.settings.estimator()
+        )
+        if estimate.continuation != "none":
+            # Shows whether clients chain requests with previous_response_id.
+            deployment.counters[f"continuation_{estimate.continuation}"] += 1
+        try:
+            cost = deployment.admission_cost(estimate)
+        except AdmissionRejected as rejected:
+            raise AdmissionError(rejected) from None
+
+        deadline = self.clock.now() + deployment.settings.max_wait_seconds
+        arrival = self.controller.next_arrival()
+        call_id = body.get("litellm_call_id")
         last_error: RateLimitError | RouterRateLimitError | None = None
 
         while True:
-            deadline = self.not_before.get(model, 0)
-            remaining = deadline - monotonic()
-            if remaining > 0:
-                if deadline > stop_waiting:
-                    if last_error is not None:
-                        raise last_error
-                    raise _CooldownActive(math.ceil(remaining * 1000))
-                await sleep(remaining)
-                continue
-
-            self.not_before.pop(model, None)
             try:
-                return await dispatch()
+                reservation = await deployment.admit(
+                    estimate,
+                    cost,
+                    flow=flow_key(body),
+                    arrival=arrival,
+                    deadline=deadline,
+                    call_id=call_id if isinstance(call_id, str) else None,
+                )
+            except AdmissionRejected as rejected:
+                # After an upstream 429, the client should see Azure's error.
+                if last_error is not None:
+                    raise last_error from None
+                raise AdmissionError(rejected) from None
+
+            reservation.state = "dispatched"
+            try:
+                result = await dispatch()
             except (RateLimitError, RouterRateLimitError) as error:
-                if isinstance(error, RateLimitError) and error.rate_limit_type in (
-                    RateLimitType.BUDGET,
-                    RateLimitType.MAX_ITERATIONS,
-                ):
+                if _is_final(error):
+                    deployment.release_unsent(reservation)
                     raise
                 last_error = error
-                _, delay = _headers_and_delay(error)
-                self.not_before[model] = max(
-                    self.not_before.get(model, 0), monotonic() + delay / 1000
-                )
+                self._throttled(deployment, reservation, error)
+                continue
+            except asyncio.CancelledError:
+                deployment.abandon(reservation)
+                raise
+            except BaseException:
+                deployment.settle_failed(reservation)
+                raise
+
+            self._dispatched(deployment, reservation, result)
+            return result
+
+    def _throttled(
+        self,
+        deployment: Deployment,
+        reservation: Reservation,
+        error: RateLimitError | RouterRateLimitError,
+    ) -> None:
+        """Record a 429, set the shared cooldown, then settle the reservation.
+
+        The cooldown comes first: settling refunds capacity and wakes the
+        queue, which must not send other requests into the same throttle.
+        """
+        raw = _error_headers(error)
+        headers = parse_rate_limit_headers(raw, self.clock.wall())
+        message = str(getattr(error, "message", "") or error)
+        reached_azure = not _never_reached_azure(error)
+
+        if not reached_azure:
+            kind = ThrottleKind.LOCAL_LIMITER
+            delay = self._local_delay_ms(error, raw)
+        else:
+            budget = deployment.budget
+            kind = classify_throttle(
+                message,
+                headers,
+                configured_tpm=budget.configured_tpm,
+                configured_rpm=budget.configured_rpm,
+            )
+            if headers.retry_after_ms:
+                deployment.hintless_429s = 0
+                delay = max(1000, headers.retry_after_ms) + self.jitter_ms()
+            else:
+                deployment.hintless_429s += 1
+                delay = backoff_delay_ms(deployment.hintless_429s, self.uniform)
+
+        deployment.cooldown(delay)
+        if reached_azure:
+            # Azure counts rejected requests against RPM, not their tokens.
+            deployment.observe(headers, reservation)
+            deployment.settle_rejected(reservation)
+        else:
+            deployment.release_unsent(reservation)
+
+        deployment.counters[f"upstream_429_{kind}"] += 1
+        deployment.counters["retries"] += 1
+        event(
+            logging.WARNING,
+            "upstream_429",
+            deployment=deployment.name,
+            kind=str(kind),
+            retry_in_ms=delay,
+            hinted=headers.retry_after_ms is not None,
+            azure_remaining_tokens=headers.remaining_tokens,
+            azure_remaining_requests=headers.remaining_requests,
+            azure_limit_tokens=headers.limit_tokens,
+        )
+
+    def _local_delay_ms(
+        self, error: RateLimitError | RouterRateLimitError, raw: Mapping[str, str]
+    ) -> int:
+        """Delay for a 429 that LiteLLM raised before calling Azure."""
+        if isinstance(error, RouterRateLimitError):
+            delay = max(retry_delay_ms(raw, self.clock.wall()), 0)
+            return max(1000, delay, math.ceil(error.cooldown_time * 1000))
+
+        # LiteLLM's local limiter advertises 60s but keys usage by UTC minute.
+        wall = self.clock.wall()
+        return math.ceil((60 - wall % 60) * 1000) + self.jitter_ms()
+
+    def _dispatched(
+        self, deployment: Deployment, reservation: Reservation, result: object
+    ) -> None:
+        """Read Azure's headers and, for a complete response, its usage."""
+        hidden = get_hidden_params_dict(result)
+        headers = normalize_headers(hidden.get("additional_headers"))
+        deployment.observe(
+            parse_rate_limit_headers(headers, self.clock.wall()), reservation
+        )
+        deployment.hintless_429s = 0
+
+        usage_source = getattr(result, "usage", None)
+        usage = usage_tokens(usage_source)
+        if usage is None:
+            # A stream: the success or failure callback settles it.
+            reservation.state = "streaming"
+            return
+
+        response_id = getattr(result, "id", None)
+        deployment.settle_success(
+            reservation,
+            *usage,
+            response_id=response_id if isinstance(response_id, str) else None,
+            reasoning_tokens=reasoning_tokens(usage_source),
+        )
+
+    # --- LiteLLM callbacks ----------------------------------------------------
+
+    async def async_log_success_event(
+        self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any
+    ) -> None:
+        """Settle a streamed response once LiteLLM has read all of it."""
+        reservation = self._awaiting_usage(kwargs)
+        if reservation is None:
+            return
+
+        usage_source = (
+            response_obj.get("usage")
+            if isinstance(response_obj, Mapping)
+            else getattr(response_obj, "usage", None)
+        )
+        usage = usage_tokens(usage_source)
+        deployment = reservation.deployment
+        if _client_disconnected(kwargs):
+            deployment.settle_interrupted(reservation, usage)
+            return
+        if usage is None:
+            deployment.settle_without_usage(reservation)
+            return
+
+        response_id = (
+            response_obj.get("id")
+            if isinstance(response_obj, Mapping)
+            else getattr(response_obj, "id", None)
+        )
+        deployment.settle_success(
+            reservation,
+            *usage,
+            response_id=response_id if isinstance(response_id, str) else None,
+            reasoning_tokens=reasoning_tokens(usage_source),
+        )
+
+    async def async_log_failure_event(
+        self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any
+    ) -> None:
+        """A stream that failed after it started keeps its whole charge."""
+        reservation = self._awaiting_usage(kwargs)
+        if reservation is not None:
+            reservation.deployment.counters["stream_failed"] += 1
+            reservation.deployment.settle_without_usage(reservation)
+
+    def _awaiting_usage(self, kwargs: Any) -> Reservation | None:
+        """The reservation a callback settles; None when ``run`` handles it."""
+        call_id = kwargs.get("litellm_call_id") if isinstance(kwargs, Mapping) else None
+        if not isinstance(call_id, str):
+            return None
+        reservation = self.controller.by_call_id.get(call_id)
+        if reservation is None or reservation.state not in ("streaming", "abandoned"):
+            return None
+        return reservation
 
     async def async_post_call_failure_hook(
         self,
@@ -97,19 +335,24 @@ class FoundryBackoff(CustomLogger):
         # LiteLLM's error classes carry attributes that Exception does not declare.
         error: Any = original_exception
 
-        if isinstance(error, _CooldownActive):
-            return  # An early client retry must not extend the cooldown.
+        if isinstance(error, AdmissionError):
+            return  # Its headers are already set, and must not extend a cooldown.
 
         status = getattr(error, "status_code", getattr(error, "code", None))
         if status not in (429, "429"):
             return
 
+        headers = _forwardable_headers(error)
+        delay = 0
         model = request_data.get("model")
-        deadline = self.not_before.get(model, 0) if isinstance(model, str) else 0
-        delay = math.ceil((deadline - monotonic()) * 1000)
-        headers, suggested = _headers_and_delay(error)
+        deployment = (
+            self.controller.deployments.get(model) if isinstance(model, str) else None
+        )
+        if deployment is not None:
+            delay = math.ceil((deployment.budget.not_before - self.clock.now()) * 1000)
         if delay <= 0:
-            delay = suggested
+            hint = retry_delay_ms(_error_headers(error), self.clock.wall())
+            delay = max(1000, hint) + self.jitter_ms()
 
         # LiteLLM writes the router's cooldown header after failure callbacks.
         if isinstance(error, RouterRateLimitError):
@@ -124,79 +367,174 @@ class FoundryBackoff(CustomLogger):
         error.headers.update(retry_headers(delay))
 
 
-def _headers_and_delay(error: Any) -> tuple[dict[str, str], int]:
-    """Return the headers to send back and how long the client should wait."""
-    # Match the proxy's native error-header mapping; don't expose raw
-    # upstream headers or replace the original error body/status.
+def _client_disconnected(kwargs: Mapping[str, object]) -> bool:
+    """Whether LiteLLM ended this stream because the client went away.
+
+    LiteLLM still reports such a stream as a success, with usage it counted
+    itself from the part it relayed, and marks the disconnect in the standard
+    logging payload's error information as ``ClientDisconnected`` / 499.
+    """
+    payload = kwargs.get("standard_logging_object")
+    info = payload.get("error_information") if isinstance(payload, Mapping) else None
+    if not isinstance(info, Mapping):
+        return False
+    return (
+        info.get("error_class") == "ClientDisconnected"
+        or str(info.get("error_code")) == "499"
+    )
+
+
+def canonical_response_id(response_id: str) -> str:
+    """The upstream Azure id behind an id LiteLLM handed to a client.
+
+    The proxy encrypts response ids with a fresh nonce on every encoding, so
+    the same response reaches the client and the logging callback under
+    different strings. Both decode to one upstream id. Any id LiteLLM cannot
+    decode is returned unchanged.
+    """
+    try:
+        from litellm.proxy.hooks.responses_id_security import decrypted_response_id
+
+        response_id = decrypted_response_id(response_id) or response_id
+    except Exception:  # Not encrypted, or no signing key: keep the id.
+        pass
+
+    try:
+        from litellm.responses.utils import ResponsesAPIRequestUtils as Utils
+
+        decode = Utils.decode_previous_response_id_to_original_previous_response_id
+        decoded = decode(response_id)
+    except Exception:  # Not a LiteLLM-encoded id.
+        return response_id
+    return decoded if isinstance(decoded, str) and decoded else response_id
+
+
+def _is_final(error: RateLimitError | RouterRateLimitError) -> bool:
+    """LiteLLM budget and iteration limits are not solved by waiting."""
+    return isinstance(error, RateLimitError) and error.rate_limit_type in (
+        RateLimitType.BUDGET,
+        RateLimitType.MAX_ITERATIONS,
+    )
+
+
+def _never_reached_azure(error: RateLimitError | RouterRateLimitError) -> bool:
+    """Whether LiteLLM refused the request itself, before calling Azure."""
+    if isinstance(error, RouterRateLimitError):
+        return True
+    request = getattr(error, "request", None)
+    method = getattr(request, "method", "")
+    return isinstance(method, str) and method.upper() == _LOCAL_LIMITER_METHOD
+
+
+def _error_headers(error: object) -> dict[str, str]:
+    """Upstream headers of a LiteLLM error, normalized."""
     response = getattr(error, "response", None)
     raw = getattr(response, "headers", None) or getattr(
         error, "litellm_response_headers", None
     )
-    headers = dict(getattr(error, "headers", None) or get_response_headers(raw))
-
-    if (
-        isinstance(error, RateLimitError)
-        and error.request.method == "MODEL_RATE_LIMIT_CHECK"
-        and error.message.removeprefix("litellm.RateLimitError: ").startswith(
-            (
-                "Model rate limit exceeded. TPM limit=",
-                "Model rate limit exceeded. RPM limit=",
-            )
-        )
-    ):
-        # The pinned local limiter advertises 60s but keys usage by UTC minute.
-        now = time()
-        delay = math.ceil((60 - now % 60) * 1000)
-    else:
-        delay = max(retry_delay_ms(headers), retry_delay_ms(raw or {}))
-        if isinstance(error, RouterRateLimitError):
-            delay = max(delay, math.ceil(error.cooldown_time * 1000))
-        delay = max(1000, delay) if delay > 0 else HEADERLESS_DELAY_MS
-    delay += random.randint(0, MAXIMUM_JITTER_MS)
-
-    return headers, delay
+    combined = normalize_headers(raw)
+    for name, value in normalize_headers(getattr(error, "headers", None)).items():
+        combined.setdefault(name, value)
+    return combined
 
 
-def retry_delay_ms(headers: Mapping[str, str]) -> int:
-    """Return the longest valid retry hint, or zero if none applies."""
-    delay = 0
+def _forwardable_headers(error: object) -> dict[str, str]:
+    """The headers LiteLLM would send for this error itself.
 
-    for key, value in headers.items():
-        name = key.lower().removeprefix("llm_provider-")
-        if name in RETRY_HEADER_NAMES:
-            delay = max(delay, _hint_ms(name, value.strip()))
+    This matches the proxy's native error-header mapping, without exposing raw
+    upstream headers or replacing the original error body or status.
+    """
+    response = getattr(error, "response", None)
+    raw = getattr(response, "headers", None) or getattr(
+        error, "litellm_response_headers", None
+    )
+    return dict(getattr(error, "headers", None) or get_response_headers(raw))
 
-    return delay
+
+# --- Deployment configuration -------------------------------------------------
 
 
-def _hint_ms(name: str, value: str) -> int:
-    """Convert one retry header to milliseconds; 0 when it cannot be read."""
-    if value.isascii() and value.isdecimal():
-        # retry-after counts seconds, retry-after-ms counts milliseconds.
-        return int(value) * (1000 if name == "retry-after" else 1)
+def route_limits(
+    router: object, model: str
+) -> tuple[int | None, int | None, AdmissionSettings]:
+    """Read a route's TPM, RPM and admission settings from LiteLLM's router.
 
-    if name != "retry-after":
-        return 0
+    The generated configuration stores the Azure limits (lowered by local caps)
+    in ``litellm_params`` and the admission policy in ``model_info``.
+    """
+    deployments = _router_deployments(router, model)
+    if len(deployments) != 1:
+        return None, None, AdmissionSettings()
 
-    # retry-after may also be an HTTP date.
+    entry = deployments[0]
+    params = _field(entry, "litellm_params")
+    info = _field(entry, "model_info")
+    tpm, rpm = _limit(_field(params, "tpm")), _limit(_field(params, "rpm"))
+
+    settings = AdmissionSettings()
+    policy = _field(info, "foundry_admission")
+    if isinstance(policy, Mapping):
+        try:
+            settings = AdmissionSettings.from_mapping(policy)
+        except ValueError as error:
+            event(logging.ERROR, "invalid_settings", deployment=model, error=str(error))
+
+    if settings.context_tokens is None:
+        context = _litellm_context_limit(_field(info, "base_model"))
+        if context is not None:
+            settings = replace(settings, context_tokens=context)
+
+    return tpm, rpm, settings
+
+
+def _router_deployments(router: object, model: str) -> list[object]:
+    if router is None:
+        return []
     try:
-        date = parsedate_to_datetime(value)
-        if date.tzinfo is None:
-            date = date.replace(tzinfo=UTC)
-        return math.ceil((date.timestamp() - time()) * 1000)
-    except (ValueError, OverflowError, OSError):
-        return 0  # An invalid provider hint must not hide the 429.
+        registry = getattr(router, "registry", None)
+        if callable(registry):
+            found = registry().deployments(model)
+        else:
+            found = router.get_model_list(model_name=model)  # type: ignore[attr-defined]
+    except Exception:  # A diagnostic lookup must not fail the request.
+        return []
+    return list(found) if isinstance(found, list) else []
 
 
-def retry_headers(delay_ms: int) -> dict[str, str]:
-    """Express one delay in both headers, rounding seconds up."""
-    return {
-        "retry-after-ms": str(delay_ms),
-        "retry-after": str((delay_ms + 999) // 1000),
-    }
+def _field(value: object, name: str) -> object:
+    if isinstance(value, Mapping):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _limit(value: object) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _litellm_context_limit(base_model: object) -> int | None:
+    """LiteLLM's documented input limit for the base model, if it knows one."""
+    if not isinstance(base_model, str):
+        return None
+    try:
+        import litellm
+
+        info = litellm.get_model_info(base_model)
+    except Exception:  # Unknown models raise; that only means "not known".
+        return None
+    limit = info.get("max_input_tokens")
+    return limit if type(limit) is int and limit > 0 else None
+
+
+# --- Wiring -------------------------------------------------------------------
 
 
 handler = FoundryBackoff()
+
+
+async def admission_status() -> dict[str, Any]:
+    """Per-deployment limits, usage, queue state and counters."""
+    return handler.controller.snapshot()
+
 
 type Route = Callable[..., Coroutine[Any, Any, Awaitable[object]]]
 
@@ -219,7 +557,7 @@ def with_backoff(route: Route) -> Route:
 
         model = data.get("model")
         if route_type in ("aresponses", "acompletion") and isinstance(model, str):
-            return handler.run(model, dispatch)
+            return handler.run(model, dispatch, data=data, router=llm_router)
         return await route(data, llm_router, user_model, route_type, user_api_key_dict)
 
     return route_request

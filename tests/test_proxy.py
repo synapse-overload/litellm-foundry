@@ -468,6 +468,68 @@ class ProxyTests(unittest.TestCase):
         ):
             self.assertIn(note, self.stderr.getvalue())
 
+    def test_admission_policy_reaches_each_route_and_is_validated(self):
+        endpoint = "https://test.example/openai/v1"
+        self.seed_catalog(*mixed_deployments(), endpoint=endpoint)
+        tracked = yaml.safe_load(proxy.POLICY.read_text(encoding="utf-8"))
+        path = self.directory / "policy.yaml"
+
+        # The tracked policy only documents the section, so routes stay as before.
+        path.write_text(yaml.safe_dump(tracked), encoding="utf-8")
+        config, _ = foundry_deployments.effective_config(path, self.directory, endpoint)
+        self.assertNotIn("foundry_admission", config["model_list"][0]["model_info"])
+        self.assertNotIn(
+            "optional_pre_call_checks", config["router_settings"]
+        )  # LiteLLM's UTC-minute limiter is not used.
+
+        tracked["foundry_admission"] = {
+            "max_wait_seconds": 60,
+            "deployments": {"ASTRA": {"context_tokens": 400000}},
+        }
+        path.write_text(yaml.safe_dump(tracked), encoding="utf-8")
+        config, _ = foundry_deployments.effective_config(path, self.directory, endpoint)
+
+        self.assertNotIn("foundry_admission", config)
+        astra, second = (entry["model_info"] for entry in config["model_list"])
+        self.assertEqual(astra["foundry_admission"]["context_tokens"], 400000)
+        self.assertEqual(astra["foundry_admission"]["max_wait_seconds"], 60)
+        self.assertIsNone(second["foundry_admission"]["context_tokens"])
+        self.assertEqual(second["foundry_admission"]["max_wait_seconds"], 60)
+
+        for invalid, message in (
+            ({"max_queue": 0}, "max_queue"),
+            ({"deployments": {"astra": {"oops": 1}}}, "Unknown"),
+            ({"deployments": ["astra"]}, "deployments"),
+            ([], "map of settings"),
+        ):
+            tracked["foundry_admission"] = invalid
+            path.write_text(yaml.safe_dump(tracked), encoding="utf-8")
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                foundry_deployments.effective_config(path, self.directory, endpoint)
+
+    def test_status_prints_the_admission_snapshot(self):
+        proxy.proxy_key(self.key, create=True)
+        with patch.object(proxy, "HTTPConnection") as connect:
+            connect.return_value.getresponse.return_value = Reply(
+                b'{"deployments": {"astra": {"queue": {"depth": 0}}}}'
+            )
+            output = StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(proxy.main(["status", "--port", "4100"]), 0)
+
+        request = connect.return_value.request.call_args
+        self.assertEqual(request.args[:2], ("GET", "/foundry/admission"))
+        self.assertTrue(
+            request.kwargs["headers"]["Authorization"].startswith("Bearer sk-")
+        )
+        self.assertEqual(
+            json.loads(output.getvalue())["deployments"]["astra"]["queue"], {"depth": 0}
+        )
+        self.assertEqual(connect.call_args.args[:2], (proxy.HOST, 4100))
+
     def test_proxy_uses_same_snapshot_for_explicit_default_https_port(self):
         endpoint = "https://test.example/openai/v1"
         self.seed_catalog(deployment("astra"), endpoint=endpoint)
