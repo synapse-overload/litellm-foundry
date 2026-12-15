@@ -1,0 +1,261 @@
+import math
+import unittest
+
+from scripts.foundry_budget import DeploymentBudget
+from scripts.foundry_ratelimit import RateLimitHeaders
+
+FLOW = "-"
+
+
+def budget(tpm=100_000, rpm=600, **options):
+    """A budget with exact one-minute windows, so the arithmetic stays readable."""
+    options.setdefault("expiry_guard", 0.0)
+    return DeploymentBudget(tpm=tpm, rpm=rpm, **options)
+
+
+class WindowTests(unittest.TestCase):
+    def test_capacity_returns_sixty_seconds_after_each_charge_not_at_a_utc_minute(self):
+        b = budget(rpm=None)
+        # 59.5 s past a UTC minute boundary, then just after it.
+        first = b.charge(60_000, 119.5, FLOW)
+        b.charge(40_000, 120.5, FLOW)
+
+        self.assertEqual(b.blocker(1, 121.0), "tpm")
+        # The UTC boundary at 180 s is irrelevant; each charge ages out on its own.
+        self.assertEqual(b.next_fit_time(1, 121.0), first.time + 60)
+        self.assertEqual(b.next_fit_time(50_000, 121.0), 179.5)
+        self.assertEqual(b.next_fit_time(60_001, 121.0), 180.5)
+        self.assertIsNone(b.blocker(60_000, 179.5))
+
+    def test_charges_outlive_the_minute_by_a_guard_for_network_delay(self):
+        b = DeploymentBudget(tpm=10_000, rpm=60)  # The default guard.
+        b.charge(10_000, 0.0, FLOW)
+
+        self.assertEqual(b.blocker(1, 60.5), "tpm")
+        self.assertEqual(b.next_fit_time(1, 30.0), 61.0)
+        self.assertEqual(b.request_limits(0.0)[0], (61.0, 60))
+
+    def test_tpm_exhaustion_does_not_consume_request_capacity(self):
+        b = budget(tpm=10_000, rpm=600)
+        b.charge(10_000, 0.0, FLOW)
+
+        self.assertEqual(b.blocker(1, 5.0), "tpm")
+        self.assertIsNone(b.blocker(0, 5.0))  # A request with no token cost still fits.
+        self.assertEqual(b.requests_used(5.0, 60), 1)
+
+    def test_rpm_exhaustion_is_independent_of_tokens(self):
+        b = budget(tpm=10_000_000, rpm=60, rpm_intervals=())
+        for second in range(60):
+            b.charge(1, float(second), FLOW)
+
+        self.assertEqual(b.tokens_used(59.5), 60)
+        self.assertEqual(b.blocker(1, 59.5), "rpm-60s")
+        self.assertEqual(b.next_fit_time(1, 59.5), 60.0)
+
+    def test_bursts_are_paced_by_one_and_ten_second_windows(self):
+        b = budget(tpm=None, rpm=600)  # 10 per second, 100 per 10 seconds.
+        limits = dict(b.request_limits(0.0))
+        self.assertEqual(limits, {60.0: 600, 1.0: 10, 10.0: 100})
+
+        admitted_at = []
+        now = 0.0
+        for _ in range(130):
+            now = b.next_fit_time(1, now)
+            b.charge(1, now, FLOW)
+            admitted_at.append(now)
+
+        per_second = [sum(1 for t in admitted_at if s <= t < s + 1) for s in range(13)]
+        self.assertTrue(all(count <= 10 for count in per_second), per_second)
+        for start in range(4):
+            window = [t for t in admitted_at if start <= t < start + 10]
+            self.assertLessEqual(len(window), 100)
+        # The eleventh request waits for the first second to pass.
+        self.assertEqual(admitted_at[10], 1.0)
+
+    def test_short_windows_allow_at_least_one_request(self):
+        b = budget(tpm=None, rpm=6)
+        self.assertEqual(dict(b.request_limits(0.0)), {60.0: 6, 1.0: 1, 10.0: 1})
+
+        b.charge(1, 0.0, FLOW)
+        self.assertEqual(b.blocker(1, 5.0), "rpm-10s")
+        self.assertEqual(b.next_fit_time(1, 5.0), 10.0)
+
+    def test_refunds_and_settlement_change_future_capacity(self):
+        b = budget(tpm=10_000, rpm=None)
+        held = b.charge(8_000, 0.0, FLOW)
+        self.assertEqual(b.blocker(5_000, 1.0), "tpm")
+
+        held.tokens = 1_000  # Settled below its reservation.
+        self.assertIsNone(b.blocker(5_000, 1.0))
+
+        b.remove(held)
+        self.assertEqual(b.tokens_used(1.0), 0)
+        b.remove(held)  # Removing twice is harmless.
+
+    def test_cooldown_blocks_everything_and_a_later_one_wins(self):
+        b = budget()
+        b.cooldown(30.0)
+        b.cooldown(10.0)
+        self.assertEqual(b.blocker(1, 29.0), "cooldown")
+        self.assertEqual(b.next_fit_time(1, 0.0), 30.0)
+
+    def test_unknown_limits_do_not_restrict(self):
+        b = budget(tpm=None, rpm=None)
+        b.charge(10**9, 0.0, FLOW)
+        self.assertIsNone(b.blocker(10**9, 0.0))
+
+    def test_a_cost_above_the_limit_never_fits(self):
+        b = budget(tpm=1_000, rpm=None)
+        self.assertEqual(b.next_fit_time(1_001, 0.0), math.inf)
+
+
+class AzureObservationTests(unittest.TestCase):
+    def test_remaining_tokens_include_charges_azure_had_not_seen(self):
+        b = budget(tpm=100_000, rpm=None)
+        observed = b.charge(1_000, 0.0, FLOW)
+        b.charge(30_000, 0.5, FLOW)  # Admitted after the observed request.
+
+        b.observe(
+            RateLimitHeaders(remaining_tokens=50_000, reset_tokens=20.0),
+            observed.seq,
+            1.0,
+        )
+
+        # Locally 69,000 tokens remain, but Azure leaves 50,000 - 30,000.
+        self.assertEqual(b.blocker(20_001, 1.0), "azure-tpm")
+        self.assertIsNone(b.blocker(20_000, 1.0))
+        # At Azure's reset only the local window applies.
+        self.assertEqual(b.next_fit_time(60_000, 1.0), 21.0)
+
+    def test_without_a_reset_unexplained_usage_leaves_over_a_minute(self):
+        b = budget(tpm=60_000, rpm=None)
+        observed = b.charge(0, 0.0, FLOW)
+        # Azure counted 60,000 tokens this proxy never sent.
+        b.observe(RateLimitHeaders(remaining_tokens=0), observed.seq, 0.0)
+
+        # Assumed to leave evenly: 1,000 tokens per second.
+        self.assertEqual(b.blocker(5_000, 4.0), "azure-tpm")
+        self.assertIsNone(b.blocker(5_000, 5.0))
+        self.assertAlmostEqual(b.next_fit_time(5_000, 0.0), 5.0)
+
+    def test_own_charges_leave_on_schedule_when_azure_saw_all_of_them(self):
+        """Azure's "0 remaining" must not delay capacity this proxy can account for."""
+        b = budget(tpm=60_000, rpm=None)
+        for _ in range(5):
+            b.charge(10_200, 0.5, FLOW)
+        newest = b.charge(10_200, 60.4, FLOW)
+        b.observe(
+            RateLimitHeaders(limit_tokens=60_000, remaining_tokens=0), newest.seq, 60.4
+        )
+
+        self.assertEqual(b.external_at(60.4), (0.0, 0.0))
+        # When the five early charges leave at 60.5, four more requests fit.
+        self.assertEqual(b.next_fit_time(4 * 11_000, 60.4), 60.5)
+
+    def test_external_traffic_lowers_admission_and_is_reported(self):
+        b = budget(tpm=100_000, rpm=None)
+        mine = b.charge(10_000, 0.0, FLOW)
+
+        # Azure has counted 70,000 tokens; this proxy sent only 10,000.
+        b.observe(
+            RateLimitHeaders(limit_tokens=100_000, remaining_tokens=30_000),
+            mine.seq,
+            0.2,
+        )
+
+        self.assertEqual(b.external_at(0.2)[0], 60_000)
+        self.assertEqual(b.blocker(40_000, 0.2), "azure-tpm")
+        snapshot = b.snapshot(0.2)
+        self.assertEqual(snapshot["azure"]["unexplained_tokens"], 60_000)
+        self.assertEqual(snapshot["local"]["tokens_remaining"], 90_000)
+        self.assertEqual(snapshot["azure"]["tokens_available_now"], 30_000)
+
+    def test_an_older_response_does_not_overwrite_a_newer_observation(self):
+        b = budget(tpm=100_000, rpm=100)
+        old = b.charge(1_000, 0.0, FLOW)
+        new = b.charge(1_000, 0.1, FLOW)
+
+        b.observe(
+            RateLimitHeaders(
+                remaining_tokens=5_000, remaining_requests=1, reset_tokens=30
+            ),
+            new.seq,
+            1.0,
+        )
+        result = b.observe(
+            RateLimitHeaders(remaining_tokens=90_000, remaining_requests=90),
+            old.seq,
+            1.1,
+        )
+
+        self.assertTrue(result.stale)
+        # Azure had seen 2,000 tokens of ours and left 5,000 of 100,000.
+        self.assertEqual(b.external_at(1.1)[0], 93_000)
+        self.assertEqual(b.blocker(6_000, 1.1), "azure-tpm")
+
+    def test_missing_headers_leave_the_model_unchanged(self):
+        b = budget()
+        charge = b.charge(10, 0.0, FLOW)
+        result = b.observe(RateLimitHeaders(retry_after_ms=500), charge.seq, 0.0)
+
+        self.assertFalse(result.stale)
+        self.assertIsNone(b.external_tokens)
+        self.assertEqual(b.latest_observed_seq, 0)
+
+    def test_request_bound_from_remaining_requests(self):
+        b = budget(tpm=None, rpm=100, rpm_intervals=())
+        charge = b.charge(0, 0.0, FLOW)
+        b.observe(
+            RateLimitHeaders(remaining_requests=0, reset_requests=2.0), charge.seq, 0.0
+        )
+        self.assertEqual(b.blocker(0, 1.0), "azure-rpm")
+        self.assertEqual(b.next_fit_time(0, 0.0), 2.0)
+
+
+class ReductionTests(unittest.TestCase):
+    def test_temporary_reduction_is_applied_refreshed_and_restored(self):
+        b = budget(tpm=100_000, rpm=600, reduction_hold=120.0)
+        first = b.charge(0, 0.0, FLOW)
+
+        result = b.observe(RateLimitHeaders(limit_tokens=40_000), first.seq, 0.0)
+        self.assertTrue(result.reduction_started)
+        self.assertEqual(b.effective_tpm(0.0), 40_000)
+        self.assertEqual(b.blocker(40_001, 0.0), "tpm")
+
+        # A newer response confirms the reduction and extends it.
+        second = b.charge(0, 100.0, FLOW)
+        again = b.observe(RateLimitHeaders(limit_tokens=40_000), second.seq, 100.0)
+        self.assertFalse(again.reduction_started)
+        self.assertEqual(b.effective_tpm(200.0), 40_000)
+
+        # Without confirmation it expires and the configured limit returns.
+        self.assertEqual(b.effective_tpm(220.0), 100_000)
+        self.assertEqual(b.next_fit_time(60_000, 150.0), 220.0)
+
+    def test_azure_reporting_the_full_limit_restores_immediately(self):
+        b = budget(tpm=100_000)
+        first = b.charge(0, 0.0, FLOW)
+        b.observe(RateLimitHeaders(limit_tokens=40_000), first.seq, 0.0)
+
+        second = b.charge(0, 1.0, FLOW)
+        result = b.observe(RateLimitHeaders(limit_tokens=100_000), second.seq, 1.0)
+
+        self.assertTrue(result.reduction_cleared)
+        self.assertEqual(b.effective_tpm(1.0), 100_000)
+
+    def test_a_reported_limit_never_raises_the_configured_one(self):
+        b = budget(tpm=100_000, rpm=600)
+        charge = b.charge(0, 0.0, FLOW)
+        b.observe(
+            RateLimitHeaders(limit_tokens=500_000, limit_requests=5_000),
+            charge.seq,
+            0.0,
+        )
+        self.assertEqual(b.effective_tpm(0.0), 100_000)
+        self.assertEqual(b.effective_rpm(0.0), 600)
+
+    def test_rpm_reduction_tightens_short_windows(self):
+        b = budget(tpm=None, rpm=600)
+        charge = b.charge(0, 0.0, FLOW)
+        b.observe(RateLimitHeaders(limit_requests=60), charge.seq, 0.0)
+        self.assertEqual(dict(b.request_limits(0.0)), {60.0: 60, 1.0: 1, 10.0: 10})
