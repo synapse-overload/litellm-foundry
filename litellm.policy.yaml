@@ -9,6 +9,7 @@ router_settings:
   enable_pre_call_checks: true
   optional_pre_call_checks: [enforce_model_rate_limits]
   num_retries: 2
+  # The HTTP dispatch wrapper handles 429s, including local pre-call limits.
   retry_policy:
     RateLimitErrorRetries: 0
 
@@ -18,4 +19,5 @@ litellm_settings:
   turn_off_message_logging: true
 
 general_settings:
+  cancel_on_disconnect: true
   master_key: os.environ/LITELLM_MASTER_KEY

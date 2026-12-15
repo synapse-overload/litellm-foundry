@@ -1,6 +1,7 @@
-"""Relay Azure's 429 hints to Copilot and pace retries on this local proxy."""
+"""Wait for temporary quota limits before starting an inference response."""
 
-from collections.abc import Mapping
+from asyncio import sleep
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 import math
@@ -9,6 +10,8 @@ from time import monotonic, time
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
+from litellm import RateLimitError
+from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
@@ -16,13 +19,12 @@ from litellm.litellm_core_utils.llm_response_utils.get_headers import (
 from litellm.types.router import RouterRateLimitError
 
 if TYPE_CHECKING:
-    from litellm.caching.caching import DualCache
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.types.utils import CallTypesLiteral
+    from litellm.proxy.route_llm_request import LitellmRouter, RouteType
 
 
-# Even two short or headerless retries must span a full quota minute.
-MINIMUM_DELAY_MS = 31_000
+MAX_WAIT_SECONDS = 180
+HEADERLESS_DELAY_MS = 31_000
 
 # Random extra wait, so that clients do not all retry at the same moment.
 MAXIMUM_JITTER_MS = 1000
@@ -42,33 +44,47 @@ class _CooldownActive(HTTPException):
 
 
 class FoundryBackoff(CustomLogger):
-    """Hold back requests to a deployment that Azure has just throttled."""
+    """Share a cooldown between requests for the same deployment."""
 
     def __init__(self) -> None:
         super().__init__()
         # Model name to the monotonic() time when its cooldown ends.
         self.not_before: dict[str, float] = {}
 
-    async def async_pre_call_hook(
+    async def run(
         self,
-        user_api_key_dict: "UserAPIKeyAuth",
-        cache: "DualCache",
-        data: dict[Any, Any],
-        call_type: "CallTypesLiteral",
-    ) -> None:
-        """Reject a request made while its deployment is still cooling down."""
-        model = data.get("model")
-        if not isinstance(model, str):
-            return
+        model: str,
+        dispatch: Callable[[], Awaitable[object]],
+    ) -> object:
+        """Retry before any stream is sent, or return 429 when waiting is too long."""
+        stop_waiting = monotonic() + MAX_WAIT_SECONDS
+        last_error: RateLimitError | RouterRateLimitError | None = None
 
-        deadline = self.not_before.get(model)
-        if deadline is None:
-            return
+        while True:
+            deadline = self.not_before.get(model, 0)
+            remaining = deadline - monotonic()
+            if remaining > 0:
+                if deadline > stop_waiting:
+                    if last_error is not None:
+                        raise last_error
+                    raise _CooldownActive(math.ceil(remaining * 1000))
+                await sleep(remaining)
+                continue
 
-        remaining = deadline - monotonic()
-        if remaining > 0:
-            raise _CooldownActive(math.ceil(remaining * 1000))
-        self.not_before.pop(model, None)
+            self.not_before.pop(model, None)
+            try:
+                return await dispatch()
+            except (RateLimitError, RouterRateLimitError) as error:
+                if isinstance(error, RateLimitError) and error.rate_limit_type in (
+                    RateLimitType.BUDGET,
+                    RateLimitType.MAX_ITERATIONS,
+                ):
+                    raise
+                last_error = error
+                _, delay = _headers_and_delay(error)
+                self.not_before[model] = max(
+                    self.not_before.get(model, 0), monotonic() + delay / 1000
+                )
 
     async def async_post_call_failure_hook(
         self,
@@ -77,7 +93,7 @@ class FoundryBackoff(CustomLogger):
         user_api_key_dict: "UserAPIKeyAuth",
         traceback_str: str | None = None,
     ) -> None:
-        """Start a cooldown on a 429 and add retry headers to the error."""
+        """Give the client retry hints when this request can no longer wait."""
         # LiteLLM's error classes carry attributes that Exception does not declare.
         error: Any = original_exception
 
@@ -88,11 +104,12 @@ class FoundryBackoff(CustomLogger):
         if status not in (429, "429"):
             return
 
-        headers, delay = _headers_and_delay(error)
-
         model = request_data.get("model")
-        if isinstance(model, str):
-            delay = self._start_cooldown(model, delay)
+        deadline = self.not_before.get(model, 0) if isinstance(model, str) else 0
+        delay = math.ceil((deadline - monotonic()) * 1000)
+        headers, suggested = _headers_and_delay(error)
+        if delay <= 0:
+            delay = suggested
 
         # LiteLLM writes the router's cooldown header after failure callbacks.
         if isinstance(error, RouterRateLimitError):
@@ -106,15 +123,6 @@ class FoundryBackoff(CustomLogger):
         }
         error.headers.update(retry_headers(delay))
 
-    def _start_cooldown(self, model: str, delay_ms: int) -> int:
-        """Extend the model's cooldown and return the wait it now requires."""
-        now = monotonic()
-        deadline = max(self.not_before.get(model, 0), now + delay_ms / 1000)
-        self.not_before[model] = deadline
-
-        # An earlier, longer cooldown still applies.
-        return max(delay_ms, math.ceil((deadline - now) * 1000))
-
 
 def _headers_and_delay(error: Any) -> tuple[dict[str, str], int]:
     """Return the headers to send back and how long the client should wait."""
@@ -126,17 +134,32 @@ def _headers_and_delay(error: Any) -> tuple[dict[str, str], int]:
     )
     headers = dict(getattr(error, "headers", None) or get_response_headers(raw))
 
-    delay = max(retry_delay_ms(headers), retry_delay_ms(raw or {}))
-    if isinstance(error, RouterRateLimitError):
-        delay = max(delay, math.ceil(error.cooldown_time * 1000))
+    if (
+        isinstance(error, RateLimitError)
+        and error.request.method == "MODEL_RATE_LIMIT_CHECK"
+        and error.message.removeprefix("litellm.RateLimitError: ").startswith(
+            (
+                "Model rate limit exceeded. TPM limit=",
+                "Model rate limit exceeded. RPM limit=",
+            )
+        )
+    ):
+        # The pinned local limiter advertises 60s but keys usage by UTC minute.
+        now = time()
+        delay = math.ceil((60 - now % 60) * 1000)
+    else:
+        delay = max(retry_delay_ms(headers), retry_delay_ms(raw or {}))
+        if isinstance(error, RouterRateLimitError):
+            delay = max(delay, math.ceil(error.cooldown_time * 1000))
+        delay = max(1000, delay) if delay > 0 else HEADERLESS_DELAY_MS
     delay += random.randint(0, MAXIMUM_JITTER_MS)
 
     return headers, delay
 
 
 def retry_delay_ms(headers: Mapping[str, str]) -> int:
-    """Return the longest valid retry hint, never below the minimum delay."""
-    delay = MINIMUM_DELAY_MS
+    """Return the longest valid retry hint, or zero if none applies."""
+    delay = 0
 
     for key, value in headers.items():
         name = key.lower().removeprefix("llm_provider-")
@@ -174,3 +197,29 @@ def retry_headers(delay_ms: int) -> dict[str, str]:
 
 
 handler = FoundryBackoff()
+
+type Route = Callable[..., Coroutine[Any, Any, Awaitable[object]]]
+
+
+def with_backoff(route: Route) -> Route:
+    """Wrap LiteLLM's common HTTP inference dispatch, not its stream iterator."""
+
+    async def route_request(
+        data: dict[str, object],
+        llm_router: "LitellmRouter | None",
+        user_model: str | None,
+        route_type: "RouteType",
+        user_api_key_dict: "UserAPIKeyAuth | None" = None,
+    ) -> Awaitable[object]:
+        async def dispatch() -> object:
+            call = await route(
+                data, llm_router, user_model, route_type, user_api_key_dict
+            )
+            return await call
+
+        model = data.get("model")
+        if route_type in ("aresponses", "acompletion") and isinstance(model, str):
+            return handler.run(model, dispatch)
+        return await route(data, llm_router, user_model, route_type, user_api_key_dict)
+
+    return route_request

@@ -318,24 +318,29 @@ def write_config(directory: str | Path, config: dict[str, Any]) -> Path:
     return path
 
 
+def _set_proxy_runtime(environment: dict[str, str], key: str) -> None:
+    environment.update(LITELLM_MASTER_KEY=key, LITELLM_RUST_FIRST="false")
+    environment.pop("_LITELLM_GATEWAY_SUPERVISED", None)
+
+
 def start(port: int, credentials: Path | None, existing_key: Path | None = None) -> int:
     """Run LiteLLM in the foreground and return its exit status."""
     config, environment = prepare_proxy(credentials)
-
-    executable = shutil.which("litellm", path=str(Path(sys.executable).parent))
-    if not executable:
-        raise ValueError("LiteLLM not found next to Python. Use uv run --locked.")
 
     if existing_key:
         master_key = proxy_key(existing_key)
     else:
         master_key = proxy_key(PROXY_KEY, create=True)
-    environment["LITELLM_MASTER_KEY"] = master_key
+    _set_proxy_runtime(environment, master_key)
 
     with TemporaryDirectory(prefix="foundry-proxy-") as directory:
         path = write_config(directory, config)
         command = [
-            executable,
+            sys.executable,
+            "-m",
+            "scripts.foundry_proxy_server",
+            "--num_workers",
+            "1",
             "--config",
             str(path),
             "--host",
@@ -434,8 +439,7 @@ def launch(
         document = {"providers": [provider], "models": models}
         atomic_write(providers_file, json.dumps(document) + "\n")
 
-        proxy_environment.update(LITELLM_MASTER_KEY=token, LITELLM_RUST_FIRST="false")
-        proxy_environment.pop("_LITELLM_GATEWAY_SUPERVISED", None)
+        _set_proxy_runtime(proxy_environment, token)
         process = _spawn_proxy(config_path, port, proxy_environment)
 
         try:
@@ -526,7 +530,7 @@ def _spawn_proxy(
     config_path: Path, port: int, environment: dict[str, str]
 ) -> subprocess.Popen[bytes]:
     """Start a silent LiteLLM process in its own process group."""
-    command = [sys.executable, "-m", "litellm.proxy.proxy_cli"]
+    command = [sys.executable, "-m", "scripts.foundry_proxy_server"]
     new_group = 0
 
     if sys.platform == "win32":
@@ -535,7 +539,7 @@ def _spawn_proxy(
         # files (e.g. pywin32).
         bootstrap = (
             "import site, sys; site.addsitedir(sys.argv.pop(1)); "
-            "from litellm.proxy.proxy_cli import run_server; run_server()"
+            "from scripts.foundry_proxy_server import main; main()"
         )
         command = [
             sys._base_executable,  # type: ignore[attr-defined]

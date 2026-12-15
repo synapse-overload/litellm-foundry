@@ -379,7 +379,6 @@ class ProxyTests(unittest.TestCase):
                 },
                 clear=True,
             ),
-            patch.object(proxy.shutil, "which", return_value="litellm"),
             patch.object(proxy.subprocess, "run") as run,
         ):
             run.return_value.returncode = 17
@@ -389,6 +388,7 @@ class ProxyTests(unittest.TestCase):
 
         args, kwargs = run.call_args
 
+        self.assertEqual(args[0][1:3], ["-m", "scripts.foundry_proxy_server"])
         self.assertEqual(args[0][-4:], ["--host", "127.0.0.1", "--port", "4012"])
         self.assertNotIn("fake-upstream", args[0])
         self.assertEqual(kwargs["env"]["AZURE_API_KEY"], "fake-upstream")
@@ -409,7 +409,7 @@ class ProxyTests(unittest.TestCase):
         snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
 
         def launch(args, **kwargs):
-            generated = Path(args[2])
+            generated = Path(args[args.index("--config") + 1])
             conf = yaml.safe_load(generated.read_text(encoding="utf-8"))
 
             self.assertEqual(conf["router_settings"], tracked["router_settings"])
@@ -433,11 +433,11 @@ class ProxyTests(unittest.TestCase):
 
         with (
             patch.object(proxy, "POLICY", path),
-            patch.object(proxy.shutil, "which", return_value="litellm"),
             patch.object(proxy.subprocess, "run", side_effect=launch) as run,
         ):
             self.assertEqual(proxy.start(4000, credentials), 0)
-            self.assertFalse(Path(run.call_args.args[0][2]).exists())
+            args = run.call_args.args[0]
+            self.assertFalse(Path(args[args.index("--config") + 1]).exists())
 
             providers = self.directory / "providers.json"
             proxy.configure(providers, 4000, credentials)

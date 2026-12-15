@@ -124,27 +124,20 @@ replace the key while that session is open.
 
 ### How 429 retries work
 
-Copilot retries the Responses request. LiteLLM does **not** also retry an
-Azure `RateLimitError`; its two router retries remain available for other
-retryable failures. Stock LiteLLM 1.113.3 relays Azure's millisecond hint on
-this error path as `llm_provider-retry-after-ms`, not `retry-after-ms`.
-Its router's native retry-delay parser reads `Retry-After`, not that
-millisecond hint.
+With `uv run proxy start` or `uv run proxy launch`, the
+[proxy](scripts/foundry_backoff.py) keeps the original inference request open
+when LiteLLM's local TPM/RPM check or Azure temporarily throttles it. Local
+minute counters are retried after the next UTC minute boundary. For Azure
+throttles the proxy honors `Retry-After` and `retry-after-ms` (the longer
+hint wins), or waits 31 seconds without a valid hint. Requests for the same
+deployment share the cooldown; other deployments can keep serving requests.
 
-The [proxy callback](scripts/foundry_backoff.py) sends both `retry-after-ms`
-and standard `Retry-After` (seconds, rounded up) on 429s. It uses the longest
-valid provider hint, router cooldown, or **31-second floor**, plus up to one
-second of jitter. A short, missing, or malformed hint therefore cannot burn
-two retries in the same 60-second window: the earliest retry times are
-**31 and 62 seconds** after the first 429. A longer hint is never shortened.
-During cooldown, the local proxy returns 429 immediately with the remaining
-wait in both headers. It neither queues the request nor sends it upstream, and
-early retries do not extend the cooldown. Other deployments remain available.
-
-Copilot CLI 1.0.125 does not document a BYOK retry-count or delay setting.
-An offline loopback test of that build retried with either unprefixed header;
-through the configured proxy it recovered from two synthetic 429s after
-71 seconds. This did not require a live Azure throttle.
+The proxy retries only before a response stream starts and won't wait past
+a three-minute retry window or keep retrying a disconnected client. If the
+wait would exceed that window, it returns HTTP 429 with retry headers. Waiting
+cannot make a request larger than the deployment can accept fit its limit.
+LiteLLM's router retries for other errors are unchanged. Launching an exported
+config directly with the stock `litellm` command does not install this behavior.
 
 **Azure API versions:** the pinned adapter sends
 `/openai/v1/responses?api-version=preview` for this catalog.
