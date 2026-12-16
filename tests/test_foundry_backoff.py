@@ -148,6 +148,7 @@ class RetryTests(BackoffTestCase):
             {
                 "x-ratelimit-limit-tokens": "30000",
                 "x-ratelimit-remaining-tokens": "0",
+                "x-ratelimit-reset-tokens": "1",
                 "retry-after-ms": "1000",
             },
             "Requests have exceeded token rate limit.",

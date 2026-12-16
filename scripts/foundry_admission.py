@@ -661,16 +661,16 @@ class Deployment:
         if reservation.state == "settled":
             return
         now = self.clock.now()
-        actual = input_tokens + output_tokens
-        charge = reservation.charge
 
-        if actual <= charge.tokens:
-            charge.tokens = actual
-        else:
-            # Count the excess when it became known, not in the past.
-            self.budget.charge(
-                actual - charge.tokens, now, reservation.flow, request=False
+        # Azure counts the input when the request arrives and the output as it
+        # is generated, so the output leaves the window a minute after the
+        # response, not after the admission.
+        reservation.charge.tokens = input_tokens
+        if output_tokens > 0:
+            output = self.budget.charge(
+                output_tokens, now, reservation.flow, request=False
             )
+            output.settled = True
 
         error = self.controller.estimator.reconcile(
             self.name,
@@ -771,7 +771,8 @@ class Deployment:
     def observe(self, headers: RateLimitHeaders, reservation: Reservation) -> None:
         """Apply the rate-limit headers Azure returned for ``reservation``."""
         now = self.clock.now()
-        result = self.budget.observe(headers, reservation.charge.seq, now)
+        charge = reservation.charge
+        result = self.budget.observe(headers, charge.seq, now, sent_at=charge.time)
 
         if result.stale:
             self.counters["stale_observations"] += 1

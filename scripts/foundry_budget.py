@@ -36,6 +36,11 @@ EXPIRY_GUARD_SECONDS = 1.0
 # guard costs up to about 5% of the requests the 1-second window allows.
 SHORT_WINDOW_GUARD_FRACTION = 0.05
 
+# Charges stay in the log this much longer than any window, so that headers
+# describing an earlier moment, from a slow response, can still be compared
+# with what this proxy had sent by then.
+HISTORY_SECONDS = 120.0
+
 # Float slack when a computed admission time is checked against the window.
 # Charges are whole tokens, but decaying external usage is not.
 SETTLE_SECONDS = 0.001
@@ -83,34 +88,23 @@ class ExternalUsage:
 
     It is the gap between Azure's reported limit and remaining value and the
     charges Azure had seen from this proxy: traffic from other clients, or an
-    estimator that undercounts. With a reset time Azure has given, the gap
-    lasts until the reset. Without one, the moments of that usage are unknown,
-    so it is assumed to leave the window evenly over one minute.
+    estimator that undercounts. It is held until Azure's reset time if Azure
+    gave one, and otherwise for one window. Steady traffic from another client
+    keeps the window as full as it was, so the gap does not shrink on its own;
+    a newer response replaces it, and without one it is dropped after a
+    minute, so that the proxy sends a request and learns again.
     """
 
     amount: float
     observed_at: float
     until: float
-    decays: bool
 
     def at(self, time: float) -> float:
-        if time >= self.until or self.amount <= 0:
-            return 0.0
-        if not self.decays:
-            return self.amount
-        return self.amount * (self.until - time) / (self.until - self.observed_at)
+        return self.amount if time < self.until and self.amount > 0 else 0.0
 
     def first_time_at_most(self, allowance: float, after: float) -> float:
         """The earliest time from ``after`` at which this usage is <= ``allowance``."""
-        if allowance < 0:
-            return self.until if self.until > after else after
-        if self.at(after) <= allowance:
-            return after
-        if not self.decays:
-            return self.until
-        # Solve amount * (until - t) / (until - observed_at) = allowance.
-        span = self.until - self.observed_at
-        return max(after, self.until - allowance * span / self.amount)
+        return after if self.at(after) <= allowance else max(after, self.until)
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,8 +244,9 @@ class DeploymentBudget:
     # --- Reading the log ------------------------------------------------------
 
     def prune(self, now: float) -> None:
-        """Forget charges that no longer count in any window."""
-        while self.charges and now - self.charges[0].time >= self.minute:
+        """Forget charges that no window or pending observation can need."""
+        horizon = self.minute + HISTORY_SECONDS
+        while self.charges and now - self.charges[0].time >= horizon:
             self.charges.popleft()
 
     def _recent(self, at: float, width: float | None = None) -> Iterator[Charge]:
@@ -350,7 +345,7 @@ class DeploymentBudget:
         """The earliest time ``cost`` fits if nothing else changes; inf if never.
 
         Each constraint, once satisfied, stays satisfied while no new charge is
-        added: charges only leave the windows, external usage only decays, and
+        added: charges only leave the windows, external usage only expires, and
         a temporary reduction only expires. So the earliest time all of them
         hold is the latest of the times each one starts to hold, and each of
         those comes from one pass over the charges.
@@ -494,12 +489,24 @@ class DeploymentBudget:
         """Refuse every request until ``until``; a later cooldown wins."""
         self.not_before = max(self.not_before, until)
 
-    def observe(self, headers: RateLimitHeaders, seq: int, now: float) -> Observation:
+    def observe(
+        self,
+        headers: RateLimitHeaders,
+        seq: int,
+        now: float,
+        sent_at: float | None = None,
+    ) -> Observation:
         """Apply Azure's headers from the response to the request charged as ``seq``.
+
+        The headers describe Azure's counter when it received that request, at
+        about ``sent_at`` (its admission), which can be well before ``now``
+        for a response that took long. They are compared with what this proxy
+        had sent by then, and the usage they reveal is dated from then.
 
         An observation older than the newest one applied is ignored, so a slow
         response cannot undo what a newer one reported.
         """
+        sent_at = now if sent_at is None else min(sent_at, now)
         if not headers.any_budget():
             return Observation()
         if seq < self.latest_observed_seq:
@@ -515,18 +522,18 @@ class DeploymentBudget:
 
         started, cleared = self._apply_limits(headers, now)
 
-        seen_tokens, seen_requests = self._seen_by_azure(seq, now)
+        seen_tokens, seen_requests = self._seen_by_azure(seq, sent_at)
         if headers.remaining_tokens is not None:
             limit = self.azure_tpm(now)
             if limit is not None:
                 gap = limit - seen_tokens - headers.remaining_tokens
-                self.external_tokens = _external(gap, now, headers.reset_tokens)
+                self.external_tokens = _external(gap, sent_at, headers.reset_tokens)
 
         if headers.remaining_requests is not None:
             limit = self.azure_rpm(now)
             if limit is not None:
                 gap = limit - seen_requests - headers.remaining_requests
-                self.external_requests = _external(gap, now, headers.reset_requests)
+                self.external_requests = _external(gap, sent_at, headers.reset_requests)
 
         return Observation(
             external_tokens=self.external_tokens.amount
@@ -536,15 +543,16 @@ class DeploymentBudget:
             reduction_cleared=cleared,
         )
 
-    def _seen_by_azure(self, seq: int, now: float) -> tuple[float, int]:
+    def _seen_by_azure(self, seq: int, sent_at: float) -> tuple[float, int]:
         """Tokens and requests of this proxy that Azure had counted at ``seq``.
 
         Azure answered the request charged as ``seq`` after receiving it and
         everything admitted before it, but not what was admitted afterwards.
-        Of a request still in flight it has counted only the input.
+        Of a request still in flight it has counted only the input. Its own
+        window then covered the minute before ``sent_at``.
         """
         tokens, requests = 0.0, 0
-        for charge in self._recent(now):
+        for charge in self._recent(sent_at, WINDOW_SECONDS):
             if charge.seq <= seq:
                 tokens += charge.seen_by_azure()
                 requests += charge.request
@@ -724,8 +732,7 @@ def _azure_limit(effective: int | None, reported: int | None) -> int | None:
     return max(effective, reported)
 
 
-def _external(gap: float, now: float, reset: float | None) -> ExternalUsage:
-    """Usage outside this proxy, held until Azure's reset or decaying over a minute."""
-    if reset is not None:
-        return ExternalUsage(max(0.0, gap), now, now + reset, decays=False)
-    return ExternalUsage(max(0.0, gap), now, now + WINDOW_SECONDS, decays=True)
+def _external(gap: float, since: float, reset: float | None) -> ExternalUsage:
+    """Usage outside this proxy, held until Azure's reset or for one window."""
+    hold = WINDOW_SECONDS if reset is None else reset
+    return ExternalUsage(max(0.0, gap), since, since + hold)

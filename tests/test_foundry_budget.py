@@ -1,6 +1,7 @@
 import math
 import unittest
 
+from scripts import foundry_budget
 from scripts.foundry_budget import DeploymentBudget
 from scripts.foundry_ratelimit import RateLimitHeaders
 
@@ -138,16 +139,34 @@ class AzureObservationTests(unittest.TestCase):
         # At Azure's reset only the local window applies.
         self.assertEqual(b.next_fit_time(60_000, 1.0), 21.0)
 
-    def test_without_a_reset_unexplained_usage_leaves_over_a_minute(self):
+    def test_without_a_reset_unexplained_usage_is_held_for_a_window(self):
         b = budget(tpm=60_000, rpm=None)
         observed = b.charge(0, 0.0, FLOW)
         # Azure counted 60,000 tokens this proxy never sent.
         b.observe(RateLimitHeaders(remaining_tokens=0), observed.seq, 0.0)
 
-        # Assumed to leave evenly: 1,000 tokens per second.
-        self.assertEqual(b.blocker(5_000, 4.0), "azure-tpm")
-        self.assertIsNone(b.blocker(5_000, 5.0))
-        self.assertAlmostEqual(b.next_fit_time(5_000, 0.0), 5.0)
+        # Steady outside traffic keeps the window as full as it was.
+        self.assertEqual(b.blocker(5_000, 59.0), "azure-tpm")
+        self.assertIsNone(b.blocker(5_000, 60.0))
+        self.assertEqual(b.next_fit_time(5_000, 0.0), 60.0)
+
+    def test_headers_are_compared_with_the_window_when_azure_saw_them(self):
+        """A slow response describes Azure's counter when the request arrived."""
+        b = budget(tpm=100_000, rpm=None)
+        early = b.charge(30_000, 0.0, FLOW)
+        early.settled = True
+        slow = b.charge(10_000, 50.0, FLOW, input_tokens=10_000)
+
+        # Read at t=70, but Azure answered at t=50, with the early charge
+        # still in its window: 40,000 of ours, nobody else's.
+        b.observe(
+            RateLimitHeaders(limit_tokens=100_000, remaining_tokens=60_000),
+            slow.seq,
+            70.0,
+            sent_at=50.0,
+        )
+
+        self.assertEqual(b.external_at(70.0)[0], 0)
 
     def test_own_charges_leave_on_schedule_when_azure_saw_all_of_them(self):
         """Azure's "0 remaining" must not delay capacity this proxy can account for."""
@@ -302,7 +321,10 @@ class AzureLimitTests(unittest.TestCase):
         self.assertEqual(b.usage(edge).tokens, 0)
         self.assertEqual(b.usage(edge).requests[0], 0)
         self.assertIsNone(b.blocker(100, edge))
+        # The log keeps it a little longer for late observations.
         b.prune(edge)
+        self.assertEqual(len(b.charges), 1)
+        b.prune(edge + foundry_budget.HISTORY_SECONDS)
         self.assertEqual(len(b.charges), 0)
 
 

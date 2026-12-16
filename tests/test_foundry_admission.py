@@ -109,7 +109,7 @@ class SharedBudgetTests(AdmissionTestCase):
         self.assertTrue(waiting.done())
         self.assertEqual(self.window_tokens(d), 60_000)
 
-    async def test_usage_above_the_reservation_is_charged_when_it_is_known(self):
+    async def test_input_counts_from_admission_and_output_from_the_response(self):
         d = self.deployment(tpm=100_000)
         task = self.admit(d, 10_000)
         await settle()
@@ -117,9 +117,11 @@ class SharedBudgetTests(AdmissionTestCase):
         await self.clock.advance(30)
         d.settle_success(task.result(), 40_000, 5_000, "resp_1")
 
+        # The input counts from admission, the output from the response, as
+        # Azure counts them.
         self.assertEqual(self.window_tokens(d), 45_000)
-        await self.clock.advance(31)  # The original charge has aged out.
-        self.assertEqual(self.window_tokens(d), 35_000)
+        await self.clock.advance(31)  # The input has aged out.
+        self.assertEqual(self.window_tokens(d), 5_000)
         self.assertEqual(
             self.controller.estimator.estimate(
                 "astra", {"previous_response_id": "resp_1"}, d.settings.estimator()
