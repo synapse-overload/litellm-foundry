@@ -74,9 +74,12 @@ cooldown is honored.
   `output_reservation: maximum` policy exists for a deployment that behaves
   that way.
 - [Unverified] The unit of `x-ratelimit-reset-*` is not stated; the documented
-  examples are bare numbers. The proxy reads bare numbers as seconds, accepts
-  OpenAI-style durations such as `6m0s` or `20ms`, and caps the value at 60
-  seconds.
+  examples are bare numbers, `10` for requests and `300` for tokens. The proxy
+  reads bare numbers as seconds, accepts OpenAI-style durations such as `6m0s`
+  or `20ms`, and caps the value at 60 seconds, since a per-minute window cannot
+  take longer to reset. If `300` meant 300 ms, the proxy holds other clients'
+  usage longer than necessary; if it meant 300 s, the cap shortens the hold to
+  the one window that matters.
 - [Verified, by running the pinned LiteLLM against a local fake Azure server]
   At dispatch time the request dictionary holds the complete Responses body
   (`input`, `instructions`, `tools`, `max_output_tokens`, `reasoning`,
@@ -130,25 +133,40 @@ with a fake clock and without LiteLLM.
 
 ### Accounting model
 
-Each deployment keeps a log of charges, ordered by admission sequence number.
-A charge records its time, its token cost, whether it counts as a request, and
-the fairness flow it belongs to. Admission requires all of the following at the
-same instant:
+Each deployment keeps a log of charges, ordered by admission sequence number
+and, because charges are only ever appended at the current time, by time too.
+A charge records its time, its token cost, the part of that cost Azure counts
+on arrival (the input), whether it has settled, whether it counts as a request,
+and the fairness flow it belongs to. Admission requires all of the following at
+the same instant:
 
-- Tokens charged in the last 60 seconds plus the new cost stay within the
-  effective TPM. A sliding 60-second window that never exceeds the limit also
-  never exceeds it in any fixed minute, whatever that minute's alignment, so the
-  model does not need to know when Azure's window starts [Inferred].
-- Requests in the last 60 seconds stay below the effective RPM, and requests in
-  the last 1 and 10 seconds stay below RPM/60 and RPM/6 (at least one). These
-  short windows pace bursts the way Azure's documented enforcement does.
-- Azure's most recent `remaining` value, minus what this proxy charged after
-  the observed request, covers the cost (see below).
+- Tokens charged in the last 61 seconds (a minute plus a one-second guard for
+  the delay between admission and Azure's receipt) plus the new cost stay
+  within the *effective* TPM: the configured limit, which is Azure's deployment
+  limit or a lower local cap, lowered while Azure reports a temporary
+  reduction. A sliding window that never exceeds the limit also never exceeds
+  it in any fixed minute, whatever that minute's alignment, so the model does
+  not need to know when Azure's window starts [Inferred].
+- The same tokens plus the usage of other clients that Azure's headers reveal
+  stay within *Azure's* limit: its reported `x-ratelimit-limit-tokens` when that
+  is above the effective limit (a local cap), and the effective limit
+  otherwise.
+- Requests in the last 61 seconds stay below the effective RPM, and requests in
+  the last 1 and 10 seconds, each plus a 50 ms guard, stay below RPM/60 and
+  RPM/6 (at least one). These short windows pace bursts the way Azure's
+  documented enforcement does. Other clients' requests count against Azure's
+  RPM in the minute window.
 - No 429 cooldown is active.
 
-Because every charge ages out of the window after 60 seconds, a reservation
-that is never settled cannot hold capacity for longer than that. This bounds
-the damage of any accounting leak.
+Every window drops a charge at the same instant, so a charge that is never
+settled cannot hold capacity for more than 61 seconds. This bounds the damage
+of any accounting leak.
+
+When a request settles, its charge keeps the reported input at the admission
+time, and its reported output becomes a new charge at the time of the
+response. That mirrors Azure, which counts input on arrival and output as it is
+generated, so the output leaves the window a minute after the response rather
+than after the admission.
 
 A sliding window that never exceeds the limit is also safe if Azure uses a
 token bucket that refills at TPM/60 per second instead of a window [Inferred]:
@@ -158,35 +176,48 @@ window already caps usage at TPM.
 
 To find when a waiting request can start, the budget uses the fact that every
 constraint only loosens while no new request is admitted: charges leave the
-windows, external usage decays, and reductions expire. The earliest start is
-therefore the latest of the times at which each constraint (cooldown, local
-TPM, Azure-adjusted TPM, and each RPM window) is first satisfied. Each of those
-times comes from one sweep over the charge expiries, with the decay of external
-usage solved exactly. Because fitting is also monotone in cost, the timer only
-needs that answer for the head of the queue and for the cheapest other waiter.
-On a saturated 1,500 RPM deployment with 64 waiters, one scheduling pass takes
-about 3 ms [Measured, Python 3.15.3 on this container's CPU]; an earlier
-version that searched over candidate times took 138 ms, which would have
-stalled every stream on the event loop.
+windows, other clients' usage expires, and reductions expire. The earliest
+start is therefore the latest of the times at which each constraint is first
+satisfied, and each of those comes from one sweep over the charge expiries.
+Because fitting is also monotone in cost, the timer only needs that answer for
+the head of the queue and for the cheapest other waiter. A randomized check of
+2,000 budgets against a 10 ms brute-force scan found no case where the computed
+time was refused, later than the scan, or followed by a refusal. On a saturated
+1,500 RPM deployment with 64 waiters, one scheduling pass takes about 5 ms
+[Measured, Python 3.15.3 on this container's CPU]; an earlier version that
+searched over candidate times took 138 ms, which would have stalled every
+stream on the event loop.
 
 ### Azure observations
 
-A response's headers describe Azure's counter at the moment it processed that
-request. Requests this proxy admitted afterwards were not yet included, so the
-controller stores the observation together with the sequence number of the
-observed request and subtracts the charges with a higher sequence number. An
-observation with a lower sequence number than the stored one is older and does
-not replace it, which keeps out-of-order responses from rolling the estimate
-back. With a reset time the bound holds until the reset; without one it refills
-linearly at the effective rate. Admission uses the smaller of the local and the
-Azure-derived budget, so traffic from other clients lowers what this proxy
-admits.
+A response's headers describe Azure's counter when it received that request,
+at about its admission. They are compared with the charges this proxy had sent
+by then, over Azure's 60-second window, so a slow response is not compared
+with a window that has since moved on. Charges stay in the log two minutes
+longer than any window for that purpose. Of a request still in flight, Azure
+has counted only the input; of a settled one, the reported usage. Requests
+admitted after the observed one were not included, so charges with a higher
+sequence number are left out. An observation with a lower sequence number than
+the stored one is older and does not replace it, which keeps out-of-order
+responses from rolling the estimate back.
+
+What Azure counted beyond that is other clients' usage. It is held until
+Azure's reset time when Azure gives one, and otherwise for one window, because
+steady outside traffic keeps the window as full as it was; a newer response
+replaces it. If no response confirms it within a minute it is dropped, so that
+a proxy blocked only by it sends a request and learns again.
+
+Only the `llm_provider-` copies of the headers are read. LiteLLM copies every
+upstream header under that prefix, while the unprefixed `x-ratelimit-*` names
+can come from LiteLLM's router, which fills them from its own per-minute
+counter when Azure sent none [Verified, `add_retry_fallback_headers.py` and
+`get_headers.py` of the pinned LiteLLM].
 
 A `x-ratelimit-limit-*` value below the configured limit is recorded as a
 temporary reduction. Newer observations refresh or clear it, and it expires
 after `reduction_hold_seconds` without confirmation. Limits are never raised
-above the configured value (the Azure deployment limit, lowered by any local
-cap).
+above the configured value. Without a configured limit, Azure's reported one
+applies directly.
 
 ### Estimation
 
@@ -195,39 +226,55 @@ field: instructions, messages, tool definitions and their JSON schemas, tool
 calls and outputs, and reasoning items. It divides by 3 bytes per token, which
 overestimates English prose and is close for JSON and code [Inferred from a
 tiktoken measurement of a JSON tool schema at 3.33 characters per token].
-Images and files are not counted by their base64 size; each image costs a
-configurable fixed amount. Per deployment, an exponentially weighted ratio of
-reported `input_tokens` to the raw estimate corrects the systematic error after
-a few responses.
+Per deployment, an exponentially weighted ratio of reported `input_tokens` to
+the raw estimate corrects the systematic error after a few responses. It
+learns only from requests whose whole input is that text: no continuation, no
+images and no files. Otherwise the error of the other parts, such as a
+100,000-token remembered context, would be credited to a few hundred tokens of
+new text and multiplied accordingly.
+
+Images and inline files are estimated apart from the text. An image costs a
+configurable fixed amount (1,536 tokens by default, 85 at low detail). An
+inline file costs its decoded size at 12 bytes per token [Hypothesis]: Azure
+bills what the model sees, such as a PDF's extracted text and page images, and
+no published figure maps file bytes to tokens.
 
 For `previous_response_id`, the controller remembers the context size of each
 response it served, in a bounded map keyed by the upstream response id. The
 size is the reported input plus the output without its reasoning tokens,
 because reasoning is billed as output but is generally not carried into the
-next turn [Inferred]. A continuation is charged that remembered size plus
-its new input. An unknown id is marked `partial` and charged at least the median
+next turn [Inferred]. A continuation is charged that remembered size plus its
+new input. An unknown id is marked `partial` and charged at least the median
 recent input of the deployment.
 
 Output is reserved by policy: `observed` (default) reserves the 90th percentile
 of recently reported output tokens for the same reasoning effort, `maximum`
 reserves `max_output_tokens`, and `none` reserves nothing. A safety margin
 (default 10%) is added to the input. Every reservation is reconciled against
-reported usage, so the choice affects only how much is held while a request runs.
+reported usage, so the choice affects only how much is held while a request
+runs.
 
 ### Admission outcomes
 
 - **Fits now:** reserve and dispatch.
 - **Temporary exhaustion:** wait in the deployment's queue.
-- **Larger than the TPM budget:** if a lower-bound input estimate exceeds the
+- **Larger than the TPM budget:** if a lower bound of the input exceeds the
   configured TPM, the proxy returns HTTP 413 at once with diagnostics. If only
   the reservation does not fit, the reservation is clamped to the TPM so that
   the request can run in an empty window.
 - **Context overflow:** if a context limit is known (policy `context_tokens`,
-  or LiteLLM's model map for the base model) and a lower-bound input estimate
-  exceeds it, the proxy returns HTTP 400 `context_length_exceeded`, the code
+  or LiteLLM's model map for the base model) and the lower bound exceeds it,
+  the proxy returns HTTP 400 `context_length_exceeded`, the code
   OpenAI-compatible clients already recognize. A request with
   `truncation: "auto"` is exempt, because Azure then shortens the context
   itself. The proxy never truncates anything.
+
+A refusal is final, so the lower bound counts only what the request certainly
+holds: the remembered context, the smaller of the raw and calibrated text
+estimates less a tolerance (5% when calibrated, 25% before), and every image at
+the low-detail minimum. Files and a guessed continuation context count for
+nothing. A drifting calibration can therefore delay requests, but never refuse
+one.
 
 ### Queue and fairness
 
@@ -236,35 +283,54 @@ timer. When capacity is short, one waiter is selected as the head and keeps
 that position until it is admitted or leaves. The head is chosen from the flow
 that consumed the fewest tokens in the last minute, oldest first. A flow is the
 request's `prompt_cache_key` when present; requests without one share a single
-FIFO flow. Other waiters may start before the head only when the model shows
-that doing so does not delay the head's earliest start (backfilling), so a
-large request is never starved by a stream of small ones. Waiters that exceed
-the maximum wait receive HTTP 429 with `Retry-After` and `retry-after-ms`
-headers, and cancelled waiters leave the queue at once.
+FIFO flow. Other waiters may start before the head only when doing so does not
+delay the head's earliest start (backfilling), so a large request is never
+starved by a stream of small ones. A head that cannot start before its own
+deadline is not protected, since it will expire anyway.
+
+Each pass of the scheduler first grants what fits, then expires the waiters
+whose wait has ended, and grants again if one expired, because an expired head
+may have held others back. A request whose wait ends at the moment it fits
+therefore starts, and a zero wait admits what fits now. Expired waiters
+receive HTTP 429 with `Retry-After` and `retry-after-ms` headers, and cancelled
+waiters leave the queue at once.
 
 ### Retries
 
 Upstream 429s are classified as TPM, RPM, reduced limit, backend capacity, or
 other. A server hint sets the shared cooldown; without a hint, the cooldown is
 an exponential backoff with jitter (1 to 60 seconds) driven by consecutive
-hint-less 429s on that deployment. The cooldown is set before the throttled
-attempt is refunded, because the refund wakes the queue and must not send
-other requests into the same throttle. A retried request keeps its original
-queue position. Retries stop at the three-minute window, and a request is never
-retried once its stream has been returned to LiteLLM. LiteLLM's own
+hint-less 429s on that deployment. 429s that arrive while their burst's
+cooldown is running share one backoff step, so six requests in flight do not
+escalate it six times. The cooldown is set before the throttled attempt is
+refunded, because the refund wakes the queue and must not send other requests
+into the same throttle. A retried request keeps its original queue position.
+Retries stop at the three-minute window, and a request is never retried once
+its stream has been returned to LiteLLM. LiteLLM's own
 `enforce_model_rate_limits` check is removed from the policy, so the UTC-minute
 counter no longer competes with the controller.
+
+A request for a name the router does not serve with exactly one deployment, or
+whose lookup failed, passes through without admission and is not remembered:
+LiteLLM rejects an unknown model itself, and the next request repeats a failed
+lookup instead of running without limits for the life of the process.
 
 ### Settlement
 
 | Outcome | Tokens | Request slot |
 | --- | --- | --- |
-| Success with usage | replaced by actual input plus output | kept |
+| Success with Azure's usage | input from admission, output from the response | kept |
+| Streamed Chat Completion with LiteLLM's own count | that count; the estimator does not learn | kept |
 | Upstream 429 | refunded; Azure's headers carry its own count | kept |
-| Other upstream error | reduced to the input reservation | kept |
+| Upstream 4xx other than 429 | reduced to the input reservation | kept |
+| Timeout, connection or server error | whole reservation kept, Azure may still be generating | kept |
 | Client cancelled while upstream may be working | kept until usage arrives or the lease ends | kept |
 | Client disconnected mid-stream | kept at the larger of the reservation and LiteLLM's partial count | kept |
 | Cancelled before dispatch | refunded | refunded |
+
+An error that never reached Azure cannot be told apart reliably from one that
+did, so it is charged like a timeout. That overstates usage for one window,
+which is the safe direction.
 
 ### Process model
 
@@ -280,26 +346,39 @@ against a fake deployment that enforces a sliding 100,000-TPM window, counts
 input at arrival and output at completion, and reports accurate headers. Over
 ten simulated minutes:
 
-| Policy | Upstream 429s | Tokens served, share of TPM |
-| --- | --- | --- |
-| Admission controller | 0 | 92% |
-| Previous behaviour (check-only counter keyed by UTC minute) | about 1,500 | 99% |
+| Scenario | Policy | Upstream 429s | Tokens served |
+| --- | --- | --- | --- |
+| Deployment to itself | Admission controller | 0 | 94% of TPM |
+| Deployment to itself | Previous wrapper | about 230 | 96% of TPM |
+| Another client uses 30% | Admission controller | 1 | 95% of what is left |
+| Another client uses 30% | Previous wrapper | about 235 | 99% of what is left |
 
-The previous behaviour fills slightly more of the window only by sending
-requests until Azure refuses them, and Azure counts those refusals against the
-deployment's rate limit. The controller's remaining 8% is the price of its
-margins: the one-second window guard, the 10% input margin, and the output
-reservation held while a request runs. The estimator's mean input error in the
-same run fell to 2.6% after calibration. The simulation is a model of Azure,
-not a measurement of it.
+The previous wrapper is modelled as it was: one cooldown shared by the
+deployment's requests, the longer retry hint plus up to a second of jitter,
+and LiteLLM's local limiter, which compared a counter keyed by the UTC minute
+with the TPM and charged it only after a response succeeded. It fills a little
+more of the window by sending requests until Azure refuses them, and Azure
+counts each refusal against the deployment's rate limit. The controller's
+remaining few percent are the price of the window guard and the input margin.
+The simulation is a model of Azure, not a measurement of it, and it does not
+exercise RPM limits, streams that outlast the window, or reordered responses.
+
+An earlier version of this table, and the message of commit `1900ac3`, compared
+against a model in which each session retried on its own and reported about
+1,500 429s for the previous behaviour. That overstated the difference roughly
+sixfold.
 
 ## Limitations
 
 - Azure's enforcement algorithm is not published in detail; this is a model.
 - Router-level retries of non-429 errors (`num_retries: 2`) send extra
   requests that are not charged as separate RPM slots.
-- Output produced by a stream that outlives the 60-second window is charged at
-  admission time and reconciled only when the stream finishes.
+- The reserved output of a stream that outlives the window is charged at
+  admission time; the reported output replaces it only when the stream ends.
+- When another client stops, the proxy keeps assuming its usage until a newer
+  response or a minute without one, and can underuse the deployment meanwhile.
+- The headers of a non-streamed response are assumed to describe Azure's
+  counter when the request arrived, as a stream's do [Unverified].
 - A request over the TPM budget is judged against the configured limit, not a
   temporarily reduced one, because the reduction may end while it waits. Such a
   request waits and, if the reduction outlasts the wait limit, receives a 429

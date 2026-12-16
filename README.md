@@ -132,27 +132,31 @@ its own budget, queue and counters, so a busy deployment never delays another.
 facts it relies on, and its limitations.
 
 - **Budget.** The TPM and RPM limits in the deployment snapshot, lowered by any
-  local cap, are the starting estimate. Usage is counted in sliding 60-second
-  windows, so capacity returns 60 seconds after each request rather than at a
-  UTC minute boundary. Requests are also paced over 1 and 10 seconds (RPM/60
-  and RPM/6, at least one), because Azure evaluates RPM over windows of that
-  length.
+  local cap, are the starting estimate. Usage is counted in sliding windows of
+  a minute plus a second, so capacity returns about 61 seconds after it was
+  used rather than at a UTC minute boundary. Input counts from the request,
+  output from the response, as Azure counts them. Requests are also paced over
+  1 and 10 seconds (RPM/60 and RPM/6, at least one), because Azure evaluates
+  RPM over windows of that length.
 - **Estimate.** Before admission the proxy estimates the request's tokens from
   its whole body: instructions, conversation history, tool definitions and
-  schemas, tool calls and outputs, and images at a fixed cost. It uses about
-  three bytes per token at first and calibrates the ratio per deployment from
-  the usage Azure reports. A request that continues an earlier response with
+  schemas, tool calls and outputs, images at a fixed cost and inline files at
+  a rough rate. It uses about three bytes per token at first and calibrates
+  the ratio per deployment from the usage Azure reports for plain text
+  requests. A request that continues an earlier response with
   `previous_response_id` is charged that response's remembered context as well.
   Output is reserved as a high percentile of recently observed outputs, not as
   `max_output_tokens`, because Azure counts the tokens actually generated.
 - **Reservation.** Admission reserves the estimate atomically, so concurrent
   requests cannot all claim the same capacity. When the response completes, the
   reservation is replaced by Azure's reported usage. A stream whose client
-  disconnects keeps its whole reservation, because Azure may still be
-  generating.
+  disconnects, or a request that times out or meets a server error, keeps its
+  whole reservation, because Azure may still be generating.
 - **Azure's headers.** Every response's `x-ratelimit-*` headers adjust the
-  budget. Usage that Azure reports beyond what this proxy sent, such as traffic
-  from other clients, lowers what the proxy admits. A reported limit below the
+  budget. Usage that Azure counted beyond what this proxy sent, such as traffic
+  from other clients, is checked against Azure's own limit, so a local cap is
+  not reduced by it. It is assumed to continue until Azure's reset time, or for
+  a minute, unless a newer response says otherwise. A reported limit below the
   configured one is treated as a temporary reduction for two minutes unless
   Azure confirms or restores it. An older response never overrides a newer one.
 - **Queue.** A request that does not fit waits in its deployment's queue
@@ -169,9 +173,11 @@ facts it relies on, and its limitations.
 | The estimated input alone exceeds the deployment's whole TPM | HTTP 413 `request_exceeds_tpm_budget`, at once |
 | The estimated input exceeds the model's context window | HTTP 400 `context_length_exceeded`, at once |
 
-The two immediate refusals use a low estimate, include diagnostics (estimated
-input, output reservation, admission cost, effective TPM, context limit and
-reason), and never contain request text. The proxy never shortens a
+The two immediate refusals count only what the request certainly holds: text at
+the lower of the raw and calibrated estimates, images at their minimum, and
+files not at all. They include diagnostics (estimated input, output
+reservation, admission cost, effective TPM, context limit and reason), and
+never contain request text. The proxy never shortens a
 conversation. The context limit comes from LiteLLM's model map or from
 `context_tokens` in the policy file; a request with `truncation: "auto"` is not
 refused for its length, because Azure then shortens it instead.
@@ -180,8 +186,9 @@ refused for its length, because Azure then shortens it instead.
 reduced limit, backend capacity, or other. The proxy honors `Retry-After` and
 `retry-after-ms` (the longer hint wins, plus up to one second of jitter).
 Without a hint it backs off exponentially with jitter, from one or two seconds
-up to a minute. The cooldown is shared by the deployment's requests, and the
-retried request keeps its place in the queue. The proxy retries only before a
+up to a minute; 429s from one burst count as one step. The cooldown is shared
+by the deployment's requests, and the retried request keeps its place in the
+queue. The proxy retries only before a
 response stream starts, and LiteLLM's router does not retry 429s itself.
 Launching an exported config with the stock `litellm` command does not install
 any of this behavior.
