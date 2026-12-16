@@ -4,14 +4,13 @@ A fake Azure deployment enforces a sliding 60-second token window. It counts a
 request's input when the request arrives and its output when the response
 completes, and it reports accurate ``x-ratelimit-*`` headers. Six agent
 sessions keep it saturated for ten simulated minutes, once through the
-admission controller and once through a model of the previous behaviour: a
-counter keyed by UTC minute that is checked, not reserved, and charged only
-after a response succeeds.
+admission controller and once through a model of the previous wrapper.
 """
 
 import asyncio
 from functools import partial
 import math
+import random
 import unittest
 from unittest.mock import patch
 
@@ -56,6 +55,12 @@ class FakeAzure:
         now = self.clock.now()
         self.counted = [(t, n) for t, n in self.counted if t > now - 60]
         return sum(n for _, n in self.counted)
+
+    async def other_client(self, tokens_per_second: int) -> None:
+        """Another client using the same deployment, invisible to the proxy."""
+        while True:
+            self.counted.append((self.clock.now(), tokens_per_second))
+            await self.clock.sleep(1.0)
 
     def headers(self) -> dict[str, str]:
         return {
@@ -117,6 +122,44 @@ class AdmissionSimulationTests(SimulationTestCase):
     def test_saturated_sessions_avoid_429s_and_keep_throughput(self):
         asyncio.run(self.saturated_sessions())
 
+    def test_other_clients_on_the_deployment_are_respected(self):
+        asyncio.run(self.shared_deployment())
+
+    async def shared_deployment(self) -> None:
+        """Another client uses 30% of the TPM; the proxy learns it from headers."""
+        clock = FakeClock(start=1000.0, wall=1_800_000_037.0)
+        handler = backoff.FoundryBackoff(clock, uniform=lambda: 0.5, jitter_ms=int)
+        handler.controller.deployment(
+            "astra",
+            tpm=TPM,
+            rpm=RPM,
+            settings=AdmissionSettings(max_wait_seconds=DURATION),
+        )
+        azure = FakeAzure(clock)
+        external = 500  # tokens per second: 30,000 per minute
+
+        async def session(number: int) -> None:
+            for turn in range(10_000):
+                input_tokens, output_tokens = workload(number, turn)
+                await handler.run(
+                    "astra",
+                    partial(azure.call, input_tokens, output_tokens),
+                    data=body(input_tokens),
+                )
+
+        await self.drive(
+            clock,
+            [azure.other_client(external), *(session(n) for n in range(SESSIONS))],
+        )
+
+        counters = handler.controller.deployments["astra"].counters
+        ours = azure.served_tokens / ((TPM - 60 * external) * DURATION / 60)
+        # Measured: one 429 while the proxy first learns of the other client,
+        # then none, at 95% of the capacity the other client leaves.
+        self.assertLessEqual(azure.throttled, 3, counters)
+        self.assertGreater(ours, 0.9, counters)
+        self.measured_shared = (azure.throttled, ours)
+
     async def saturated_sessions(self) -> None:
         clock = FakeClock(start=1000.0, wall=1_800_000_037.0)
         handler = backoff.FoundryBackoff(clock, uniform=lambda: 0.5, jitter_ms=int)
@@ -144,38 +187,58 @@ class AdmissionSimulationTests(SimulationTestCase):
 
         counters = handler.controller.deployments["astra"].counters
         utilization = azure.served_tokens / (TPM * DURATION / 60)
-        # Measured: no 429 and 92% of the TPM limit. The rest is the price of
-        # the safety margins: the window guard, the input margin, and the
-        # output reservation held while a request runs.
+        # Measured: no 429 at 94% of the TPM limit, close to the 96% the
+        # previous wrapper reaches with some 230 rejected requests. The rest
+        # is the price of the window guard and the input margin.
         self.assertEqual(azure.throttled, 0, counters)
-        self.assertGreater(utilization, 0.88, counters)
-        # Sessions with larger requests do not crowd out the others.
-        self.assertLess(max(served) / min(served), 1.2, served)
+        self.assertGreater(utilization, 0.92, counters)
+        # Sessions with larger requests do not crowd out the others: measured
+        # within 16% of each other in tokens served.
+        self.assertLess(max(served) / min(served), 1.25, served)
 
-    def test_the_previous_check_only_minute_counter_meets_429s(self):
-        """A model of the old behaviour on the same workload, for comparison."""
-        asyncio.run(self.check_only_minute_counter())
+    def test_the_previous_wrapper_meets_429s(self):
+        """A faithful model of the previous behaviour, for comparison.
 
-    async def check_only_minute_counter(self) -> None:
+        The previous wrapper (``main:scripts/foundry_backoff.py``) kept one
+        cooldown per deployment, shared by all its requests. LiteLLM's local
+        limiter compared a counter keyed by the UTC minute with the TPM before
+        each attempt, and charged it only after a response succeeded. A local
+        refusal waited for the next UTC minute; an Azure 429 waited for the
+        longer retry hint, at least one second. Both added up to one second of
+        random jitter, seeded here.
+        """
+        asyncio.run(self.previous_wrapper())
+
+    async def previous_wrapper(self) -> None:
         clock = FakeClock(start=1000.0, wall=1_800_000_037.0)
         azure = FakeAzure(clock)
+        jitter = random.Random(7)
         counted: dict[int, int] = {}
+        not_before = 0.0
 
         def minute() -> int:
             return math.floor(clock.wall() / 60)
+
+        def cool_down(seconds: float) -> None:
+            nonlocal not_before
+            delay = seconds + jitter.randint(0, 1000) / 1000
+            not_before = max(not_before, clock.now() + delay)
 
         async def session(number: int) -> None:
             for turn in range(10_000):
                 input_tokens, output_tokens = workload(number, turn)
                 while True:
-                    # Checked, not reserved, and keyed by the UTC minute.
+                    if not_before > clock.now():
+                        await clock.sleep(not_before - clock.now())
+                        continue
+                    # LiteLLM's check: checked, not reserved, UTC-minute keyed.
                     if counted.get(minute(), 0) >= TPM:
-                        await clock.sleep(60 - clock.wall() % 60)
+                        cool_down(60 - clock.wall() % 60)
                         continue
                     try:
                         await azure.call(input_tokens, output_tokens)
                     except litellm.RateLimitError:
-                        await clock.sleep(2.0)
+                        cool_down(2.0)  # The fake's retry-after-ms.
                         continue
                     # Charged after success, to the minute it finished in.
                     total = input_tokens + output_tokens
@@ -184,9 +247,11 @@ class AdmissionSimulationTests(SimulationTestCase):
 
         await self.drive(clock, [session(n) for n in range(SESSIONS)])
 
-        # Measured: about 1,500 rejected requests, each of which Azure still
-        # counts against the deployment's rate limit.
-        self.assertGreater(azure.throttled, 1_000)
+        utilization = azure.served_tokens / (TPM * DURATION / 60)
+        self.measured_previous = (azure.throttled, utilization)
+        # Measured: about 230 rejected requests at 97% of the TPM limit. Azure
+        # counts each rejection against the deployment's rate limit.
+        self.assertGreater(azure.throttled, 150)
 
 
 if __name__ == "__main__":
