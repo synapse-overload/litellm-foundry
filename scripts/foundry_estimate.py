@@ -28,6 +28,19 @@ LOW_DETAIL_IMAGE_TOKENS = 85
 # Base64 carries 3 bytes of data in 4 characters.
 BASE64_DATA_RATIO = 0.75
 
+# Inline files (PDF, audio) are billed as what the model sees, such as the
+# extracted text and page images of a PDF, not as their bytes, and compressed
+# binary formats hold far fewer tokens than bytes. This divisor is a
+# [Hypothesis]: no published figure maps file bytes to tokens. Files therefore
+# never count towards an immediate refusal, only towards the reservation.
+FILE_BYTES_PER_TOKEN = 12.0
+
+# Reasoning efforts kept apart in the output history; anything else a client
+# sends is pooled, so the history cannot grow with arbitrary strings.
+KNOWN_EFFORTS = frozenset(
+    {"default", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
+)
+
 # Keys that hold identifiers or enumerations rather than model-visible text.
 _NON_TEXT_KEYS = frozenset({"id", "call_id", "status", "type", "role", "detail"})
 _BODY_TEXT_KEYS = ("instructions", "input", "messages", "prompt", "system")
@@ -57,19 +70,25 @@ class BodyMeasure:
     encrypted_bytes: int = 0
 
     def raw_tokens(self) -> int:
-        """Text-derived tokens, before calibration and without images."""
-        data = self.file_bytes + self.encrypted_bytes * BASE64_DATA_RATIO
+        """Text-derived tokens, before calibration and without media."""
+        data = self.encrypted_bytes * BASE64_DATA_RATIO
         return (
             math.ceil((self.text_bytes + data) / BYTES_PER_TOKEN)
             + self.items * ITEM_OVERHEAD_TOKENS
             + self.tools * TOOL_OVERHEAD_TOKENS
         )
 
-    def image_tokens(self, high_detail_tokens: int) -> int:
+    def media_tokens(self, high_detail_tokens: int) -> int:
+        """Tokens to reserve for images and inline files."""
         high = self.images - self.low_detail_images
-        return (
+        images = (
             high * high_detail_tokens + self.low_detail_images * LOW_DETAIL_IMAGE_TOKENS
         )
+        return images + math.ceil(self.file_bytes / FILE_BYTES_PER_TOKEN)
+
+    def media_floor(self) -> int:
+        """The fewest tokens the media can cost: every image at low detail."""
+        return self.images * LOW_DETAIL_IMAGE_TOKENS
 
 
 def measure_body(body: Mapping[str, object]) -> BodyMeasure:
@@ -159,6 +178,7 @@ def _strings(value: object) -> list[str]:
 class Estimate:
     """The expected cost of one request and how it was derived."""
 
+    # input_tokens = prior_context_tokens + text + media_tokens + guessed_tokens
     input_tokens: int  # best estimate of reported input_tokens
     input_reserved: int  # input_tokens plus the safety margin
     output_reserved: int
@@ -171,20 +191,40 @@ class Estimate:
     images: int
     # truncation "auto": Azure drops old items instead of refusing the request.
     server_truncation: bool = False
+    media_tokens: int = 0  # images and inline files, as reserved
+    media_floor: int = 0  # the fewest tokens the media can cost
+    guessed_tokens: int = 0  # assumed for a continuation the proxy cannot see
 
     @property
     def cost(self) -> int:
         return self.input_reserved + self.output_reserved
 
+    @property
+    def text_tokens(self) -> int:
+        """The calibrated estimate of the body's text."""
+        return (
+            self.input_tokens
+            - self.prior_context_tokens
+            - self.media_tokens
+            - self.guessed_tokens
+        )
+
     def input_lower_bound(self) -> int:
         """A low estimate of input tokens, used before refusing a request.
 
-        Refusing is final, so it relies on the estimate minus its likely error.
+        Refusing is final, so this counts only what the request certainly
+        holds. The text is the smaller of the raw and calibrated estimates,
+        less a tolerance, so a drifting calibration cannot cause a refusal.
+        Media count at their minimum, and a guessed continuation not at all.
         A remembered context size came from Azure and needs no tolerance.
         """
         tolerance = 0.05 if self.confidence == "calibrated" else 0.25
-        new_input = self.input_tokens - self.prior_context_tokens
-        return self.prior_context_tokens + math.floor(new_input * (1 - tolerance))
+        text = min(self.text_tokens, self.raw_body_tokens)
+        return (
+            self.prior_context_tokens
+            + math.floor(max(0, text) * (1 - tolerance))
+            + self.media_floor
+        )
 
     def describe(self) -> dict[str, object]:
         return {
@@ -261,16 +301,17 @@ class TokenEstimator:
         measure = measure_body(body)
 
         raw_body = measure.raw_tokens()
-        body_tokens = math.ceil(raw_body * calibration.ratio)
-        body_tokens += measure.image_tokens(settings.image_tokens)
+        text_tokens = math.ceil(raw_body * calibration.ratio)
+        media = measure.media_tokens(settings.image_tokens)
 
         prior, continuation = self._prior_context(body)
-        input_tokens = prior + body_tokens
+        input_tokens = prior + text_tokens + media
+        guessed = 0
         if continuation == "unknown" and calibration.recent_inputs:
             # The stored context is invisible; assume a typical request.
-            input_tokens = max(
-                input_tokens, int(statistics.median(calibration.recent_inputs))
-            )
+            typical = int(statistics.median(calibration.recent_inputs))
+            guessed = max(0, typical - input_tokens)
+            input_tokens += guessed
 
         confidence: Confidence = "calibrated" if calibration.samples >= 3 else "default"
         if continuation == "unknown":
@@ -292,6 +333,9 @@ class TokenEstimator:
             effort=effort,
             images=measure.images,
             server_truncation=body.get("truncation") == "auto",
+            media_tokens=media,
+            media_floor=measure.media_floor(),
+            guessed_tokens=guessed,
         )
 
     def _prior_context(self, body: Mapping[str, object]) -> tuple[int, Continuation]:
@@ -347,23 +391,27 @@ class TokenEstimator:
         output_tokens: int,
         response_id: str | None,
         *,
-        image_tokens: int,
         reasoning_tokens: int = 0,
+        learn: bool = True,
     ) -> float | None:
         """Learn from reported usage; returns the relative input error, if known.
 
         The error is (estimate - actual) / actual, so positive means the
-        estimate was too high.
+        estimate was too high. With ``learn`` false the usage was counted by
+        LiteLLM rather than reported by Azure: it is remembered for
+        continuations but teaches the estimator nothing.
         """
         calibration = self.calibration(deployment)
-        calibration.recent_inputs.append(input_tokens)
-        calibration.output_history(estimate.effort).append(output_tokens)
-
         if response_id:
             # Reasoning tokens are billed as output but are generally not part
             # of the context a continuation carries forward.
             visible_output = max(0, output_tokens - reasoning_tokens)
             self.remember(response_id, input_tokens + visible_output)
+        if not learn:
+            return None
+
+        calibration.recent_inputs.append(input_tokens)
+        calibration.output_history(estimate.effort).append(output_tokens)
 
         if estimate.continuation == "unknown" or input_tokens <= 0:
             return None
@@ -374,13 +422,15 @@ class TokenEstimator:
         calibration.signed_error_sum += error
         calibration.last_error = error
 
-        # Adjust the ratio applied to the text-derived part of the estimate. The
-        # raw size is stored on the estimate because other requests may have
-        # moved the ratio since this one was estimated.
-        images = min(image_tokens, input_tokens - estimate.prior_context_tokens)
-        body_actual = input_tokens - estimate.prior_context_tokens - images
-        if estimate.raw_body_tokens > 0 and body_actual > 0:
-            observed = body_actual / estimate.raw_body_tokens
+        # Adjust the ratio applied to the text-derived part of the estimate,
+        # but only from requests whose whole input is that text. In a
+        # continuation, or with images or files, the text is a small part of
+        # the input, and the error of the other parts would be credited to it
+        # many times over. The raw size is stored on the estimate because
+        # other requests may have moved the ratio since this one was estimated.
+        text_only = estimate.continuation == "none" and estimate.media_tokens == 0
+        if text_only and estimate.raw_body_tokens > 0:
+            observed = input_tokens / estimate.raw_body_tokens
             observed = min(CALIBRATION_CEILING, max(CALIBRATION_FLOOR, observed))
             calibration.samples += 1
             weight = max(MINIMUM_SMOOTHING, 1 / calibration.samples)
@@ -421,10 +471,12 @@ class TokenEstimator:
 
 def _effort(body: Mapping[str, object]) -> str:
     reasoning = body.get("reasoning")
+    effort: object = body.get("reasoning_effort")
     if isinstance(reasoning, Mapping) and isinstance(reasoning.get("effort"), str):
-        return str(reasoning["effort"])
-    effort = body.get("reasoning_effort")
-    return effort if isinstance(effort, str) else "default"
+        effort = reasoning["effort"]
+    if not isinstance(effort, str):
+        return "default"
+    return effort if effort in KNOWN_EFFORTS else "other"
 
 
 def _max_output_tokens(body: Mapping[str, object]) -> int | None:

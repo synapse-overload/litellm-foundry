@@ -310,6 +310,7 @@ class FoundryBackoff(CustomLogger):
             *usage,
             response_id=response_id if isinstance(response_id, str) else None,
             reasoning_tokens=reasoning_tokens(usage_source),
+            from_azure=not _usage_counted_by_litellm(kwargs),
         )
 
     async def async_log_failure_event(
@@ -372,6 +373,22 @@ class FoundryBackoff(CustomLogger):
             if name.lower() not in RETRY_HEADER_NAMES
         }
         error.headers.update(retry_headers(delay))
+
+
+def _usage_counted_by_litellm(kwargs: Mapping[str, object]) -> bool:
+    """Whether a streamed Chat Completion's usage is LiteLLM's own count.
+
+    Azure reports usage in a Chat Completions stream only when the request
+    asks for it with ``stream_options.include_usage``. LiteLLM adds that by
+    default where the model supports it; otherwise it counts the relayed
+    tokens itself. The Responses API always reports usage.
+    """
+    if kwargs.get("call_type") not in ("acompletion", "completion"):
+        return False
+    if kwargs.get("stream") is not True:
+        return False
+    options = kwargs.get("stream_options")
+    return not (isinstance(options, Mapping) and options.get("include_usage") is True)
 
 
 def provider_headers(raw: object) -> dict[str, str]:

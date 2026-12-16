@@ -1,5 +1,6 @@
 import base64
 import json
+import math
 from typing import Any
 import unittest
 
@@ -113,7 +114,8 @@ class MeasureTests(unittest.TestCase):
 
         self.assertEqual((measure.images, measure.low_detail_images), (2, 1))
         self.assertLess(measure.raw_tokens(), 100)
-        self.assertEqual(measure.image_tokens(1536), 1536 + 85)
+        self.assertEqual(measure.media_tokens(1536), 1536 + 85)
+        self.assertEqual(measure.media_floor(), 2 * 85)
 
     def test_chat_completions_bodies_are_measured_too(self):
         body = {
@@ -172,7 +174,7 @@ class EstimatorTests(unittest.TestCase):
     def test_observed_output_learns_per_reasoning_effort(self):
         first = self.estimator.estimate("astra", {"input": "x"}, SETTINGS)
         for output in (100, 200, 300, 400, 10_000):
-            self.estimator.reconcile("astra", first, 10, output, None, image_tokens=0)
+            self.estimator.reconcile("astra", first, 10, output, None)
 
         high = self.estimator.estimate(
             "astra", {"input": "x", "reasoning": {"effort": "high"}}, SETTINGS
@@ -205,7 +207,7 @@ class EstimatorTests(unittest.TestCase):
     def test_unknown_continuation_is_partial_and_assumes_a_typical_request(self):
         first = self.estimator.estimate("astra", {"input": "x"}, SETTINGS)
         for actual in (40_000, 50_000, 60_000):
-            self.estimator.reconcile("astra", first, actual, 10, None, image_tokens=0)
+            self.estimator.reconcile("astra", first, actual, 10, None)
 
         unknown = self.estimator.estimate(
             "astra", {"previous_response_id": "resp_lost", "input": "next"}, SETTINGS
@@ -239,7 +241,6 @@ class EstimatorTests(unittest.TestCase):
             20_000,
             9_000,
             "resp_r",
-            image_tokens=0,
             reasoning_tokens=8_000,
         )
 
@@ -262,6 +263,93 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(estimate_module.reasoning_tokens({"output_tokens": 5}), 0)
         self.assertEqual(estimate_module.reasoning_tokens(None), 0)
 
+    def test_continuations_do_not_move_the_calibration(self):
+        """A continuation's error lies mostly in context, not in its new text."""
+        self.estimator.remember("resp_c", 100_000)
+        body = {"previous_response_id": "resp_c", "input": "short tool output"}
+        for _ in range(7):
+            turn = self.estimator.estimate("astra", body, SETTINGS)
+            # Azure counted 1% more context than remembered.
+            self.estimator.reconcile("astra", turn, 101_000 + 6, 100, None)
+
+        self.assertEqual(self.estimator.calibration("astra").ratio, 1.0)
+        self.assertEqual(self.estimator.calibration("astra").samples, 0)
+
+    def test_media_requests_do_not_move_the_calibration(self):
+        body = {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "describe " * 50},
+                        {
+                            "type": "input_image",
+                            "image_url": "data:image/png;base64,AA",
+                        },
+                    ],
+                }
+            ]
+        }
+        for _ in range(20):
+            turn = self.estimator.estimate("astra", body, SETTINGS)
+            self.estimator.reconcile("astra", turn, 400, 50, None)
+
+        self.assertEqual(self.estimator.calibration("astra").samples, 0)
+
+    def test_refusal_bound_ignores_calibration_upward_and_guesses(self):
+        estimator = TokenEstimator()
+        estimator.calibration("astra").ratio = 3.0
+        estimator.calibration("astra").samples = 10
+        fresh = estimator.estimate("astra", {"input": "x" * 270_000}, SETTINGS)
+
+        # Calibrated estimate is 270,000, but a refusal relies on the raw
+        # 90,000 less the tolerance.
+        self.assertEqual(fresh.input_tokens, 270_000)
+        self.assertEqual(fresh.input_lower_bound(), math.floor(90_000 * 0.95))
+
+        for actual in (50_000, 60_000, 70_000):
+            estimator.calibration("astra").recent_inputs.append(actual)
+        unknown = estimator.estimate(
+            "astra", {"previous_response_id": "resp_gone", "input": "go"}, SETTINGS
+        )
+        self.assertEqual(unknown.input_tokens, 60_000)
+        self.assertLess(unknown.input_lower_bound(), 10)
+
+    def test_inline_files_are_not_counted_by_their_base64_size(self):
+        pdf = "A" * 200_000  # 150 KB decoded
+        body = {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_file", "file_data": pdf, "filename": "a.pdf"}
+                    ],
+                }
+            ]
+        }
+        estimate = self.estimator.estimate("astra", body, SETTINGS)
+
+        # 150 KB at 12 bytes per token, plus the file name.
+        self.assertAlmostEqual(estimate.media_tokens, 12_500, delta=2)
+        self.assertLess(estimate.input_lower_bound(), 100)
+
+    def test_many_images_cost_at_least_low_detail_when_refusing(self):
+        parts = [{"type": "input_image", "image_url": "data:,"} for _ in range(45)]
+        body = {"input": [{"role": "user", "content": parts}]}
+        estimate = self.estimator.estimate("astra", body, SETTINGS)
+
+        self.assertEqual(estimate.media_tokens, 45 * 1536)
+        self.assertLess(estimate.input_lower_bound(), 45 * 85 + 50)
+
+    def test_unknown_reasoning_efforts_share_one_history(self):
+        for effort in ("weird-1", "weird-2", "weird-3"):
+            turn = self.estimator.estimate(
+                "astra", {"input": "x", "reasoning": {"effort": effort}}, SETTINGS
+            )
+            self.estimator.reconcile("astra", turn, 10, 10, None)
+
+        self.assertEqual(set(self.estimator.calibration("astra").outputs), {"other"})
+
     def test_response_memory_is_bounded(self):
         estimator = TokenEstimator(response_memory=2)
         for index in range(3):
@@ -281,9 +369,7 @@ class EstimatorTests(unittest.TestCase):
         errors: list[float] = []
         for _ in range(8):
             guess = self.estimator.estimate("astra", body, SETTINGS)
-            error = self.estimator.reconcile(
-                "astra", guess, actual, 500, None, image_tokens=0
-            )
+            error = self.estimator.reconcile("astra", guess, actual, 500, None)
             assert error is not None
             errors.append(error)
 
@@ -302,7 +388,7 @@ class EstimatorTests(unittest.TestCase):
         actual = 10_000  # 4 bytes per token, against the estimator's 3.
 
         for guess in guesses:
-            self.estimator.reconcile("astra", guess, actual, 200, None, image_tokens=0)
+            self.estimator.reconcile("astra", guess, actual, 200, None)
 
         self.assertAlmostEqual(
             self.estimator.calibration("astra").ratio, 0.75, places=3
@@ -313,7 +399,7 @@ class EstimatorTests(unittest.TestCase):
     def test_calibration_is_per_deployment_and_bounded(self):
         body = {"input": "y" * 3_000}
         guess = self.estimator.estimate("astra", body, SETTINGS)
-        self.estimator.reconcile("astra", guess, 1_000_000, 1, None, image_tokens=0)
+        self.estimator.reconcile("astra", guess, 1_000_000, 1, None)
 
         self.assertEqual(self.estimator.calibration("astra").ratio, 5.0)
         self.assertEqual(self.estimator.calibration("sol").ratio, 1.0)

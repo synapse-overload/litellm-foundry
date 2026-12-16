@@ -398,6 +398,49 @@ class SettlementTests(BackoffTestCase):
         # LiteLLM's partial count is not Azure's usage, so nothing is learned.
         self.assertEqual(self.controller.estimator.calibration("astra").samples, 0)
 
+    async def test_chat_streams_without_azure_usage_teach_nothing(self):
+        d = self.configure()
+        body = {"messages": [], "litellm_call_id": "call-chat"}
+        await self.handler.run("astra", AsyncMock(return_value=Stream()), body)
+
+        await self.handler.async_log_success_event(
+            {
+                "litellm_call_id": "call-chat",
+                "call_type": "acompletion",
+                "stream": True,
+            },
+            Completed("chatcmpl-1", 400, 60),
+            None,
+            None,
+        )
+
+        # The charge follows LiteLLM's count, but nothing is learned from it.
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 460)
+        self.assertEqual(d.counters["settled_with_litellm_count"], 1)
+        self.assertEqual(self.controller.estimator.calibration("astra").samples, 0)
+
+    async def test_chat_streams_with_azure_usage_still_calibrate(self):
+        self.configure()
+        body = {
+            "messages": [{"role": "user", "content": "hello " * 200}],
+            "litellm_call_id": "call-chat",
+        }
+        await self.handler.run("astra", AsyncMock(return_value=Stream()), body)
+
+        await self.handler.async_log_success_event(
+            {
+                "litellm_call_id": "call-chat",
+                "call_type": "acompletion",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+            Completed("chatcmpl-1", 400, 60),
+            None,
+            None,
+        )
+
+        self.assertEqual(self.controller.estimator.calibration("astra").samples, 1)
+
     async def test_continuations_match_through_litellm_encrypted_ids(self):
         """The client and the logging callback see different encryptions."""
         from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity

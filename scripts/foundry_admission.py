@@ -632,8 +632,14 @@ class Deployment:
         output_tokens: int,
         response_id: str | None,
         reasoning_tokens: int = 0,
+        *,
+        from_azure: bool = True,
     ) -> None:
-        """Replace the reservation with Azure's reported usage."""
+        """Replace the reservation with the reported usage.
+
+        ``from_azure`` is false when LiteLLM counted the tokens itself; the
+        charge still follows that count, but the estimator does not learn.
+        """
         if reservation.state == "settled":
             return
         now = self.clock.now()
@@ -648,17 +654,18 @@ class Deployment:
                 actual - charge.tokens, now, reservation.flow, request=False
             )
 
-        image_tokens = self.settings.image_tokens * reservation.estimate.images
         error = self.controller.estimator.reconcile(
             self.name,
             reservation.estimate,
             input_tokens,
             output_tokens,
             response_id,
-            image_tokens=image_tokens,
             reasoning_tokens=reasoning_tokens,
+            learn=from_azure,
         )
         self.counters["settled_success"] += 1
+        if not from_azure:
+            self.counters["settled_with_litellm_count"] += 1
         event(
             logging.DEBUG,
             "settled",
