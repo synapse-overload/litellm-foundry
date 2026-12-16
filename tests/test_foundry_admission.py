@@ -213,19 +213,48 @@ class FairnessTests(AdmissionTestCase):
         self.assertLessEqual(self.window_tokens(d), 100_000)
 
     async def test_a_large_request_is_not_starved_by_a_stream_of_small_ones(self):
+        """Capacity frees a slice at a time while small requests keep coming.
+
+        Greedy backfill would hand every freed slice to a small request, and
+        the large one would never find 40,000 tokens free at once.
+        """
         d = self.deployment(tpm=50_000)
-        filler = self.admit(d, 45_000)
-        await settle()
+        for _ in range(10):  # 5,000 tokens a second, leaving from t=60 to t=69.
+            self.admit(d, 5_000)
+            await self.clock.advance(1)
         large = self.admit(d, 40_000)
         await settle()
 
         smalls = []
-        for _ in range(30):
-            smalls.append(self.admit(d, 4_000, flow="chatty"))
-            await self.clock.advance(2)
+        while self.clock.now() < 1075:
+            smalls.append(self.admit(d, 5_000, flow="chatty"))
+            await self.clock.advance(1)
 
-        self.assertTrue(filler.done() and large.done())
+        self.assertTrue(large.done())
+        self.assertEqual(large.result().admitted_at, 1067.0)
         self.assertLessEqual(self.window_tokens(d), 50_000)
+        for task in smalls:
+            task.cancel()
+        await settle()
+
+    async def test_a_head_that_cannot_start_in_time_does_not_hold_others_back(self):
+        d = self.deployment(tpm=50_000)
+        self.admit(d, 45_000)
+        await settle()
+        # Needs the filler to leave at t=60, but gives up at t=10.
+        doomed = self.admit(d, 46_000, wait=10)
+        await settle()
+        await self.clock.advance(1)
+
+        # Fits now. It would delay the head at t=60, but the head expires first.
+        small = self.admit(d, 5_000)
+        await settle()
+
+        self.assertTrue(small.done())
+        self.assertEqual(small.result().admitted_at, 1001.0)
+        await self.clock.advance(10)
+        with self.assertRaises(AdmissionRejected):
+            doomed.result()
 
 
 class CancellationAndExpiryTests(AdmissionTestCase):
@@ -257,6 +286,36 @@ class CancellationAndExpiryTests(AdmissionTestCase):
         self.assertTrue(queued.cancelled())
         self.assertEqual(self.window_tokens(d), 1_000)
         self.assertEqual(self.controller.reservations, {})
+
+    async def test_a_zero_wait_admits_what_fits_and_refuses_the_rest(self):
+        d = self.deployment(tpm=10_000)
+
+        idle = self.admit(d, 6_000, wait=0)
+        await settle()
+        busy = self.admit(d, 6_000, wait=0)
+        await settle()
+
+        self.assertIsNotNone(idle.result())
+        with self.assertRaises(AdmissionRejected) as caught:
+            busy.result()
+        self.assertEqual(caught.exception.code, "queue_timeout")
+        self.assertEqual(d.waiters, [])
+
+    async def test_waiters_behind_an_expired_head_start_at_once(self):
+        d = self.deployment(tpm=50_000)
+        self.admit(d, 45_000)
+        await settle()
+        head = self.admit(d, 46_000, wait=10)
+        await settle()
+        # Would delay a head that could start in time; this one cannot, so it
+        # is not protected and the small request is admitted at once.
+        behind = self.admit(d, 4_000, wait=100)
+        await settle()
+
+        await self.clock.advance(10)
+        self.assertTrue(head.done())
+        self.assertTrue(behind.done())
+        self.assertEqual(d.waiters, [])
 
     async def test_maximum_wait_returns_429_with_retry_hints_and_diagnostics(self):
         d = self.deployment(tpm=10_000)
@@ -427,7 +486,7 @@ class ReservationTests(AdmissionTestCase):
         d = self.deployment(tpm=100_000)
         reservation = await self.admitted(d, 8_000)
         reservation.charge.tokens = 12_000  # input 8,000 plus output 4,000
-        d.settle_failed(reservation)
+        d.settle_failed(reservation, azure_may_be_working=False)
         self.assertEqual(d.budget.tokens_used(self.clock.now()), 8_000)
 
     async def test_abandoned_requests_keep_their_charge_until_usage_or_lease(self):

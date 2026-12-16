@@ -52,11 +52,6 @@ if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.route_llm_request import LitellmRouter, RouteType
 
-__all__ = ["retry_delay_ms", "retry_headers"]  # Kept importable from here.
-
-
-MAX_WAIT_SECONDS = AdmissionSettings().max_wait_seconds
-
 # Random extra wait after a server hint, so that clients do not all retry at
 # the same moment.
 MAXIMUM_JITTER_MS = 1000
@@ -100,13 +95,29 @@ class FoundryBackoff(CustomLogger):
     def clock(self) -> Clock:
         return self.controller.clock
 
-    def deployment_for(self, model: str, router: object = None) -> Deployment:
-        """The model's deployment, configured from the router on first use."""
+    def deployment_for(self, model: str, router: object = None) -> Deployment | None:
+        """The model's deployment, configured from the router on first use.
+
+        Returns None when the router knows no single deployment by that name:
+        an unknown model, which LiteLLM rejects itself, or a lookup that
+        failed. Nothing is cached then, so a client cannot fill the table with
+        made-up names and a failed lookup is retried by the next request.
+        Without a router there is nothing to look up, and the deployment runs
+        without configured limits.
+        """
         existing = self.controller.deployments.get(model)
         if existing is not None:
             return existing
 
-        tpm, rpm, settings = route_limits(router, model)
+        if router is None:
+            return self.controller.deployment(
+                model, tpm=None, rpm=None, settings=AdmissionSettings()
+            )
+
+        found = route_limits(router, model)
+        if found is None:
+            return None
+        tpm, rpm, settings = found
         return self.controller.deployment(model, tpm=tpm, rpm=rpm, settings=settings)
 
     async def run(
@@ -123,6 +134,10 @@ class FoundryBackoff(CustomLogger):
         """
         body: Mapping[str, object] = data or {}
         deployment = self.deployment_for(model, router)
+        if deployment is None:
+            event(logging.WARNING, "unadmitted", reason="no single route")
+            return await dispatch()
+
         estimate = self.controller.estimator.estimate(
             model, body, deployment.settings.estimator()
         )
@@ -168,8 +183,10 @@ class FoundryBackoff(CustomLogger):
             except asyncio.CancelledError:
                 deployment.abandon(reservation)
                 raise
-            except BaseException:
-                deployment.settle_failed(reservation)
+            except BaseException as error:
+                deployment.settle_failed(
+                    reservation, azure_may_be_working=_may_still_run(error)
+                )
                 raise
 
             self._dispatched(deployment, reservation, result)
@@ -206,7 +223,10 @@ class FoundryBackoff(CustomLogger):
                 deployment.hintless_429s = 0
                 delay = max(1000, headers.retry_after_ms) + self.jitter_ms()
             else:
-                deployment.hintless_429s += 1
+                # 429s from one burst arrive while its cooldown is running;
+                # they share one backoff step instead of escalating it.
+                if self.clock.now() >= deployment.budget.not_before:
+                    deployment.hintless_429s += 1
                 delay = backoff_delay_ms(deployment.hintless_429s, self.uniform)
 
         deployment.cooldown(delay)
@@ -375,6 +395,18 @@ class FoundryBackoff(CustomLogger):
         error.headers.update(retry_headers(delay))
 
 
+def _may_still_run(error: BaseException) -> bool:
+    """Whether Azure may still be generating after ``error``.
+
+    A timeout, a dropped connection or a server error can leave the request
+    running upstream. An answer with a 4xx status means Azure refused it
+    before generating anything.
+    """
+    status = getattr(error, "status_code", None)
+    refused = isinstance(status, int) and 400 <= status < 500 and status != 408
+    return not refused
+
+
 def _usage_counted_by_litellm(kwargs: Mapping[str, object]) -> bool:
     """Whether a streamed Chat Completion's usage is LiteLLM's own count.
 
@@ -500,15 +532,16 @@ def _forwardable_headers(error: object) -> dict[str, str]:
 
 def route_limits(
     router: object, model: str
-) -> tuple[int | None, int | None, AdmissionSettings]:
+) -> tuple[int | None, int | None, AdmissionSettings] | None:
     """Read a route's TPM, RPM and admission settings from LiteLLM's router.
 
     The generated configuration stores the Azure limits (lowered by local caps)
-    in ``litellm_params`` and the admission policy in ``model_info``.
+    in ``litellm_params`` and the admission policy in ``model_info``. Returns
+    None unless exactly one deployment serves the name.
     """
     deployments = _router_deployments(router, model)
     if len(deployments) != 1:
-        return None, None, AdmissionSettings()
+        return None
 
     entry = deployments[0]
     params = _field(entry, "litellm_params")

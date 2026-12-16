@@ -457,17 +457,31 @@ class Deployment:
     # --- Scheduling -----------------------------------------------------------
 
     def _pump(self) -> None:
-        """Admit every waiter that may start now, then arm the timer."""
+        """Admit every waiter that may start now, then arm the timer.
+
+        Granting comes before expiry, so that a request whose wait ends now
+        still starts if it fits now, and a zero wait admits what fits. When a
+        waiter expires, the others are considered again: the expired one may
+        have been the head that held them back.
+        """
         now = self.clock.now()
         self.budget.prune(now)
-        self._expire(now)
 
+        while True:
+            self._grant_ready(now)
+            if not self._expire(now):
+                break
+
+        self._arm_timer(now)
+
+    def _grant_ready(self, now: float) -> None:
+        """Grant the head while it fits, and backfill around it when it does not."""
         while self.waiters:
             # A waiter whose task was cancelled has a cancelled future.
             for stale in [w for w in self.waiters if w.future.done()]:
                 self._remove(stale)
             if not self.waiters:
-                break
+                return
 
             usage = self.budget.flow_tokens(now)
             head = self._head or min(self.waiters, key=lambda w: _fairness(w, usage))
@@ -481,9 +495,7 @@ class Deployment:
             if (other := self._backfill(head, usage, now)) is not None:
                 self._grant(other, now)
                 continue
-            break
-
-        self._arm_timer(now)
+            return
 
     def _backfill(
         self, head: _Waiter, usage: Mapping[str, float], now: float
@@ -507,13 +519,16 @@ class Deployment:
 
         windows_now = self.budget.usage(now)
         head_at = self._head_at
-        windows_at_head = self.budget.usage(head_at) if math.isfinite(head_at) else None
+        # A head that cannot start before its own deadline is not protected:
+        # it will expire, and holding capacity back for it would waste it.
+        protect = math.isfinite(head_at) and head_at <= head.deadline
+        windows_at_head = self.budget.usage(head_at) if protect else None
 
         for waiter in others:
             if self.budget.blocker(waiter.cost, now, usage=windows_now) is not None:
                 continue
             if windows_at_head is None:
-                return waiter  # The head cannot start before it expires anyway.
+                return waiter  # The head cannot start before it expires.
 
             hypothetical = Charge(0, now, waiter.cost, True, waiter.flow)
             if (
@@ -560,8 +575,10 @@ class Deployment:
         )
         waiter.future.set_result(reservation)
 
-    def _expire(self, now: float) -> None:
-        for waiter in [w for w in self.waiters if w.deadline <= now]:
+    def _expire(self, now: float) -> int:
+        """Refuse the waiters whose wait has ended; returns how many."""
+        expired = [w for w in self.waiters if w.deadline <= now]
+        for waiter in expired:
             self._remove(waiter)
             if waiter.future.done():
                 continue
@@ -586,6 +603,7 @@ class Deployment:
                     retry_after_ms=self._retry_after_ms(waiter.cost, now),
                 )
             )
+        return len(expired)
 
     def _arm_timer(self, now: float) -> None:
         """Sleep until the next deadline or the next time a waiter may fit.
@@ -683,10 +701,20 @@ class Deployment:
         reservation.charge.tokens = 0
         self._finish(reservation)
 
-    def settle_failed(self, reservation: Reservation) -> None:
-        """Azure may have read the input but produced no usable output."""
+    def settle_failed(
+        self, reservation: Reservation, *, azure_may_be_working: bool
+    ) -> None:
+        """The request failed before its response started.
+
+        If Azure may still be generating, after a timeout, a dropped
+        connection or a server error, the whole reservation stays. If Azure
+        refused it, it may have read the input but generated nothing. An error
+        that never reached Azure is charged too, because it cannot be told
+        apart reliably; that only overstates usage for one window.
+        """
         charge = reservation.charge
-        charge.tokens = min(charge.tokens, reservation.estimate.input_reserved)
+        if not azure_may_be_working:
+            charge.tokens = min(charge.tokens, reservation.estimate.input_reserved)
         self.counters["settled_failed"] += 1
         self._finish(reservation)
 

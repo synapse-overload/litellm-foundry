@@ -252,6 +252,51 @@ class RetryTests(BackoffTestCase):
         self.assertIsNone(d.budget.last_headers)
         self.assertIsNone(d.budget.external_tokens)
 
+    async def test_a_burst_of_hintless_429s_is_one_backoff_step(self):
+        self.clock.auto = False
+        d = self.configure()
+        release = asyncio.Event()
+
+        async def burst():
+            await release.wait()
+            raise throttle()
+
+        tasks = [
+            asyncio.create_task(self.handler.run("astra", burst)) for _ in range(6)
+        ]
+        await settle()
+        release.set()
+        await settle()
+
+        self.assertEqual(d.hintless_429s, 1)
+        self.assertEqual(d.budget.not_before - self.clock.now(), 1.0)
+        for task in tasks:
+            task.cancel()
+        await settle()
+
+    async def test_a_timeout_keeps_the_whole_reservation(self):
+        d = self.configure()
+        timeout = litellm.Timeout("slow", "astra", "azure")
+
+        with self.assertRaises(litellm.Timeout):
+            await self.handler.run(
+                "astra", AsyncMock(side_effect=timeout), {"input": "x" * 3_000}
+            )
+
+        # Azure may still be generating: input and output stay reserved.
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1_000 * 1.1 + 4_096)
+
+    async def test_an_azure_refusal_keeps_only_the_input(self):
+        d = self.configure()
+        refused = litellm.BadRequestError("bad", "astra", "azure")
+
+        with self.assertRaises(litellm.BadRequestError):
+            await self.handler.run(
+                "astra", AsyncMock(side_effect=refused), {"input": "x" * 3_000}
+            )
+
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1_100)
+
     async def test_router_cooldown_is_not_shortened_and_never_reached_azure(self):
         route = AsyncMock(
             side_effect=[RouterRateLimitError("astra", 80.5, True, []), "ok"]
@@ -504,7 +549,7 @@ class SettlementTests(BackoffTestCase):
         self.assertEqual(d.counters["settled_failed"], 1)
 
 
-class RouteLimitTests(unittest.TestCase):
+class RouteLimitTests(unittest.IsolatedAsyncioTestCase):
     def test_limits_and_settings_come_from_the_generated_route(self):
         entry = {
             "model_name": "astra",
@@ -523,14 +568,41 @@ class RouteLimitTests(unittest.TestCase):
             def registry(self):
                 return Registry()
 
-        tpm, rpm, settings = backoff.route_limits(Router(), "astra")
+        found = backoff.route_limits(Router(), "astra")
+        assert found is not None
+        tpm, rpm, settings = found
         self.assertEqual((tpm, rpm), (80_000, 80))
         self.assertEqual((settings.max_queue, settings.context_tokens), (4, 300_000))
 
+        self.assertIsNone(backoff.route_limits(Router(), "sol"))
+        self.assertIsNone(backoff.route_limits(None, "astra"))
+
+    async def test_unknown_routes_are_not_admitted_or_remembered(self):
+        handler = backoff.FoundryBackoff(FakeClock(auto=True))
+        lookups = []
+
+        class Registry:
+            def deployments(self, name):
+                lookups.append(name)
+                if len(lookups) == 1:
+                    raise RuntimeError("registry not ready")
+                return [{"litellm_params": {"tpm": 1_000}, "model_info": {}}]
+
+        class Router:
+            def registry(self):
+                return Registry()
+
+        # An unknown name or a failed lookup passes through untouched.
+        first = await handler.run("astra", AsyncMock(return_value="sent"), {}, Router())
+        self.assertEqual(first, "sent")
+        self.assertEqual(handler.controller.deployments, {})
+
+        # The next request looks again and finds the route.
+        await handler.run("astra", AsyncMock(return_value="sent"), {}, Router())
+        self.assertEqual(lookups, ["astra", "astra"])
         self.assertEqual(
-            backoff.route_limits(Router(), "sol"), (None, None, AdmissionSettings())
+            handler.controller.deployments["astra"].budget.configured_tpm, 1_000
         )
-        self.assertEqual(backoff.route_limits(None, "astra")[:2], (None, None))
 
     def test_litellm_model_map_supplies_a_known_context_limit(self):
         with patch.object(
