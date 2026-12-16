@@ -528,7 +528,11 @@ class Deployment:
     def _grant(self, waiter: _Waiter, now: float) -> None:
         self._remove(waiter)
 
-        charge = self.budget.charge(waiter.cost, now, waiter.flow)
+        # Azure counts the input on arrival and the output as it is generated.
+        input_part = min(waiter.cost, waiter.estimate.input_reserved)
+        charge = self.budget.charge(
+            waiter.cost, now, waiter.flow, input_tokens=input_part
+        )
         waited = now - waiter.enqueued_at if waiter.queued else 0.0
         reservation = Reservation(
             deployment=self,
@@ -723,6 +727,7 @@ class Deployment:
 
     def _finish(self, reservation: Reservation) -> None:
         reservation.state = "settled"
+        reservation.charge.settled = True
         self.controller.unregister(reservation)
         self._pump()
 
@@ -876,6 +881,7 @@ class AdmissionController:
             deployment.counters["lease_expired"] += 1
             event(logging.INFO, "lease_expired", deployment=deployment.name)
             reservation.state = "settled"
+            reservation.charge.settled = True
             self.unregister(reservation)
 
     def snapshot(self) -> dict[str, Any]:

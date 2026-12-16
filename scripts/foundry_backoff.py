@@ -212,8 +212,9 @@ class FoundryBackoff(CustomLogger):
         deployment.cooldown(delay)
         if reached_azure:
             # Azure counts rejected requests against RPM, not their tokens.
-            deployment.observe(headers, reservation)
+            # Refund first, so the headers are compared with what Azure counted.
             deployment.settle_rejected(reservation)
+            deployment.observe(headers, reservation)
         else:
             deployment.release_unsent(reservation)
 
@@ -246,11 +247,15 @@ class FoundryBackoff(CustomLogger):
     def _dispatched(
         self, deployment: Deployment, reservation: Reservation, result: object
     ) -> None:
-        """Read Azure's headers and, for a complete response, its usage."""
+        """Read Azure's headers and, for a complete response, its usage.
+
+        A complete response is settled before its headers are applied, so that
+        they are compared with Azure's reported usage rather than the
+        reservation.
+        """
         hidden = get_hidden_params_dict(result)
-        headers = normalize_headers(hidden.get("additional_headers"))
-        deployment.observe(
-            parse_rate_limit_headers(headers, self.clock.wall()), reservation
+        headers = parse_rate_limit_headers(
+            provider_headers(hidden.get("additional_headers")), self.clock.wall()
         )
         deployment.hintless_429s = 0
 
@@ -259,6 +264,7 @@ class FoundryBackoff(CustomLogger):
         if usage is None:
             # A stream: the success or failure callback settles it.
             reservation.state = "streaming"
+            deployment.observe(headers, reservation)
             return
 
         response_id = getattr(result, "id", None)
@@ -268,6 +274,7 @@ class FoundryBackoff(CustomLogger):
             response_id=response_id if isinstance(response_id, str) else None,
             reasoning_tokens=reasoning_tokens(usage_source),
         )
+        deployment.observe(headers, reservation)
 
     # --- LiteLLM callbacks ----------------------------------------------------
 
@@ -365,6 +372,26 @@ class FoundryBackoff(CustomLogger):
             if name.lower() not in RETRY_HEADER_NAMES
         }
         error.headers.update(retry_headers(delay))
+
+
+def provider_headers(raw: object) -> dict[str, str]:
+    """Azure's own headers among a response's ``additional_headers``.
+
+    LiteLLM copies every upstream header under an ``llm_provider-`` prefix.
+    The unprefixed ``x-ratelimit-*`` names can instead come from LiteLLM's
+    router, which fills them from its own per-minute counter when Azure sent
+    none, so only the prefixed copies describe Azure.
+    """
+    items = getattr(raw, "items", None)
+    if not callable(items):
+        return {}
+
+    prefixed = {
+        str(key): value
+        for key, value in items()
+        if isinstance(key, str) and key.lower().startswith("llm_provider-")
+    }
+    return normalize_headers(prefixed)
 
 
 def _client_disconnected(kwargs: Mapping[str, object]) -> bool:

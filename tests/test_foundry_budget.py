@@ -33,7 +33,18 @@ class WindowTests(unittest.TestCase):
 
         self.assertEqual(b.blocker(1, 60.5), "tpm")
         self.assertEqual(b.next_fit_time(1, 30.0), 61.0)
-        self.assertEqual(b.request_limits(0.0)[0], (61.0, 60))
+        self.assertEqual(b.request_limits(0.0)[0], (60.0, 60))
+        self.assertEqual(b.widths[0], 61.0)
+
+    def test_short_windows_keep_a_proportional_guard(self):
+        b = DeploymentBudget(tpm=None, rpm=600)  # 10 per second, guard 50 ms.
+        for index in range(10):
+            b.charge(1, index * 0.1, FLOW)
+
+        # Ten requests sit in the first second; the eleventh waits 1.05 s
+        # after the first, not 1.0 s.
+        self.assertEqual(b.blocker(1, 1.0), "rpm-1s")
+        self.assertAlmostEqual(b.next_fit_time(1, 0.95), 1.05)
 
     def test_tpm_exhaustion_does_not_consume_request_capacity(self):
         b = budget(tpm=10_000, rpm=600)
@@ -210,6 +221,89 @@ class AzureObservationTests(unittest.TestCase):
         )
         self.assertEqual(b.blocker(0, 1.0), "azure-rpm")
         self.assertEqual(b.next_fit_time(0, 0.0), 2.0)
+
+
+class AzureLimitTests(unittest.TestCase):
+    def test_a_local_cap_is_not_charged_for_other_clients_usage(self):
+        """Other clients use Azure's limit, not this proxy's lower cap."""
+        b = budget(tpm=100_000, rpm=None)  # Local cap below Azure's 1M.
+        mine = b.charge(1_000, 0.0, FLOW)
+        b.observe(
+            RateLimitHeaders(limit_tokens=1_000_000, remaining_tokens=399_000),
+            mine.seq,
+            0.5,
+        )
+
+        self.assertEqual(b.external_at(0.5)[0], 600_000)
+        self.assertIsNone(b.blocker(10_000, 0.5))
+        self.assertEqual(b.blocker(99_001, 0.5), "tpm")  # The cap still binds.
+        # Only when Azure itself runs short does the external usage matter.
+        self.assertEqual(b.blocker(99_000, 0.5), None)
+        self.assertEqual(b.azure_tpm(0.5), 1_000_000)
+
+    def test_external_usage_binds_once_azure_is_nearly_full(self):
+        b = budget(tpm=100_000, rpm=None)
+        mine = b.charge(1_000, 0.0, FLOW)
+        b.observe(
+            RateLimitHeaders(limit_tokens=1_000_000, remaining_tokens=50_000),
+            mine.seq,
+            0.5,
+        )
+
+        # 949,000 tokens of others plus 1,000 of ours leave 50,000.
+        self.assertEqual(b.blocker(50_001, 0.5), "azure-tpm")
+        self.assertIsNone(b.blocker(49_000, 0.5))
+
+    def test_in_flight_output_reservations_do_not_hide_other_clients(self):
+        """Azure has counted only the input of a request still running."""
+        b = budget(tpm=100_000, rpm=None)
+        running = b.charge(30_000, 0.0, FLOW, input_tokens=10_000)
+        # Azure counted our 10k input and 20k from someone else.
+        b.observe(
+            RateLimitHeaders(limit_tokens=100_000, remaining_tokens=70_000),
+            running.seq,
+            0.5,
+        )
+        self.assertEqual(b.external_at(0.5)[0], 20_000)
+
+        # The stream ends with 2k of output.
+        running.tokens, running.settled = 12_000, True
+        # Azure has 68k left, so an 80k request must not be admitted.
+        self.assertEqual(b.blocker(80_000, 1.0), "azure-tpm")
+        self.assertIsNone(b.blocker(68_000, 1.0))
+
+    def test_without_configured_limits_azure_reports_them(self):
+        b = budget(tpm=None, rpm=None, rpm_intervals=())
+        charge = b.charge(5_000, 0.0, FLOW)
+        result = b.observe(
+            RateLimitHeaders(
+                limit_tokens=40_000,
+                remaining_tokens=35_000,
+                limit_requests=6,
+                remaining_requests=5,
+            ),
+            charge.seq,
+            0.0,
+        )
+
+        # Not a "reduction": there was nothing configured to reduce.
+        self.assertFalse(result.reduction_started)
+        self.assertIsNone(b.tpm_reduction)
+        self.assertEqual(b.blocker(35_001, 0.0), "azure-tpm")
+        self.assertEqual(b.next_fit_time(35_001, 0.0), 60.0)
+        self.assertEqual(b.request_limits(0.0), [(60.0, 6)])
+
+    def test_every_window_drops_a_charge_at_the_same_instant(self):
+        b = budget(tpm=100, rpm=600)
+        b.charge(100, 0.1, FLOW)
+        edge = 0.1 + 60.0
+
+        self.assertEqual(b.tokens_used(edge), 0)
+        self.assertEqual(b.usage(edge).tokens, 0)
+        self.assertEqual(b.usage(edge).requests[0], 0)
+        self.assertIsNone(b.blocker(100, edge))
+        b.prune(edge)
+        self.assertEqual(len(b.charges), 0)
 
 
 class ReductionTests(unittest.TestCase):

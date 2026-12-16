@@ -90,7 +90,9 @@ class Response:
     def __init__(self, input_tokens: int, output_tokens: int, headers) -> None:
         self.id = None
         self.usage = {"input_tokens": input_tokens, "output_tokens": output_tokens}
-        self._hidden_params = {"additional_headers": headers}
+        self._hidden_params = {
+            "additional_headers": {f"llm_provider-{k}": v for k, v in headers.items()}
+        }
 
 
 def body(input_tokens: int) -> dict[str, object]:

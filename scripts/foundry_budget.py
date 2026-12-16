@@ -29,9 +29,20 @@ WINDOW_SECONDS = 60.0
 # throughput when a deployment is saturated.
 EXPIRY_GUARD_SECONDS = 1.0
 
+# The 1- and 10-second request windows get the same kind of guard, scaled down:
+# 5% of the minute's guard (50 ms by default). Without one, requests admitted
+# exactly a window apart can reach Azure closer together than that, because
+# the time between admission and arrival varies. At a saturated RPM limit the
+# guard costs up to about 5% of the requests the 1-second window allows.
+SHORT_WINDOW_GUARD_FRACTION = 0.05
+
 # Float slack when a computed admission time is checked against the window.
 # Charges are whole tokens, but decaying external usage is not.
 SETTLE_SECONDS = 0.001
+
+# What the window checks are called when they refuse a request.
+LOCAL = "local"
+AZURE = "azure"
 
 
 @dataclass(slots=True, eq=False)
@@ -39,8 +50,12 @@ class Charge:
     """Capacity taken from the budget at one instant.
 
     ``tokens`` can shrink when a request settles below its reservation.
-    ``eq=False`` keeps identity semantics, so a charge can be removed from the
-    log even when another one has the same values.
+    ``input`` is the part of a reservation Azure counts as soon as the request
+    arrives; the rest is reserved output, which Azure counts only as it is
+    generated. ``settled`` turns true once ``tokens`` holds Azure's usage or
+    the final conservative assumption. ``eq=False`` keeps identity semantics,
+    so a charge can be removed from the log even when another one has the same
+    values.
     """
 
     seq: int
@@ -48,6 +63,18 @@ class Charge:
     tokens: float
     request: bool
     flow: str
+    input: float | None = None
+    settled: bool = False
+
+    def seen_by_azure(self) -> float:
+        """Tokens of this charge that Azure has counted while it is in flight.
+
+        Before settlement Azure has counted at most the input; afterwards
+        ``tokens`` is the usage it reported.
+        """
+        if self.settled or self.input is None:
+            return self.tokens
+        return min(self.tokens, self.input)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +117,8 @@ class ExternalUsage:
 class Usage:
     """Charged tokens and requests in every window at one instant.
 
-    ``requests`` follows the order of ``DeploymentBudget.request_limits``: the
-    minute window first, then each short window.
+    ``requests`` follows the order of ``DeploymentBudget.widths``: the minute
+    window first, then each short window.
     """
 
     at: float
@@ -118,8 +145,25 @@ class Observation:
     reduction_cleared: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class RequestWindow:
+    """One request window: its nominal width, the width counted, its limit."""
+
+    nominal: float
+    counted: float
+    limit: int
+
+
 class DeploymentBudget:
-    """Configured limits, temporary reductions, and the log of recent charges."""
+    """Configured limits, temporary reductions, and the log of recent charges.
+
+    Two limits are kept apart. The *effective* limit is what this proxy may
+    use: the configured value (Azure's deployment limit, or a lower local cap),
+    lowered while Azure reports a temporary reduction. *Azure's* limit is what
+    the deployment allows all of its clients together. This proxy's own usage
+    is checked against the first; its usage plus everyone else's, as Azure's
+    remaining-capacity headers reveal it, is checked against the second.
+    """
 
     def __init__(
         self,
@@ -133,6 +177,7 @@ class DeploymentBudget:
         guard = EXPIRY_GUARD_SECONDS if expiry_guard is None else expiry_guard
         # The accounting window for TPM and per-minute RPM.
         self.minute = WINDOW_SECONDS + guard
+        self.short_guard = guard * SHORT_WINDOW_GUARD_FRACTION
         self.configured_tpm = tpm
         self.configured_rpm = rpm
         self.rpm_intervals = tuple(sorted(w for w in rpm_intervals if w < 60))
@@ -147,6 +192,9 @@ class DeploymentBudget:
         self.external_requests: ExternalUsage | None = None
         self.tpm_reduction: Reduction | None = None
         self.rpm_reduction: Reduction | None = None
+        # The limits in Azure's newest applied headers, if it sent them.
+        self.reported_tpm: int | None = None
+        self.reported_rpm: int | None = None
         self.latest_observed_seq = 0
         self.last_headers: RateLimitHeaders | None = None
         self.last_observed_at: float | None = None
@@ -161,32 +209,60 @@ class DeploymentBudget:
     def effective_rpm(self, at: float) -> int | None:
         return _effective(self.configured_rpm, self.rpm_reduction, at)
 
-    def request_limits(self, at: float) -> list[tuple[float, int]]:
-        """(window seconds, request limit) pairs, the minute window first.
+    def azure_tpm(self, at: float) -> int | None:
+        return _azure_limit(self.effective_tpm(at), self.reported_tpm)
+
+    def azure_rpm(self, at: float) -> int | None:
+        return _azure_limit(self.effective_rpm(at), self.reported_rpm)
+
+    def _pacing_rpm(self, at: float) -> int | None:
+        """The RPM the request windows pace to.
+
+        Without a configured RPM, Azure's reported one still paces bursts.
+        """
+        effective = self.effective_rpm(at)
+        return self.reported_rpm if effective is None else effective
+
+    @property
+    def widths(self) -> tuple[float, ...]:
+        """Counted request window widths: the minute first, then short ones."""
+        return (self.minute, *(w + self.short_guard for w in self.rpm_intervals))
+
+    def request_windows(self, at: float) -> list[RequestWindow]:
+        """Every request window in the order of ``widths``.
 
         Azure evaluates RPM over 1 or 10 seconds, so a burst that fits the
         minute can still be refused; the shorter windows pace it.
         """
-        rpm = self.effective_rpm(at)
+        rpm = self._pacing_rpm(at)
         if rpm is None:
             return []
+        windows = [RequestWindow(WINDOW_SECONDS, self.minute, rpm)]
+        for nominal in self.rpm_intervals:
+            limit = max(1, math.floor(rpm * nominal / WINDOW_SECONDS))
+            windows.append(RequestWindow(nominal, nominal + self.short_guard, limit))
+        return windows
 
-        return [
-            (width, _window_limit(rpm, width, self.minute)) for width in self.widths
-        ]
+    def request_limits(self, at: float) -> list[tuple[float, int]]:
+        """(nominal window seconds, request limit) pairs, the minute first."""
+        return [(w.nominal, w.limit) for w in self.request_windows(at)]
 
     # --- Reading the log ------------------------------------------------------
 
     def prune(self, now: float) -> None:
         """Forget charges that no longer count in any window."""
-        while self.charges and self.charges[0].time + self.minute <= now:
+        while self.charges and now - self.charges[0].time >= self.minute:
             self.charges.popleft()
 
     def _recent(self, at: float, width: float | None = None) -> Iterator[Charge]:
-        """Charges inside ``(at - width, at]``, newest first; a minute by default."""
+        """Charges younger than ``width`` at ``at``, newest first; a minute by default.
+
+        Every window uses the same test, ``at - time < width``, so a charge
+        leaves all of them at exactly the same instant.
+        """
         width = self.minute if width is None else width
         for charge in reversed(self.charges):
-            if charge.time + width <= at:
+            if at - charge.time >= width:
                 return
             yield charge
 
@@ -217,10 +293,8 @@ class DeploymentBudget:
         requests = [0] * len(widths)
         tokens = 0.0
 
-        for charge in reversed(self.charges):
+        for charge in self._recent(at):
             age = at - charge.time
-            if age >= self.minute:
-                break
             tokens += charge.tokens
             if charge.request:
                 for index, width in enumerate(widths):
@@ -228,11 +302,6 @@ class DeploymentBudget:
                         requests[index] += 1
 
         return Usage(at, tokens, tuple(requests))
-
-    @property
-    def widths(self) -> tuple[float, ...]:
-        """Request window widths, in the order of ``request_limits``."""
-        return (self.minute, *self.rpm_intervals)
 
     def blocker(
         self,
@@ -257,24 +326,23 @@ class DeploymentBudget:
 
         external_tokens, external_requests = self.external_at(at)
 
-        tpm = self.effective_tpm(at)
-        if tpm is not None:
-            used = usage.tokens
-            if extra is not None and counts_extra(self.minute):
-                used += extra.tokens
-            if used + cost > tpm:
-                return "tpm"
-            if used + external_tokens + cost > tpm:
-                return "azure-tpm"
+        used = usage.tokens
+        if extra is not None and counts_extra(self.minute):
+            used += extra.tokens
+        if not _within(self.effective_tpm(at), used + cost):
+            return "tpm"
+        if not _within(self.azure_tpm(at), used + external_tokens + cost):
+            return "azure-tpm"
 
-        for index, (width, limit) in enumerate(self.request_limits(at)):
+        for index, window in enumerate(self.request_windows(at)):
             used_requests = usage.requests[index]
-            if extra is not None and extra.request and counts_extra(width):
+            if extra is not None and extra.request and counts_extra(window.counted):
                 used_requests += 1
-            if used_requests + 1 > limit:
-                return f"rpm-{width:g}s"
-            if width == self.minute and used_requests + external_requests + 1 > limit:
-                return "azure-rpm"
+            if used_requests + 1 > window.limit:
+                return f"rpm-{window.nominal:g}s"
+
+        if not _within(self.azure_rpm(at), usage.requests[0] + external_requests + 1):
+            return "azure-rpm"
 
         return None
 
@@ -291,23 +359,53 @@ class DeploymentBudget:
             return now
 
         times = [now, self.not_before]
+        tokens = self._expiries(now, self.minute, requests_only=False)
+        minute_requests = self._expiries(now, self.minute, requests_only=True)
+
+        # This proxy's tokens against its effective limit.
         times.append(
             self._earliest(
+                now,
                 self.configured_tpm,
                 self.tpm_reduction,
-                now,
-                lambda tpm: self._tokens_fit(cost, tpm, now),
+                partial(_allowance_fit, now, tokens, cost, None),
             )
         )
-        for width in self.widths:
+        # Everyone's tokens against Azure's limit.
+        times.append(
+            self._earliest(
+                now,
+                self.configured_tpm,
+                self.tpm_reduction,
+                partial(_allowance_fit, now, tokens, cost, self.external_tokens),
+                lift=partial(_azure_limit, reported=self.reported_tpm),
+            )
+        )
+        # This proxy's requests in each window, paced to its RPM.
+        for index, width in enumerate(self.widths):
+            nominal = WINDOW_SECONDS if index == 0 else self.rpm_intervals[index - 1]
+            expiries = self._expiries(now, width, requests_only=True)
             times.append(
                 self._earliest(
+                    now,
                     self.configured_rpm,
                     self.rpm_reduction,
-                    now,
-                    partial(self._requests_fit_rpm, width, now),
+                    partial(_allowance_fit, now, expiries, 1, None),
+                    lift=partial(self._window_limit_at, nominal),
                 )
             )
+        # Everyone's requests in the minute against Azure's limit.
+        times.append(
+            self._earliest(
+                now,
+                self.configured_rpm,
+                self.rpm_reduction,
+                partial(
+                    _allowance_fit, now, minute_requests, 1, self.external_requests
+                ),
+                lift=partial(_azure_limit, reported=self.reported_rpm),
+            )
+        )
         result = max(times)
 
         # Guard against float rounding at the crossing, so that the scheduler
@@ -318,63 +416,70 @@ class DeploymentBudget:
             result += SETTLE_SECONDS
         return result
 
+    def _window_limit_at(self, nominal: float, effective: int | None) -> int | None:
+        """A request window's limit for an effective RPM, as ``request_windows``."""
+        return _window_limit(
+            self.reported_rpm if effective is None else effective, nominal
+        )
+
+    def _expiries(
+        self, now: float, width: float, *, requests_only: bool
+    ) -> list[tuple[float, float]]:
+        """(time, amount) at which each charge leaves a ``width`` window, in order."""
+        return [
+            (charge.time + width, 1.0 if requests_only else charge.tokens)
+            for charge in self._oldest_first(now, width)
+            if charge.request or not requests_only
+        ]
+
+    def _oldest_first(self, now: float, width: float) -> list[Charge]:
+        return list(reversed(list(self._recent(now, width))))
+
     def _earliest(
         self,
-        configured: int | None,
-        reduction: "Reduction | None",
         now: float,
+        configured: int | None,
+        reduction: Reduction | None,
         solve: Callable[[int], float],
+        lift: Callable[[int | None], int | None] = lambda effective: effective,
     ) -> float:
         """Apply ``solve`` to the limit in force, which can rise once.
 
-        A temporary reduction lowers the limit until it expires; after that
-        the configured limit applies again.
+        A temporary reduction lowers the effective limit until it expires;
+        after that the configured limit applies again. ``lift`` turns the
+        effective limit into the one the constraint uses; None means no limit.
         """
+
+        def solved(effective: int | None) -> float:
+            limit = lift(effective)
+            return now if limit is None else solve(limit)
+
         if reduction is not None and now < reduction.until:
-            reduced = (
-                reduction.limit
-                if configured is None
-                else min(configured, reduction.limit)
-            )
-            during = solve(reduced)
+            during = solved(_effective(configured, reduction, now))
             if during < reduction.until:
                 return during
-            if configured is None:
-                return reduction.until
-            return max(reduction.until, solve(configured))
+            return max(reduction.until, solved(configured))
 
-        return now if configured is None else solve(configured)
-
-    def _tokens_fit(self, cost: float, tpm: int, now: float) -> float:
-        """When this proxy's and Azure's token usage leave room for ``cost``."""
-        expiries = [
-            (charge.time + self.minute, charge.tokens)
-            for charge in self.charges
-            if charge.time + self.minute > now
-        ]
-        return _sweep(now, expiries, tpm - cost, self.external_tokens)
-
-    def _requests_fit_rpm(self, width: float, now: float, rpm: int) -> float:
-        return self._requests_fit(width, _window_limit(rpm, width, self.minute), now)
-
-    def _requests_fit(self, width: float, limit: int, now: float) -> float:
-        """When one more request fits the ``width`` window."""
-        expiries = [
-            (charge.time + width, 1.0)
-            for charge in self.charges
-            if charge.request and charge.time + width > now
-        ]
-        # Azure's remaining requests describe its minute, not the short windows.
-        external = self.external_requests if width == self.minute else None
-        return _sweep(now, expiries, limit - 1, external)
+        return solved(configured)
 
     # --- Changing the log -----------------------------------------------------
 
     def charge(
-        self, tokens: float, now: float, flow: str, *, request: bool = True
+        self,
+        tokens: float,
+        now: float,
+        flow: str,
+        *,
+        request: bool = True,
+        input_tokens: float | None = None,
     ) -> Charge:
-        """Record capacity taken at ``now``."""
-        entry = Charge(self._next_seq, now, max(0.0, tokens), request, flow)
+        """Record capacity taken at ``now``.
+
+        ``input_tokens`` is the part Azure counts on arrival; None means all.
+        """
+        entry = Charge(
+            self._next_seq, now, max(0.0, tokens), request, flow, input_tokens
+        )
         self._next_seq += 1
         self.charges.append(entry)
         return entry
@@ -403,18 +508,22 @@ class DeploymentBudget:
         self.latest_observed_seq = seq
         self.last_headers = headers
         self.last_observed_at = now
+        if headers.limit_tokens is not None:
+            self.reported_tpm = headers.limit_tokens
+        if headers.limit_requests is not None:
+            self.reported_rpm = headers.limit_requests
 
         started, cleared = self._apply_limits(headers, now)
 
         seen_tokens, seen_requests = self._seen_by_azure(seq, now)
         if headers.remaining_tokens is not None:
-            limit = headers.limit_tokens or self.effective_tpm(now)
+            limit = self.azure_tpm(now)
             if limit is not None:
                 gap = limit - seen_tokens - headers.remaining_tokens
                 self.external_tokens = _external(gap, now, headers.reset_tokens)
 
         if headers.remaining_requests is not None:
-            limit = headers.limit_requests or self.effective_rpm(now)
+            limit = self.azure_rpm(now)
             if limit is not None:
                 gap = limit - seen_requests - headers.remaining_requests
                 self.external_requests = _external(gap, now, headers.reset_requests)
@@ -428,31 +537,36 @@ class DeploymentBudget:
         )
 
     def _seen_by_azure(self, seq: int, now: float) -> tuple[float, int]:
-        """Tokens and requests this proxy charged up to and including ``seq``.
+        """Tokens and requests of this proxy that Azure had counted at ``seq``.
 
         Azure answered the request charged as ``seq`` after receiving it and
         everything admitted before it, but not what was admitted afterwards.
+        Of a request still in flight it has counted only the input.
         """
         tokens, requests = 0.0, 0
         for charge in self._recent(now):
             if charge.seq <= seq:
-                tokens += charge.tokens
+                tokens += charge.seen_by_azure()
                 requests += charge.request
         return tokens, requests
 
     def _apply_limits(self, headers: RateLimitHeaders, now: float) -> tuple[bool, bool]:
-        """Record or clear temporary reductions; returns (started, cleared)."""
+        """Record or clear temporary reductions; returns (started, cleared).
+
+        Only a limit below a configured one is a reduction. Without a
+        configured limit, Azure's reported one is used directly instead.
+        """
         started = cleared = False
         for attribute, configured, reported in (
             ("tpm_reduction", self.configured_tpm, headers.limit_tokens),
             ("rpm_reduction", self.configured_rpm, headers.limit_requests),
         ):
-            if reported is None:
+            if reported is None or configured is None:
                 continue
             previous: Reduction | None = getattr(self, attribute)
             active = previous is not None and now < previous.until
 
-            if configured is None or reported < configured:
+            if reported < configured:
                 since = previous.since if active and previous else now
                 reduction = Reduction(reported, since, now + self.reduction_hold)
                 setattr(self, attribute, reduction)
@@ -496,11 +610,11 @@ class DeploymentBudget:
                 "requests_used_60s": used_requests,
                 "requests_remaining": remaining(rpm, used_requests),
                 "short_windows": {
-                    f"{width:g}s": {
-                        "used": self.requests_used(now, width),
-                        "limit": limit,
+                    f"{window.nominal:g}s": {
+                        "used": self.requests_used(now, window.counted),
+                        "limit": window.limit,
                     }
-                    for width, limit in self.request_limits(now)[1:]
+                    for window in self.request_windows(now)[1:]
                 },
             },
             "azure": {
@@ -515,21 +629,43 @@ class DeploymentBudget:
                 ),
                 "unexplained_tokens": round(external_tokens),
                 "unexplained_requests": round(external_requests),
-                "tokens_available_now": remaining(tpm, used_tokens, external_tokens),
+                "tokens_available_now": remaining(
+                    self.azure_tpm(now), used_tokens, external_tokens
+                ),
                 "requests_available_now": remaining(
-                    rpm, used_requests, external_requests
+                    self.azure_rpm(now), used_requests, external_requests
                 ),
             },
             "cooldown_seconds": max(0.0, round(self.not_before - now, 3)),
         }
 
 
-def _window_limit(rpm: int, width: float, minute: float) -> int:
-    """Requests allowed in a window: the RPM itself for the minute window,
-    and a proportional share, at least one, for a short window."""
-    if width == minute:
+def _within(limit: int | None, amount: float) -> bool:
+    return limit is None or amount <= limit
+
+
+def _window_limit(rpm: int | None, nominal: float) -> int | None:
+    """Requests allowed in a window of ``nominal`` seconds at ``rpm``.
+
+    The minute window allows the RPM itself; a short window a proportional
+    share, at least one.
+    """
+    if rpm is None:
+        return None
+    if nominal >= WINDOW_SECONDS:
         return rpm
-    return max(1, math.floor(rpm * width / WINDOW_SECONDS))
+    return max(1, math.floor(rpm * nominal / WINDOW_SECONDS))
+
+
+def _allowance_fit(
+    now: float,
+    expiries: list[tuple[float, float]],
+    cost: float,
+    external: ExternalUsage | None,
+    limit: int,
+) -> float:
+    """When ``cost`` more fits under ``limit``, given the charges' expiries."""
+    return _sweep(now, expiries, limit - cost, external)
 
 
 def _sweep(
@@ -572,6 +708,20 @@ def _effective(
     if configured is None:
         return reduction.limit
     return min(configured, reduction.limit)
+
+
+def _azure_limit(effective: int | None, reported: int | None) -> int | None:
+    """The limit Azure applies to all clients together.
+
+    Azure's reported limit when it is higher than what this proxy may use
+    (a local cap), and the effective limit otherwise: a reduction lowers both,
+    and once it expires the configured limit overrides a stale reported one.
+    """
+    if effective is None:
+        return reported
+    if reported is None:
+        return effective
+    return max(effective, reported)
 
 
 def _external(gap: float, now: float, reset: float | None) -> ExternalUsage:

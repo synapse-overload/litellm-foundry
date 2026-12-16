@@ -51,7 +51,11 @@ class Completed:
     def __init__(self, response_id="resp_1", input_tokens=900, output_tokens=100):
         self.id = response_id
         self.usage = {"input_tokens": input_tokens, "output_tokens": output_tokens}
-        self._hidden_params = {"additional_headers": dict(RATE_LIMIT_HEADERS)}
+        self._hidden_params = {
+            "additional_headers": {
+                f"llm_provider-{k}": v for k, v in RATE_LIMIT_HEADERS.items()
+            }
+        }
 
 
 class Stream:
@@ -208,6 +212,45 @@ class RetryTests(BackoffTestCase):
         await second
         self.assertEqual(attempts, [1000.0, 1005.0])
         self.assertEqual(started, [1005.0])
+
+    async def test_a_rejected_attempt_does_not_hide_other_clients(self):
+        """Azure did not count the refused request, so neither does the gap."""
+        self.clock.auto = False
+        d = self.configure(tpm=100_000)
+        others = throttle(
+            {
+                "x-ratelimit-limit-tokens": "100000",
+                "x-ratelimit-remaining-tokens": "60000",
+                "retry-after-ms": "1000",
+            }
+        )
+        task = asyncio.create_task(
+            self.handler.run("astra", AsyncMock(side_effect=[others, "ok"]))
+        )
+        await settle()
+
+        # All 40,000 counted tokens belong to other clients.
+        assert d.budget.external_tokens is not None
+        self.assertEqual(d.budget.external_tokens.amount, 40_000)
+        await self.clock.advance(1.0)
+        await task
+
+    async def test_rate_limit_headers_the_router_made_up_are_ignored(self):
+        d = self.configure()
+        result = Completed()
+        # Only unprefixed copies: LiteLLM's router fills these from its own
+        # per-minute counter when Azure sent none.
+        result._hidden_params = {
+            "additional_headers": {
+                "x-ratelimit-limit-tokens": "100000",
+                "x-ratelimit-remaining-tokens": "0",
+            }
+        }
+
+        await self.handler.run("astra", AsyncMock(return_value=result))
+
+        self.assertIsNone(d.budget.last_headers)
+        self.assertIsNone(d.budget.external_tokens)
 
     async def test_router_cooldown_is_not_shortened_and_never_reached_azure(self):
         route = AsyncMock(
