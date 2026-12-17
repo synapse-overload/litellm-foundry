@@ -144,8 +144,9 @@ facts it relies on, and its limitations.
   a rough rate. Text is counted with the `o200k_base` tokenizer that LiteLLM
   bundles, which works offline; the count is calibrated per deployment from
   the usage Azure reports for plain text requests, because the deployed
-  models' own tokenizer is not published. A request that continues an earlier response with
-  `previous_response_id` is charged that response's remembered context as well.
+  models' own tokenizer is not published. A request that continues an earlier
+  response with `previous_response_id` is charged that response's remembered
+  context as well.
   Output is reserved as a high percentile of recently observed outputs, not as
   `max_output_tokens`, because Azure counts the tokens actually generated.
 - **Reservation.** Admission reserves the estimate atomically, so concurrent
@@ -160,13 +161,15 @@ facts it relies on, and its limitations.
   a minute, unless a newer response says otherwise. A reported limit below the
   configured one is treated as a temporary reduction for two minutes unless
   Azure confirms or restores it. An older response never overrides a newer one.
-- **Queue.** A request that does not fit waits in its deployment's queue
-  (64 requests by default) for up to three minutes, including any retries. The
-  queue shares capacity between conversations by fair queueing, identified by
-  the request's `prompt_cache_key`, and otherwise serves requests in arrival
-  order. Small requests may start early only if that cannot delay the request
-  at the head, including when running requests are about to free capacity for
-  it. A client that disconnects leaves the queue at once.
+- **Queue.** A request that does not fit waits in its deployment's queue (64
+  requests by default) for up to three minutes, including any retries. The queue
+  shares capacity between conversations by fair queueing, identified by the
+  request's `prompt_cache_key`, and otherwise serves requests in arrival order.
+  A request's priority grows while it waits, so a large one reaches the front
+  within about two minutes even behind a stream of small ones. Small requests
+  may start early only if that cannot delay the request at the head, including
+  when running requests are about to free capacity for it. A client that
+  disconnects leaves the queue at once.
 
 | Situation | Response |
 | --- | --- |
@@ -176,14 +179,15 @@ facts it relies on, and its limitations.
 | The estimated input exceeds the model's context window | HTTP 400 `context_length_exceeded`, at once |
 
 The two immediate refusals count only what the request certainly holds: the
-tokenized text less a 10% tolerance for tokenizer differences, images at their
-minimum, and tool schemas, files and re-sent instructions not at all. Without
-a tokenizer, text never causes a refusal. They include diagnostics (estimated input, output
-reservation, admission cost, effective TPM, context limit and reason), and
-never contain request text. The proxy never shortens a
-conversation. The context limit comes from LiteLLM's model map or from
-`context_tokens` in the policy file; a request with `truncation: "auto"` is not
-refused for its length, because Azure then shortens it instead.
+tokenized text less a 10% tolerance for tokenizer differences. Images, files,
+tool schemas, reasoning summaries and re-sent instructions count for nothing,
+and without a tokenizer, text never causes a refusal. The refusals include
+diagnostics (estimated input and its lower bound, output reservation, admission
+cost, effective TPM, context limit and reason), and never contain request text.
+The proxy never shortens a conversation. The context limit comes from LiteLLM's
+model map or from `context_tokens` in the policy file; a request with
+`truncation: "auto"` is not refused for its length, because Azure then shortens
+it instead.
 
 **Azure 429s.** A 429 from Azure is classified as TPM, RPM, temporarily
 reduced limit, backend capacity, or other. The proxy honors `Retry-After` and
@@ -246,10 +250,11 @@ API versions on the assumption that a different version guarantees one.
   somewhere only trusted users can write. If you move it, remove the old
   `litellm` provider entries and rerun `configure` so the key path is correct.
 - [`litellm.policy.yaml`](litellm.policy.yaml) contains router, retry and
-  admission settings and optional local caps, not a model list. The proxy generates its own LiteLLM
-  configuration from the [Azure deployment snapshot](#sync-deployments-from-azure).
-  Use the same `--credentials FILE` on `start`, `configure`, and `check` when
-  overriding the upstream so they use the same catalog.
+  admission settings and optional local caps, not a model list. The proxy
+  generates its own LiteLLM configuration from the [Azure deployment
+  snapshot](#sync-deployments-from-azure). Use the same `--credentials FILE` on
+  `start`, `configure`, and `check` when overriding the upstream so they use the
+  same catalog.
 - LiteLLM does not drop unsupported request parameters. Responses API parameters
   such as reasoning effort are forwarded to Azure; if the deployment does not
   support one, Azure can reject the request. The generated Copilot CLI model
