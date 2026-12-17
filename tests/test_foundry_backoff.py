@@ -240,15 +240,39 @@ class RetryTests(BackoffTestCase):
             }
         )
         task = asyncio.create_task(
-            self.handler.run("astra", AsyncMock(side_effect=[others, "ok"]))
+            self.handler.run(
+                "astra",
+                AsyncMock(side_effect=[others, "ok"]),
+                {"input": "x" * 30_000},  # 10,000 tokens of input
+            )
         )
         await settle()
 
-        # All 40,000 counted tokens belong to other clients.
+        # Azure refused our 10,000: all 40,000 counted belong to others.
         assert d.budget.external_tokens is not None
         self.assertEqual(d.budget.external_tokens.amount, 40_000)
         await self.clock.advance(1.0)
         await task
+
+    async def test_a_complete_response_settles_before_its_headers_apply(self):
+        """The headers are compared with Azure's usage, not the estimate."""
+        d = self.configure(tpm=100_000)
+        result = Completed("resp_1", input_tokens=900, output_tokens=100)
+        result._hidden_params = {
+            "additional_headers": {
+                "llm_provider-x-ratelimit-limit-tokens": "100000",
+                "llm_provider-x-ratelimit-remaining-tokens": "90000",
+            }
+        }
+
+        # Estimated at 1,000 tokens of input; Azure reports 900.
+        await self.handler.run(
+            "astra", AsyncMock(return_value=result), {"input": "x" * 3_000}
+        )
+
+        # Azure counted 10,000: our 900 and 9,100 of other clients'.
+        assert d.budget.external_tokens is not None
+        self.assertEqual(d.budget.external_tokens.amount, 9_100)
 
     async def test_rate_limit_headers_the_router_made_up_are_ignored(self):
         d = self.configure()
@@ -461,7 +485,10 @@ class SettlementTests(BackoffTestCase):
 
     async def test_chat_streams_without_azure_usage_teach_nothing(self):
         d = self.configure()
-        body = {"messages": [], "litellm_call_id": "call-chat"}
+        body = {
+            "messages": [{"role": "user", "content": "hello " * 200}],
+            "litellm_call_id": "call-chat",
+        }
         await self.handler.run("astra", AsyncMock(return_value=Stream()), body)
 
         await self.handler.async_log_success_event(
@@ -475,8 +502,10 @@ class SettlementTests(BackoffTestCase):
             None,
         )
 
-        # The charge follows LiteLLM's count, but nothing is learned from it.
+        # The charge follows LiteLLM's count, but nothing is learned from it,
+        # although the body had text a calibration could have used.
         self.assertEqual(d.budget.tokens_used(self.clock.now()), 460)
+        self.assertEqual(self.controller.estimator.calibration("astra").ratio, 1.0)
         self.assertEqual(d.counters["settled_with_litellm_count"], 1)
         self.assertEqual(self.controller.estimator.calibration("astra").samples, 0)
 

@@ -84,6 +84,18 @@ class WindowTests(unittest.TestCase):
         # The eleventh request waits for the first second to pass.
         self.assertEqual(admitted_at[10], 1.0)
 
+    def test_a_promised_start_survives_float_rounding(self):
+        """1134.4 + 1.05 is 1135.45, yet a charge at 1134.4 is younger than
+        1.05 s then, in floating point: the promised time must really fit."""
+        b = DeploymentBudget(tpm=None, rpm=600)  # 10 per second, 50 ms guard.
+        for _ in range(10):
+            b.charge(1, 1134.4, FLOW)
+
+        promised = b.next_fit_time(1, 1134.5)
+
+        self.assertIsNone(b.blocker(1, promised))
+        self.assertLess(promised, 1135.46)
+
     def test_short_windows_allow_at_least_one_request(self):
         b = budget(tpm=None, rpm=6)
         self.assertEqual(dict(b.request_limits(0.0)), {60.0: 6, 1.0: 1, 10.0: 1})
