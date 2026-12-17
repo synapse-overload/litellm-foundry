@@ -36,7 +36,14 @@ from scripts.foundry_admission import (
     event,
     flow_key,
 )
-from scripts.foundry_estimate import TokenEstimator, reasoning_tokens, usage_tokens
+from scripts.foundry_estimate import (
+    BodyMeasure,
+    TokenCounter,
+    TokenEstimator,
+    measure_body,
+    reasoning_tokens,
+    usage_tokens,
+)
 from scripts.foundry_ratelimit import (
     RETRY_HEADER_NAMES,
     ThrottleKind,
@@ -73,6 +80,32 @@ class AdmissionError(HTTPException):
         self.rejected = rejected
 
 
+# Bodies with more text than this are tokenized in a worker thread, which
+# tiktoken allows because it releases the GIL; smaller ones, at about 10 MB/s,
+# take under 7 ms on the event loop.
+OFFLOAD_TEXT_BYTES = 64 * 1024
+
+
+def load_o200k() -> TokenCounter | None:
+    """The ``o200k_base`` token counter LiteLLM bundles, or None if unavailable.
+
+    Importing LiteLLM points tiktoken's cache at the bundled vocabulary, so
+    this works offline. A failure falls back to byte estimates.
+    """
+    try:
+        import tiktoken
+
+        encoding = tiktoken.get_encoding("o200k_base")
+    except Exception as error:  # Any failure only costs estimate quality.
+        event(logging.WARNING, "tokenizer_unavailable", error=type(error).__name__)
+        return None
+
+    def count(text: str) -> int:
+        return len(encoding.encode_ordinary(text))
+
+    return count
+
+
 class FoundryBackoff(CustomLogger):
     """The admission controller, its retry loop, and LiteLLM's callbacks."""
 
@@ -82,6 +115,8 @@ class FoundryBackoff(CustomLogger):
         *,
         uniform: Callable[[], float] = random.random,
         jitter_ms: Callable[[], int] = lambda: random.randint(0, MAXIMUM_JITTER_MS),
+        tokenizer: Callable[[], TokenCounter | None] = load_o200k,
+        offload_text_bytes: float = OFFLOAD_TEXT_BYTES,
     ) -> None:
         super().__init__()
         self.controller = AdmissionController(
@@ -90,6 +125,25 @@ class FoundryBackoff(CustomLogger):
         )
         self.uniform = uniform
         self.jitter_ms = jitter_ms
+        self._load_tokenizer: Callable[[], TokenCounter | None] | None = tokenizer
+        self.offload_text_bytes = offload_text_bytes
+
+    def token_counter(self) -> TokenCounter | None:
+        """Load the tokenizer once, on first use or at startup."""
+        if self._load_tokenizer is not None:
+            self.controller.estimator.counter = self._load_tokenizer()
+            self._load_tokenizer = None
+        return self.controller.estimator.counter
+
+    async def measure(self, body: Mapping[str, object]) -> BodyMeasure:
+        """Measure a body, tokenizing a large one in a worker thread."""
+        measure = measure_body(body)
+        counter = self.token_counter()
+        if counter is not None and measure.text_bytes > self.offload_text_bytes:
+            await asyncio.to_thread(measure.count, counter)
+        else:
+            measure.count(counter)
+        return measure
 
     @property
     def clock(self) -> Clock:
@@ -139,7 +193,7 @@ class FoundryBackoff(CustomLogger):
             return await dispatch()
 
         estimate = self.controller.estimator.estimate(
-            model, body, deployment.settings.estimator()
+            model, body, deployment.settings.estimator(), await self.measure(body)
         )
         if estimate.continuation != "none":
             # Shows whether clients chain requests with previous_response_id.

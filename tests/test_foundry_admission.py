@@ -30,6 +30,7 @@ def estimate(
         confidence=confidence,
         effort="default",
         images=0,
+        certain_text_tokens=tokens - prior,
     )
 
 
@@ -435,8 +436,8 @@ class SizeTests(AdmissionTestCase):
 
     def test_an_uncertain_estimate_gets_a_tolerance_before_refusal(self):
         d = self.deployment(tpm=100_000)
-        uncertain = estimate(120_000, confidence="default")
-        # 120,000 less 25% is below the budget, so the request may still run.
+        uncertain = estimate(110_000, confidence="default")
+        # 110,000 less 10% is below the budget, so the request may still run.
         self.assertEqual(d.admission_cost(uncertain), 100_000)
 
     def test_context_window_overflow_is_a_separate_error(self):

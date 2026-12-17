@@ -308,32 +308,37 @@ class Deployment:
     def admission_cost(self, estimate: Estimate) -> int:
         """Return the cost to reserve, or raise if waiting cannot help.
 
-        A request whose input alone exceeds the TPM limit can never fit this
-        model. One that only fails to fit with its output reservation is
-        clamped to the limit, so that it runs once the window is empty.
+        A request whose input alone certainly exceeds the TPM limit can never
+        fit this model. One that only fails to fit with its output reservation
+        is clamped to the limit, so that it runs once the window is empty.
+        Without a configured TPM, Azure's reported one is the limit.
         """
         context = self.settings.context_tokens
         lower = estimate.input_lower_bound()
+        size = (
+            f"Estimated input of at least {lower:,} tokens "
+            f"(about {estimate.input_tokens:,})"
+        )
         # With truncation "auto" Azure shortens the context instead of failing.
         if context is not None and lower > context and not estimate.server_truncation:
             raise self._rejection(
                 400,
                 "context_length_exceeded",
-                f"Estimated input of about {estimate.input_tokens:,} tokens exceeds "
-                f"the {context:,}-token context limit of {self.name}. "
-                "The proxy does not shorten conversations.",
+                f"{size} exceeds the {context:,}-token context limit of "
+                f"{self.name}. The proxy does not shorten conversations.",
                 estimate,
             )
 
         tpm = self.budget.configured_tpm
+        if tpm is None:
+            tpm = self.budget.reported_tpm
         if tpm is not None and lower > tpm:
             raise self._rejection(
                 413,
                 "request_exceeds_tpm_budget",
-                f"Estimated input of about {estimate.input_tokens:,} tokens exceeds "
-                f"the whole {tpm:,} TPM budget of {self.name}, so waiting cannot "
-                "help under the proxy's admission model. Azure's own enforcement "
-                "may differ.",
+                f"{size} exceeds the whole {tpm:,} TPM budget of {self.name}, so "
+                "waiting cannot help under the proxy's admission model. Azure's "
+                "own enforcement may differ.",
                 estimate,
             )
 

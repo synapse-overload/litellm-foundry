@@ -45,6 +45,10 @@ def throttle(headers=None, message="throttled"):
     )
 
 
+def no_tokenizer():
+    return None
+
+
 class Completed:
     """A non-streamed Responses result, as LiteLLM returns it."""
 
@@ -76,6 +80,16 @@ class BackoffTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.object(foundry_budget, "EXPIRY_GUARD_SECONDS", 0.0))
         self.clock = FakeClock(auto=self.auto_clock)
+        # Byte estimates keep the arithmetic of these tests readable; the
+        # tokenizer has its own tests.
+        self.handler = backoff.FoundryBackoff(
+            self.clock, uniform=lambda: 0.0, jitter_ms=lambda: 0, tokenizer=no_tokenizer
+        )
+        self.enterContext(patch.object(backoff, "handler", self.handler))
+        self.controller = self.handler.controller
+
+    def use_real_tokenizer(self):
+        """Refusals rely on counted text, so these tests need o200k_base."""
         self.handler = backoff.FoundryBackoff(
             self.clock, uniform=lambda: 0.0, jitter_ms=lambda: 0
         )
@@ -323,6 +337,7 @@ class RetryTests(BackoffTestCase):
         self.assertEqual(self.controller.reservations, {})
 
     async def test_requests_too_large_for_the_tpm_budget_are_never_dispatched(self):
+        self.use_real_tokenizer()
         self.configure(tpm=1_000)
         azure = AsyncMock()
 
@@ -550,6 +565,54 @@ class SettlementTests(BackoffTestCase):
         self.assertEqual(d.counters["settled_failed"], 1)
 
 
+class TokenizerTests(unittest.IsolatedAsyncioTestCase):
+    """The bundled o200k_base vocabulary, through the proxy's own loader."""
+
+    def setUp(self):
+        count = backoff.load_o200k()
+        assert count is not None
+        self.count = count
+
+    async def test_repetitive_text_is_not_refused_for_its_bytes(self):
+        """400 KB of separator lines is about 10,000 tokens, not 135,000."""
+        handler = backoff.FoundryBackoff(FakeClock(auto=True))
+        handler.controller.deployment(
+            "astra", tpm=100_000, rpm=None, settings=AdmissionSettings()
+        )
+        log = ("=" * 80 + "\n") * 5_000
+        body = {
+            "input": [{"type": "function_call_output", "call_id": "c", "output": log}]
+        }
+
+        result = await handler.run("astra", AsyncMock(return_value="sent"), body)
+
+        self.assertEqual(result, "sent")
+        self.assertEqual(self.count(log), 10_000)
+
+    async def test_large_bodies_are_counted_in_a_worker_thread(self):
+        threads = []
+
+        def counter(text):
+            import threading
+
+            threads.append(threading.current_thread() is threading.main_thread())
+            return len(text) // 4
+
+        handler = backoff.FoundryBackoff(
+            FakeClock(auto=True), tokenizer=lambda: counter, offload_text_bytes=1_000
+        )
+        small = await handler.measure({"input": "x" * 100})
+        large = await handler.measure({"input": "x" * 10_000})
+
+        self.assertEqual((small.text_tokens, large.text_tokens), (25, 2_500))
+        # Three counts each (text, instructions, schemas): inline, then not.
+        self.assertEqual(threads, [True] * 3 + [False] * 3)
+
+    def test_a_tokenizer_that_fails_to_load_falls_back_to_bytes(self):
+        with patch("tiktoken.get_encoding", side_effect=OSError("offline")):
+            self.assertIsNone(backoff.load_o200k())
+
+
 class RouteLimitTests(unittest.IsolatedAsyncioTestCase):
     def test_limits_and_settings_come_from_the_generated_route(self):
         entry = {
@@ -702,11 +765,13 @@ class ProxyIntegrationTests(BackoffTestCase):
         self.assertEqual(route.await_count, 2)
 
     async def test_oversized_request_gets_a_structured_413(self):
+        self.use_real_tokenizer()
         self.configure(tpm=1_000)
         route = AsyncMock()
+        text = "The proxy counts every token of a long conversation. " * 1_000
 
         with proxy_app(self.handler, route) as app:
-            response = await self.post(app, {"model": "astra", "input": "z" * 30_000})
+            response = await self.post(app, {"model": "astra", "input": text})
 
         self.assertEqual(response.status_code, 413, response.text)
         error = response.json()["error"]
@@ -715,8 +780,10 @@ class ProxyIntegrationTests(BackoffTestCase):
         details = error["provider_specific_fields"]
         self.assertEqual(details["code"], "request_exceeds_tpm_budget")
         self.assertEqual(details["diagnostics"]["effective_tpm"], 1_000)
-        self.assertEqual(details["diagnostics"]["input_tokens"], 10_000)
-        self.assertNotIn("zzzz", response.text)  # No prompt contents in diagnostics.
+        diagnostics = details["diagnostics"]
+        self.assertEqual(diagnostics["input_tokens"], 10_001)  # o200k_base
+        self.assertEqual(diagnostics["input_lower_bound"], 9_000)
+        self.assertNotIn("conversation", response.text)  # No prompt contents.
         route.assert_not_awaited()
 
     async def test_queue_timeout_returns_retry_headers(self):

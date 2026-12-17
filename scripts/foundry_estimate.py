@@ -1,9 +1,11 @@
 """Estimate how many tokens a request will cost, and learn from reported usage.
 
-The estimate counts UTF-8 bytes rather than running a tokenizer: the tokenizer
-of these deployments is not published, tiktoken would download its vocabulary
-at first use, and the per-deployment calibration below corrects the systematic
-error after a few responses. See docs/admission-control.md.
+Text is counted with a tokenizer when one is available: the proxy uses the
+``o200k_base`` vocabulary that LiteLLM bundles, which is offline and exact for
+OpenAI's recent models. The tokenizer of the deployed models is not published,
+so a per-deployment calibration corrects the remaining systematic error.
+Without a tokenizer, UTF-8 bytes stand in for tokens. See
+docs/admission-control.md.
 """
 
 from collections import OrderedDict, deque
@@ -14,8 +16,9 @@ import math
 import statistics
 from typing import Any, Literal
 
-# A deliberately low ratio: English prose is closer to 4 bytes per token, JSON
-# and code closer to 3, so the uncalibrated estimate errs on the high side.
+# Without a tokenizer: a deliberately low ratio. English prose is closer to 4
+# bytes per token, JSON and code closer to 3, so the estimate errs high. Bytes
+# give no lower bound at all, though: a line of 80 "=" signs is one token.
 BYTES_PER_TOKEN = 3.0
 
 # Framing that every message or item adds: role markers, separators.
@@ -35,6 +38,11 @@ BASE64_DATA_RATIO = 0.75
 # never count towards an immediate refusal, only towards the reservation.
 FILE_BYTES_PER_TOKEN = 12.0
 
+# The refusal bound gives counted text this tolerance, because the deployed
+# models' tokenizer may differ from o200k_base [Unverified].
+UNCALIBRATED_TOLERANCE = 0.10
+CALIBRATED_TOLERANCE = 0.05
+
 # Reasoning efforts kept apart in the output history; anything else a client
 # sends is pooled, so the history cannot grow with arbitrary strings.
 KNOWN_EFFORTS = frozenset(
@@ -43,7 +51,7 @@ KNOWN_EFFORTS = frozenset(
 
 # Keys that hold identifiers or enumerations rather than model-visible text.
 _NON_TEXT_KEYS = frozenset({"id", "call_id", "status", "type", "role", "detail"})
-_BODY_TEXT_KEYS = ("instructions", "input", "messages", "prompt", "system")
+_BODY_TEXT_KEYS = ("input", "messages", "prompt", "system")
 
 CALIBRATION_FLOOR = 0.2
 CALIBRATION_CEILING = 5.0
@@ -56,27 +64,70 @@ OutputPolicy = Literal["observed", "maximum", "none"]
 Continuation = Literal["none", "known", "unknown"]
 Confidence = Literal["default", "calibrated", "partial"]
 
+# Counts the tokens of a string.
+TokenCounter = Callable[[str], int]
+
 
 @dataclass(slots=True)
 class BodyMeasure:
-    """What a request body contains, without its contents."""
+    """What a request body contains, without its contents.
+
+    The walk collects the strings; ``count`` then tokenizes them and drops
+    them, so the measure keeps only numbers. Model-visible text includes the
+    ``instructions``, which are also counted on their own because a
+    continuation sends them again. Tool definitions and output schemas are
+    kept apart: Azure presents them to the model in its own format, so their
+    JSON size says little about their tokens.
+    """
 
     text_bytes: int = 0
+    instruction_bytes: int = 0
+    schema_bytes: int = 0
     items: int = 0
     tools: int = 0
     images: int = 0
     low_detail_images: int = 0
     file_bytes: int = 0
     encrypted_bytes: int = 0
+    # Set by ``count`` when a tokenizer ran; None means bytes stand in.
+    text_tokens: int | None = None
+    instruction_tokens: int | None = None
+    schema_tokens: int | None = None
+    texts: list[str] = field(default_factory=list, repr=False)
+    instructions: list[str] = field(default_factory=list, repr=False)
+    schemas: list[str] = field(default_factory=list, repr=False)
+
+    def count(self, counter: TokenCounter | None) -> None:
+        """Tokenize the collected strings, then let them go."""
+        if counter is not None:
+            self.text_tokens = counter("".join(self.texts))
+            self.instruction_tokens = counter("".join(self.instructions))
+            self.schema_tokens = counter("".join(self.schemas))
+        self.texts, self.instructions, self.schemas = [], [], []
 
     def raw_tokens(self) -> int:
-        """Text-derived tokens, before calibration and without media."""
-        data = self.encrypted_bytes * BASE64_DATA_RATIO
+        """Tokens of everything but media, before calibration."""
+        encrypted = math.ceil(
+            self.encrypted_bytes * BASE64_DATA_RATIO / BYTES_PER_TOKEN
+        )
         return (
-            math.ceil((self.text_bytes + data) / BYTES_PER_TOKEN)
+            _tokens(self.text_tokens, self.text_bytes)
+            + _tokens(self.schema_tokens, self.schema_bytes)
+            + encrypted
             + self.items * ITEM_OVERHEAD_TOKENS
             + self.tools * TOOL_OVERHEAD_TOKENS
         )
+
+    def certain_text_tokens(self, *, without_instructions: bool) -> int:
+        """Counted model-visible text: what a refusal may rely on.
+
+        Without a tokenizer this is zero, because bytes cannot bound tokens
+        from below.
+        """
+        if self.text_tokens is None:
+            return 0
+        resent = (self.instruction_tokens or 0) if without_instructions else 0
+        return max(0, self.text_tokens - resent)
 
     def media_tokens(self, high_detail_tokens: int) -> int:
         """Tokens to reserve for images and inline files."""
@@ -91,10 +142,21 @@ class BodyMeasure:
         return self.images * LOW_DETAIL_IMAGE_TOKENS
 
 
-def measure_body(body: Mapping[str, object]) -> BodyMeasure:
-    """Measure the model-visible parts of a Responses or Chat Completions body."""
+def _tokens(counted: int | None, size: int) -> int:
+    return counted if counted is not None else math.ceil(size / BYTES_PER_TOKEN)
+
+
+def measure_body(
+    body: Mapping[str, object], counter: TokenCounter | None = None
+) -> BodyMeasure:
+    """Measure the model-visible parts of a Responses or Chat Completions body.
+
+    Without ``counter`` the strings stay collected until ``count`` is called,
+    so that the caller can tokenize a large body off the event loop.
+    """
     measure = BodyMeasure()
 
+    _walk(body.get("instructions"), measure, instructions=True)
     for key in _BODY_TEXT_KEYS:
         _walk(body.get(key), measure)
 
@@ -103,36 +165,47 @@ def measure_body(body: Mapping[str, object]) -> BodyMeasure:
         if isinstance(tools, list):
             for tool in tools:
                 measure.tools += 1
-                measure.text_bytes += _json_bytes(tool)
+                _add_schema(tool, measure)
 
     # A structured-output schema is shown to the model as well.
     text = body.get("text")
     if isinstance(text, Mapping) and isinstance(text.get("format"), Mapping):
-        measure.text_bytes += _json_bytes(text["format"])
+        _add_schema(text["format"], measure)
     if isinstance(body.get("response_format"), Mapping):
-        measure.text_bytes += _json_bytes(body["response_format"])
+        _add_schema(body["response_format"], measure)
 
+    if counter is not None:
+        measure.count(counter)
     return measure
 
 
-def _json_bytes(value: object) -> int:
+def _add_schema(value: object, measure: BodyMeasure) -> None:
     try:
-        return len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+        encoded = json.dumps(value, separators=(",", ":"))
     except (TypeError, ValueError):
-        return 0
+        return
+    measure.schemas.append(encoded)
+    measure.schema_bytes += len(encoded.encode("utf-8"))
 
 
-def _walk(value: object, measure: BodyMeasure) -> None:
+def _walk(value: object, measure: BodyMeasure, *, instructions: bool = False) -> None:
     if isinstance(value, str):
-        measure.text_bytes += len(value.encode("utf-8", "surrogatepass"))
+        size = len(value.encode("utf-8", "surrogatepass"))
+        measure.texts.append(value)
+        measure.text_bytes += size
+        if instructions:
+            measure.instructions.append(value)
+            measure.instruction_bytes += size
     elif isinstance(value, list):
         for item in value:
-            _walk(item, measure)
+            _walk(item, measure, instructions=instructions)
     elif isinstance(value, Mapping):
-        _walk_item(value, measure)
+        _walk_item(value, measure, instructions=instructions)
 
 
-def _walk_item(item: Mapping[str, object], measure: BodyMeasure) -> None:
+def _walk_item(
+    item: Mapping[str, object], measure: BodyMeasure, *, instructions: bool
+) -> None:
     """Measure one message, content part, tool call or reasoning item."""
     kind = item.get("type")
     if "role" in item or kind in ("message", "function_call", "function_call_output"):
@@ -161,7 +234,7 @@ def _walk_item(item: Mapping[str, object], measure: BodyMeasure) -> None:
         if key == "encrypted_content" and isinstance(value, str):
             measure.encrypted_bytes += len(value)
         else:
-            _walk(value, measure)
+            _walk(value, measure, instructions=instructions)
 
 
 def _strings(value: object) -> list[str]:
@@ -194,41 +267,35 @@ class Estimate:
     media_tokens: int = 0  # images and inline files, as reserved
     media_floor: int = 0  # the fewest tokens the media can cost
     guessed_tokens: int = 0  # assumed for a continuation the proxy cannot see
+    certain_text_tokens: int = 0  # counted visible text, without re-sent parts
+    ratio: float = 1.0  # the calibration ratio the estimate used
 
     @property
     def cost(self) -> int:
         return self.input_reserved + self.output_reserved
 
-    @property
-    def text_tokens(self) -> int:
-        """The calibrated estimate of the body's text."""
-        return (
-            self.input_tokens
-            - self.prior_context_tokens
-            - self.media_tokens
-            - self.guessed_tokens
-        )
-
     def input_lower_bound(self) -> int:
         """A low estimate of input tokens, used before refusing a request.
 
         Refusing is final, so this counts only what the request certainly
-        holds. The text is the smaller of the raw and calibrated estimates,
-        less a tolerance, so a drifting calibration cannot cause a refusal.
-        Media count at their minimum, and a guessed continuation not at all.
-        A remembered context size came from Azure and needs no tolerance.
+        holds: the remembered context, which Azure reported; the counted
+        visible text, scaled down if calibration found the deployment counts
+        fewer tokens, less a tolerance for tokenizer differences; and media at
+        their minimum. Tool schemas, encrypted reasoning, framing, files, a
+        guessed continuation and re-sent instructions count for nothing.
         """
-        tolerance = 0.05 if self.confidence == "calibrated" else 0.25
-        text = min(self.text_tokens, self.raw_body_tokens)
-        return (
-            self.prior_context_tokens
-            + math.floor(max(0, text) * (1 - tolerance))
-            + self.media_floor
+        tolerance = (
+            CALIBRATED_TOLERANCE
+            if self.confidence == "calibrated"
+            else UNCALIBRATED_TOLERANCE
         )
+        text = self.certain_text_tokens * min(1.0, self.ratio) * (1 - tolerance)
+        return self.prior_context_tokens + math.floor(text) + self.media_floor
 
     def describe(self) -> dict[str, object]:
         return {
             "input_tokens": self.input_tokens,
+            "input_lower_bound": self.input_lower_bound(),
             "input_reserved": self.input_reserved,
             "output_reserved": self.output_reserved,
             "max_output_tokens": self.max_output_tokens,
@@ -282,11 +349,13 @@ class TokenEstimator:
         *,
         response_memory: int = RESPONSE_MEMORY,
         canonical_id: Callable[[str], str] = _same_id,
+        counter: TokenCounter | None = None,
     ) -> None:
         self._calibrations: dict[str, Calibration] = {}
         self._contexts: OrderedDict[str, int] = OrderedDict()
         self._response_memory = response_memory
         self._canonical_id = canonical_id
+        self.counter = counter
 
     def calibration(self, deployment: str) -> Calibration:
         return self._calibrations.setdefault(deployment, Calibration())
@@ -296,9 +365,12 @@ class TokenEstimator:
         deployment: str,
         body: Mapping[str, object],
         settings: EstimatorSettings,
+        measure: BodyMeasure | None = None,
     ) -> Estimate:
+        """Estimate ``body``; ``measure`` may be counted already, off the loop."""
         calibration = self.calibration(deployment)
-        measure = measure_body(body)
+        if measure is None:
+            measure = measure_body(body, self.counter)
 
         raw_body = measure.raw_tokens()
         text_tokens = math.ceil(raw_body * calibration.ratio)
@@ -336,6 +408,13 @@ class TokenEstimator:
             media_tokens=media,
             media_floor=measure.media_floor(),
             guessed_tokens=guessed,
+            # A continuation sends the instructions again, but the remembered
+            # context already holds the previous ones [Inferred from OpenAI's
+            # statement that instructions are not carried over].
+            certain_text_tokens=measure.certain_text_tokens(
+                without_instructions=continuation == "known"
+            ),
+            ratio=calibration.ratio,
         )
 
     def _prior_context(self, body: Mapping[str, object]) -> tuple[int, Continuation]:

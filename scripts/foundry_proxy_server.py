@@ -79,9 +79,11 @@ def main() -> None:
     from litellm.proxy import common_request_processing
     from litellm.proxy.proxy_cli import run_server
 
-    from scripts.foundry_backoff import with_backoff
+    from scripts.foundry_backoff import handler, with_backoff
 
     configure_logging()
+    # Load the tokenizer now rather than inside the first request.
+    handler.token_counter()
     install_status_route()
     common_request_processing.route_request = with_backoff(
         common_request_processing.route_request

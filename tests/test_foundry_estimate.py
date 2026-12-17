@@ -10,6 +10,11 @@ from scripts.foundry_estimate import EstimatorSettings, TokenEstimator, measure_
 SETTINGS = EstimatorSettings()
 
 
+def quarter(text):
+    """A stand-in tokenizer: four characters per token."""
+    return len(text) // 4
+
+
 def tool(index):
     """A Copilot-style function tool with a JSON schema."""
     return {
@@ -79,8 +84,11 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(measure.tools, 5)
         self.assertEqual(measure.items, 1 + 3 * 4)  # reasoning items are not framed
         self.assertEqual(measure.encrypted_bytes, 3 * 400)
-        # Tool outputs dominate: 3 x 2,000 bytes.
-        self.assertGreater(measure.text_bytes, 6_000 + 5 * 300)
+        # Tool outputs dominate the text: 3 x 2,000 bytes.
+        self.assertGreater(measure.text_bytes, 6_000)
+        self.assertEqual(measure.instruction_bytes, len("You are a coding agent."))
+        # Tool definitions and the output schema are kept apart.
+        self.assertGreater(measure.schema_bytes, 5 * 300)
 
     def test_identifiers_are_not_counted_as_text(self):
         with_ids = measure_body(
@@ -297,12 +305,12 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(self.estimator.calibration("astra").samples, 0)
 
     def test_refusal_bound_ignores_calibration_upward_and_guesses(self):
-        estimator = TokenEstimator()
+        estimator = TokenEstimator(counter=quarter)
         estimator.calibration("astra").ratio = 3.0
         estimator.calibration("astra").samples = 10
-        fresh = estimator.estimate("astra", {"input": "x" * 270_000}, SETTINGS)
+        fresh = estimator.estimate("astra", {"input": "x" * 360_000}, SETTINGS)
 
-        # Calibrated estimate is 270,000, but a refusal relies on the raw
+        # Calibrated estimate is 270,000, but a refusal relies on the counted
         # 90,000 less the tolerance.
         self.assertEqual(fresh.input_tokens, 270_000)
         self.assertEqual(fresh.input_lower_bound(), math.floor(90_000 * 0.95))
@@ -314,6 +322,50 @@ class EstimatorTests(unittest.TestCase):
         )
         self.assertEqual(unknown.input_tokens, 60_000)
         self.assertLess(unknown.input_lower_bound(), 10)
+
+    def test_calibration_below_one_scales_the_bound_down(self):
+        estimator = TokenEstimator(counter=quarter)
+        estimator.calibration("astra").ratio = 0.5
+        estimate = estimator.estimate("astra", {"input": "x" * 40_000}, SETTINGS)
+
+        self.assertEqual(estimate.input_lower_bound(), math.floor(5_000 * 0.9))
+
+    def test_without_a_tokenizer_text_never_causes_a_refusal(self):
+        """Bytes cannot bound tokens from below: one token can be 80 bytes."""
+        estimate = self.estimator.estimate(
+            "astra", {"input": ("=" * 80 + "\n") * 5_000}, SETTINGS
+        )
+
+        self.assertGreater(estimate.input_tokens, 100_000)  # Reserved generously.
+        self.assertEqual(estimate.input_lower_bound(), 0)
+
+    def test_a_continuation_does_not_count_resent_instructions_twice(self):
+        estimator = TokenEstimator(counter=quarter)
+        estimator.remember("resp_1", 100_000)  # Held the old instructions too.
+        body = {
+            "previous_response_id": "resp_1",
+            "instructions": "i" * 60_000,
+            "input": "n" * 4_000,
+        }
+
+        continued = estimator.estimate("astra", body, SETTINGS)
+        fresh = estimator.estimate(
+            "astra", {"instructions": "i" * 60_000, "input": "n" * 4_000}, SETTINGS
+        )
+
+        self.assertEqual(continued.input_lower_bound(), 100_000 + 900)
+        self.assertEqual(fresh.input_lower_bound(), math.floor(16_000 * 0.9))
+        # The reservation still counts them, which errs on the safe side.
+        self.assertGreater(continued.input_tokens, 115_000)
+
+    def test_tool_schemas_count_towards_the_reservation_only(self):
+        estimator = TokenEstimator(counter=quarter)
+        body = {"input": "x" * 400, "tools": [tool(i) for i in range(50)]}
+
+        estimate = estimator.estimate("astra", body, SETTINGS)
+
+        self.assertGreater(estimate.input_tokens, 50 * 75)
+        self.assertEqual(estimate.input_lower_bound(), 90)
 
     def test_inline_files_are_not_counted_by_their_base64_size(self):
         pdf = "A" * 200_000  # 150 KB decoded
