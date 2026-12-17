@@ -248,6 +248,46 @@ class FairnessTests(AdmissionTestCase):
             task.cancel()
         await settle()
 
+    async def test_a_large_request_reaches_the_head_despite_steady_small_ones(self):
+        """Seven sessions keep 40,000-token requests queued all the time.
+
+        Without aging, the 100,000-token request's rank never improves while
+        the small sessions' usage keeps leaving the window, and it waits
+        forever. With it, it becomes the head within about two minutes.
+        """
+        d = self.deployment(tpm=250_000)
+        stop = False
+
+        async def session(name):
+            while not stop:
+                requested = estimate(40_000)
+                try:
+                    running = await d.admit(
+                        requested,
+                        d.admission_cost(requested),
+                        flow=name,
+                        arrival=self.controller.next_arrival(),
+                        deadline=self.clock.now() + 1_000,
+                        call_id=None,
+                    )
+                except AdmissionRejected:
+                    continue
+                await self.clock.sleep(5)
+                d.settle_success(running, 40_000, 0, None)
+
+        sessions = [asyncio.create_task(session(f"s{n}")) for n in range(7)]
+        await self.clock.advance(30)
+        large = self.admit(d, 100_000, wait=1_000)
+        for _ in range(150):
+            await self.clock.advance(1)
+
+        self.assertTrue(large.done())
+        self.assertLess(large.result().admitted_at - 1030.0, 150)
+        stop = True
+        for task in sessions:
+            task.cancel()
+        await settle()
+
     async def test_a_head_that_cannot_start_in_time_does_not_hold_others_back(self):
         d = self.deployment(tpm=50_000)
         self.admit(d, 45_000)

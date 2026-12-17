@@ -168,7 +168,7 @@ class AdmissionSimulationTests(SimulationTestCase):
         counters = handler.controller.deployments["astra"].counters
         ours = azure.served_tokens / ((TPM - 60 * external) * DURATION / 60)
         # Measured: one 429 while the proxy first learns of the other client,
-        # then none, at 94% of the capacity the other client leaves.
+        # then none, at 96% of the capacity the other client leaves.
         self.assertLessEqual(azure.throttled, 3, counters)
         self.assertGreater(ours, 0.9, counters)
         self.measured_shared = (azure.throttled, ours)
@@ -213,7 +213,7 @@ class AdmissionSimulationTests(SimulationTestCase):
         self.assertEqual(azure.throttled, 0, counters)
         self.assertGreater(utilization, 0.91, counters)
         # Sessions with larger requests do not crowd out the others: measured
-        # within 22% of each other in tokens served.
+        # within 18% of each other in tokens served.
         self.assertLess(max(served) / min(served), 1.25, served)
 
     def test_the_previous_wrapper_meets_429s(self):

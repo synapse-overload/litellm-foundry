@@ -248,6 +248,8 @@ class _Waiter:
     enqueued_at: float
     deadline: float
     future: "asyncio.Future[Reservation]"
+    # When the request first asked to start; a retry keeps it, for fairness.
+    since: float = 0.0
     # Set once the request could not start at once; only then did it wait.
     queued: bool = False
 
@@ -376,8 +378,13 @@ class Deployment:
         arrival: int,
         deadline: float,
         call_id: str | None,
+        since: float | None = None,
     ) -> Reservation:
-        """Wait until ``cost`` fits, then return the reservation that holds it."""
+        """Wait until ``cost`` fits, then return the reservation that holds it.
+
+        ``since`` is when the request first asked to start, if earlier: a
+        retried request keeps the priority it had earned by waiting.
+        """
         now = self.clock.now()
         self.controller.expire_leases(now)
 
@@ -401,6 +408,7 @@ class Deployment:
             now,
             deadline,
             asyncio.get_running_loop().create_future(),
+            since=now if since is None else min(since, now),
         )
         self.waiters.append(waiter)
         self._pump()
@@ -519,7 +527,10 @@ class Deployment:
                 return
 
             usage = self.budget.flow_tokens(now)
-            head = self._head or min(self.waiters, key=lambda w: _fairness(w, usage))
+            rate = self._aging_rate(now)
+            head = self._head or min(
+                self.waiters, key=lambda w: _fairness(w, usage, rate)
+            )
 
             if self.budget.blocker(head.cost, now) is None:
                 self._grant(head, now)
@@ -532,6 +543,15 @@ class Deployment:
                 continue
             return
 
+    def _aging_rate(self, now: float) -> float | None:
+        """Tokens of priority a waiter earns per second: a second of the TPM.
+
+        None without a TPM limit: cost and usage cannot then be weighed
+        against time, and the queue is first come, first served.
+        """
+        tpm = self.budget.effective_tpm(now)
+        return None if tpm is None else tpm / 60
+
     def _backfill(
         self, head: _Waiter, usage: Mapping[str, float], now: float
     ) -> _Waiter | None:
@@ -543,7 +563,7 @@ class Deployment:
         """
         others = sorted(
             (w for w in self.waiters if w is not head),
-            key=lambda w: _fairness(w, usage),
+            key=lambda w: _fairness(w, usage, self._aging_rate(now)),
         )
         if not others:
             return None
@@ -890,16 +910,25 @@ class Deployment:
         }
 
 
-def _fairness(waiter: _Waiter, usage: Mapping[str, float]) -> tuple[float, int]:
-    """Serve the request whose flow would have used least once it runs.
+def _fairness(
+    waiter: _Waiter, usage: Mapping[str, float], rate: float | None
+) -> tuple[float, int]:
+    """Serve the request whose flow would have used least, allowing for waiting.
 
-    That is weighted fair queueing over the last minute: a flow's recent
-    usage plus the request's cost. Ranking by recent usage alone favours a
-    session that sends small requests, which stays "least" more often. A
-    waiting flow's usage falls as its charges leave the window, so no flow
-    waits longer than about a window for its turn. Ties go to the oldest.
+    The key is the flow's usage in the last minute plus the request's cost,
+    as in weighted fair queueing, less ``rate`` tokens for every second the
+    request has waited. Every waiter ages at the same rate, so this orders
+    waiters as ``usage + cost + rate * since`` would: a virtual start tag. A
+    request that arrives more than ``(usage + cost) / rate`` seconds after
+    another ranks behind it, and with ``rate`` at a minute's share of the TPM
+    and both terms at most one TPM, that is at most about two minutes. Without
+    aging, a large request could wait forever behind a steady stream of small
+    ones whose usage keeps leaving the window. Ties go to the oldest.
     """
-    return usage.get(waiter.flow, 0.0) + waiter.cost, waiter.arrival
+    if rate is None:
+        return waiter.since, waiter.arrival
+    key = usage.get(waiter.flow, 0.0) + waiter.cost + rate * waiter.since
+    return key, waiter.arrival
 
 
 # --- The process-wide controller ----------------------------------------------

@@ -203,7 +203,8 @@ class FoundryBackoff(CustomLogger):
         except AdmissionRejected as rejected:
             raise AdmissionError(rejected) from None
 
-        deadline = self.clock.now() + deployment.settings.max_wait_seconds
+        started = self.clock.now()
+        deadline = started + deployment.settings.max_wait_seconds
         arrival = self.controller.next_arrival()
         call_id = body.get("litellm_call_id")
         last_error: RateLimitError | RouterRateLimitError | None = None
@@ -217,6 +218,7 @@ class FoundryBackoff(CustomLogger):
                     arrival=arrival,
                     deadline=deadline,
                     call_id=call_id if isinstance(call_id, str) else None,
+                    since=started,
                 )
             except AdmissionRejected as rejected:
                 # After an upstream 429, the client should see Azure's error.
