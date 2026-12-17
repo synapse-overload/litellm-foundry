@@ -1002,7 +1002,7 @@ class AdmissionController:
             r for r in self.reservations.values() if r.lease_until <= now
         ]:
             deployment = reservation.deployment
-            deployment.counters["lease_expired"] += 1
+            deployment.count("lease_expired")
             event(logging.INFO, "lease_expired", deployment=deployment.name)
             reservation.state = "settled"
             reservation.charge.settled = True
