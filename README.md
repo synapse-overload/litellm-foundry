@@ -127,15 +127,16 @@ replace the key while that session is open.
 With `uv run proxy start` or `uv run proxy launch`, an
 [admission controller](scripts/foundry_admission.py) decides when each
 Responses or Chat Completions request may be sent to Azure. Each deployment has
-its own budget, queue and counters, so a busy deployment never delays another.
+its own budget, queue and counters, so one full queue never holds up another.
 [docs/admission-control.md](docs/admission-control.md) records the design, the
 facts it relies on, and its limitations.
 
 - **Budget.** The TPM and RPM limits in the deployment snapshot, lowered by any
   local cap, are the starting estimate. Usage is counted in sliding windows of
   a minute plus a second, so capacity returns about 61 seconds after it was
-  used rather than at a UTC minute boundary. Input counts from the request,
-  output from the response, as Azure counts them. Requests are also paced over
+  used rather than at a UTC minute boundary. The proxy counts input from the
+  request and output from the response; Azure documents which tokens count, not
+  when, so that timing is a model. Requests are also paced over
   1 and 10 seconds (RPM/60 and RPM/6, at least one), because Azure evaluates
   RPM over windows of that length.
 - **Estimate.** Before admission the proxy estimates the request's tokens from
@@ -146,56 +147,72 @@ facts it relies on, and its limitations.
   the usage Azure reports for plain text requests, because the deployed
   models' own tokenizer is not published. A request that continues an earlier
   response with `previous_response_id` is charged that response's remembered
-  context as well.
-  Output is reserved as a high percentile of recently observed outputs, not as
-  `max_output_tokens`, because Azure counts the tokens actually generated.
+  context as well, less its instructions. Large requests are counted in worker
+  threads, which is part of their waiting time.
+  By default, output is reserved as a high percentile of recently observed
+  outputs (4,096 tokens until there are enough), not as `max_output_tokens`,
+  because Azure counts the tokens actually generated.
 - **Reservation.** Admission reserves the estimate atomically, so concurrent
   requests cannot all claim the same capacity. When the response completes, the
-  reservation is replaced by Azure's reported usage. A stream whose client
-  disconnects, or a request that times out or meets a server error, keeps its
-  whole reservation, because Azure may still be generating.
-- **Azure's headers.** Every response's `x-ratelimit-*` headers adjust the
-  budget. Usage that Azure counted beyond what this proxy sent, such as traffic
-  from other clients, is checked against Azure's own limit, so a local cap is
-  not reduced by it. It is assumed to continue until Azure's reset time, or for
-  a minute, unless a newer response says otherwise. A reported limit below the
-  configured one is treated as a temporary reduction for two minutes unless
-  Azure confirms or restores it. An older response never overrides a newer one.
+  reservation is replaced by Azure's reported usage. A response without usage, a
+  stream whose client disconnects, and a request that times out or meets a
+  server error keep the whole reservation, because Azure may have used it. Like
+  any other usage it stops counting after 61 seconds, although `proxy status`
+  lists the reservation as active until the request ends, or for 30 minutes if
+  nothing ever reports its end.
+- **Azure's headers.** The `x-ratelimit-*` headers of a response adjust the
+  budget before any capacity it frees is given to a waiting request. Usage that
+  Azure counted beyond what this proxy sent, such as traffic from other
+  clients, is checked against Azure's own limit, so a local cap is not reduced
+  by it. It is assumed to continue until Azure's reset time, or for a minute,
+  unless a newer response says otherwise. A reported limit below the configured
+  one is treated as a temporary reduction for two minutes unless Azure confirms
+  or restores it. Without a configured limit, the highest one Azure has
+  reported takes its place. An older response never overrides a newer one.
 - **Queue.** A request that does not fit waits in its deployment's queue (64
   requests by default) for up to three minutes, including any retries. The queue
   shares capacity between conversations by fair queueing, identified by the
-  request's `prompt_cache_key`, and otherwise serves requests in arrival order.
-  A request's priority grows while it waits, so a large one reaches the front
-  within about two minutes even behind a stream of small ones. Small requests
-  may start early only if that cannot delay the request at the head, including
-  when running requests are about to free capacity for it. A client that
-  disconnects leaves the queue at once.
+  request's `prompt_cache_key`, and keeps arrival order within a conversation.
+  Requests without a key count as one conversation. Priority grows with waiting
+  time, so later requests cannot keep overtaking a large one; how long it waits
+  still depends on what was queued before it. A request that does not fit yet is
+  not passed by smaller ones that would probably delay it, also when running
+  requests are about to free capacity for it. A client that disconnects leaves
+  the queue at once, and a request whose time is up is never sent.
 
 | Situation | Response |
 | --- | --- |
 | The request fits now, or within the wait limit | Sent to Azure unchanged |
 | No capacity within the wait limit, or the queue is full | HTTP 429 `queue_timeout` or `queue_full`, with `Retry-After` and `retry-after-ms` |
-| The estimated input alone exceeds the deployment's whole TPM | HTTP 413 `request_exceeds_tpm_budget`, at once |
-| The estimated input exceeds the model's context window | HTTP 400 `context_length_exceeded`, at once |
+| A cooldown after an Azure 429 outlasts the wait limit | HTTP 429 `deployment_cooling_down`, at once, with the same headers |
+| Azure refused the request and it cannot be retried in time | Azure's own 429, with a retry time that also covers the proxy's queue |
+| The text alone exceeds the deployment's whole configured TPM | HTTP 413 `request_exceeds_tpm_budget`, at once |
+| The text alone exceeds the model's context window | HTTP 400 `context_length_exceeded`, at once |
 
-The two immediate refusals count only what the request certainly holds: the
-tokenized text less a 10% tolerance for tokenizer differences. Images, files,
-tool schemas, reasoning summaries and re-sent instructions count for nothing,
-and without a tokenizer, text never causes a refusal. The refusals include
-diagnostics (estimated input and its lower bound, output reservation, admission
-cost, effective TPM, context limit and reason), and never contain request text.
-The proxy never shortens a conversation. The context limit comes from LiteLLM's
-model map or from `context_tokens` in the policy file; a request with
-`truncation: "auto"` is not refused for its length, because Azure then shortens
-it instead.
+The code is in the JSON body's `error.code`, where OpenAI-compatible clients
+look for it. How Copilot reacts to each code has not been verified.
+
+The two immediate refusals count only text the model certainly reads in this
+request: instructions, messages, and tool calls with their results, less a 10%
+tolerance for tokenizer differences. Images, files, tool schemas, reasoning,
+search results, citations and the context behind `previous_response_id` are
+reserved for but never cause a refusal, and neither does text when no tokenizer
+is available. That makes a wrong refusal unlikely, not impossible, because Azure
+publishes neither its tokenizer nor how it assembles a request. The refusals
+include diagnostics (estimated input and the part relied on, output reservation,
+admission cost, effective TPM, context limit and reason), and never contain
+request text. The proxy never shortens a conversation. The context limit comes
+from LiteLLM's model map or from `context_tokens` in the policy file. A request
+with `truncation: "auto"` is not refused for its size, because Azure then
+shortens it instead.
 
 **Azure 429s.** A 429 from Azure is classified as TPM, RPM, temporarily
 reduced limit, backend capacity, or other. The proxy honors `Retry-After` and
 `retry-after-ms` (the longer hint wins, plus up to one second of jitter).
 Without a hint it backs off exponentially with jitter, from one or two seconds
 up to a minute; 429s from one burst count as one step. The cooldown is shared
-by the deployment's requests, and the retried request keeps its place in the
-queue. The proxy retries only before a
+by the deployment's requests, and the retried request keeps the priority it had
+earned by waiting. The proxy retries only before a
 response stream starts, and LiteLLM's router does not retry 429s itself.
 Launching an exported config with the stock `litellm` command does not install
 any of this behavior.
@@ -204,19 +221,23 @@ any of this behavior.
 deployment's configured and effective limits, local and Azure-reported
 remaining capacity, queue depth and wait times, active reservations, estimator
 accuracy, and counters such as 429 kinds, cancellations and continuations. It
-accepts the same `--port` and `--existing-proxy-key` options as `check`. Set
-`FOUNDRY_ADMISSION_LOG_LEVEL=INFO` before starting the proxy to log each
-admission decision as JSON on stderr. Logs and diagnostics contain counts and
-codes only, never prompts or keys.
+accepts the same `--port` and `--existing-proxy-key` options as `check`. Local
+usage covers `window_seconds` (61), and `retries` counts attempts actually sent
+again. The proxy logs refusals and Azure 429s as JSON on stderr. Set
+`FOUNDRY_ADMISSION_LOG_LEVEL` before starting it to log more: `INFO` adds
+requests that had to queue and their admission, `DEBUG` also those admitted at
+once and every settlement. Logs and diagnostics contain counts and codes only,
+never prompts or keys.
 
 **Settings.** The optional `foundry_admission` section in
 [`litellm.policy.yaml`](litellm.policy.yaml) changes the wait limit, queue size,
 output reservation policy (`observed`, `maximum` or `none`), safety margin,
 short RPM windows, and per-deployment context limits. The proxy validates it at
-startup.
+startup. `max_wait_seconds: 0` sends what fits at once and refuses the rest;
+large requests are then estimated from their size instead of being counted.
 
-**One process.** The accounting lives in the proxy process, which always runs
-a single worker. Two proxies that share a deployment see each other only
+**One process.** The accounting lives in the proxy process, which refuses to
+start with more than one worker. Two proxies that share a deployment see each other only
 through Azure's headers, as external traffic.
 
 **Azure API versions:** the pinned adapter sends
