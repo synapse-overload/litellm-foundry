@@ -18,11 +18,11 @@ import time
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING or __package__:
-    from .foundry_budget import Charge, DeploymentBudget
+    from .foundry_budget import Charge, DeploymentBudget, Usage
     from .foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
     from .foundry_ratelimit import RateLimitHeaders, retry_headers
 else:
-    from foundry_budget import Charge, DeploymentBudget
+    from foundry_budget import Charge, DeploymentBudget, Usage
     from foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
     from foundry_ratelimit import RateLimitHeaders, retry_headers
 
@@ -573,32 +573,35 @@ class Deployment:
             return None
 
         windows_now = self.budget.usage(now)
+        # The head's start is checked at two moments. Its pessimistic start
+        # counts every reservation in full. Running requests usually settle
+        # far below theirs, though, whose output part is a high percentile, so
+        # the head is likely to start sooner: when they settle at their input
+        # plus a typical output. A waiter may go first only if the head still
+        # fits beside it at both moments.
+        checks: list[tuple[float, Usage]] = []
         head_at = self._head_at
-        protect = math.isfinite(head_at)
-        if protect:
-            at_best = self.budget.earliest_possible_fit(head.cost, now)
-            if at_best > head.deadline:
-                # Doomed even if every running request used no output: it will
-                # expire, and holding capacity back for it would waste it.
-                protect = False
-            elif at_best < head_at:
-                # The head waits for running requests to settle. What they
-                # free belongs to it, so nothing else may start meanwhile.
-                return None
-        windows_at_head = self.budget.usage(head_at) if protect else None
+        # A head that misses its deadline even if running requests produce no
+        # output at all will expire; holding capacity back for it wastes it.
+        if (
+            math.isfinite(head_at)
+            and self.budget.earliest_possible_fit(head.cost, now) <= head.deadline
+        ):
+            checks.append((head_at, self.budget.usage(head_at)))
+            typical = self.controller.estimator.typical_output(
+                self.name, self.settings.estimator()
+            )
+            likely = self.budget.earliest_possible_fit(head.cost, now, typical)
+            if likely < head_at:
+                checks.append((likely, self.budget.optimistic_usage(likely, typical)))
 
         for waiter in others:
             if self.budget.blocker(waiter.cost, now, usage=windows_now) is not None:
                 continue
-            if windows_at_head is None:
-                return waiter  # The head cannot start before it expires.
-
             hypothetical = Charge(0, now, waiter.cost, True, waiter.flow)
-            if (
-                self.budget.blocker(
-                    head.cost, head_at, hypothetical, usage=windows_at_head
-                )
-                is None
+            if all(
+                self.budget.blocker(head.cost, at, hypothetical, usage=windows) is None
+                for at, windows in checks
             ):
                 return waiter
         return None

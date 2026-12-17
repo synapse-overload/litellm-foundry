@@ -462,6 +462,14 @@ class TokenEstimator:
 
         return expected if maximum is None else min(expected, maximum)
 
+    def typical_output(self, deployment: str, settings: EstimatorSettings) -> int:
+        """The median output observed on a deployment, or the configured prior."""
+        calibration = self.calibration(deployment)
+        observed = [n for history in calibration.outputs.values() for n in history]
+        if len(observed) < OUTPUT_QUANTILE_SAMPLES:
+            return settings.expected_output_tokens
+        return math.ceil(statistics.median(observed))
+
     def reconcile(
         self,
         deployment: str,

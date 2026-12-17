@@ -329,6 +329,27 @@ class FairnessTests(AdmissionTestCase):
         self.assertEqual(head.result().admitted_at, 1005.0)
         await settle()
 
+    async def test_a_waiter_that_cannot_delay_the_head_starts_at_once(self):
+        """Backfill does not stop just because the head awaits a settlement.
+
+        The head needs 100,000 of 250,000. A settled 50,000 leaves at t=60; a
+        running request holds 10,000 of input and 100,000 of reserved output.
+        A 30,000 request fits beside the head whether the running one settles
+        at its typical output or at its whole reservation.
+        """
+        d = self.deployment(tpm=250_000)
+        done = await self.admitted(d, 50_000)
+        d.settle_success(done, 50_000, 0, None)
+        await self.clock.advance(30)
+        await self.admitted(d, 10_000, output=100_000, flow="running")
+        head = self.admit(d, 100_000, flow="head")
+        small = self.admit(d, 30_000, flow="small")
+        await settle()
+
+        self.assertEqual(small.result().admitted_at, 1030.0)
+        await self.clock.advance(30)
+        self.assertEqual(head.result().admitted_at, 1060.0)
+
     async def test_a_waiter_starts_when_time_alone_makes_room(self):
         """No event happens at t=60; the timer must wake the small request."""
         d = self.deployment(tpm=100_000)

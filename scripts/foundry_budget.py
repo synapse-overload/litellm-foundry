@@ -7,7 +7,7 @@ for the model and its limits.
 
 from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 import math
@@ -415,12 +415,14 @@ class DeploymentBudget:
             result += SETTLE_SECONDS
         return result
 
-    def earliest_possible_fit(self, cost: float, now: float) -> float:
-        """The earliest time ``cost`` could fit, at best.
+    @contextmanager
+    def optimistic(self, output: float = 0.0) -> Iterator[None]:
+        """Count each running request at its input plus ``output``, while inside.
 
-        Running requests usually settle well below their reservation, so this
-        counts each of them at its input part alone, as if no output followed.
-        A request that cannot fit even then by some time certainly cannot.
+        Running requests usually settle well below their reservation, whose
+        output part is a high percentile. With ``output`` zero this is the
+        best case for anyone waiting; with a typical output, the likely case.
+        No charge grows, and every charge is restored on leaving.
         """
         trimmed = [
             (charge, charge.tokens)
@@ -428,12 +430,28 @@ class DeploymentBudget:
             if not charge.settled and charge.input is not None
         ]
         for charge, tokens in trimmed:
-            charge.tokens = min(tokens, charge.input or 0.0)
+            charge.tokens = min(tokens, (charge.input or 0.0) + output)
         try:
-            return self.next_fit_time(cost, now)
+            yield
         finally:
             for charge, tokens in trimmed:
                 charge.tokens = tokens
+
+    def earliest_possible_fit(
+        self, cost: float, now: float, output: float = 0.0
+    ) -> float:
+        """The earliest time ``cost`` fits if running requests add ``output``.
+
+        With no output this is the best case: a request that cannot fit by
+        some time even then certainly cannot.
+        """
+        with self.optimistic(output):
+            return self.next_fit_time(cost, now)
+
+    def optimistic_usage(self, at: float, output: float = 0.0) -> Usage:
+        """The windows at ``at`` with running requests adding ``output``."""
+        with self.optimistic(output):
+            return self.usage(at)
 
     def _window_limit_at(self, nominal: float, effective: int | None) -> int | None:
         """A request window's limit for an effective RPM, as ``request_windows``."""
