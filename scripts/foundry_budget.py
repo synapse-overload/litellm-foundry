@@ -57,10 +57,11 @@ class Charge:
     ``tokens`` can shrink when a request settles below its reservation.
     ``input`` is the part of a reservation Azure counts as soon as the request
     arrives; the rest is reserved output, which Azure counts only as it is
-    generated. ``settled`` turns true once ``tokens`` holds Azure's usage or
-    the final conservative assumption. ``eq=False`` keeps identity semantics,
-    so a charge can be removed from the log even when another one has the same
-    values.
+    generated. ``settled`` turns true once the request has ended, and
+    ``reported`` once ``tokens`` holds the usage that was reported for it
+    rather than a conservative assumption. ``eq=False`` keeps identity
+    semantics, so a charge can be removed from the log even when another one
+    has the same values.
     """
 
     seq: int
@@ -70,14 +71,17 @@ class Charge:
     flow: str
     input: float | None = None
     settled: bool = False
+    reported: bool = False
 
     def seen_by_azure(self) -> float:
-        """Tokens of this charge that Azure has counted while it is in flight.
+        """Tokens of this charge that Azure has certainly counted.
 
-        Before settlement Azure has counted at most the input; afterwards
-        ``tokens`` is the usage it reported.
+        With reported usage, that usage. Otherwise, whether the request is
+        still running or ended without usage (a timeout, a disconnect), only
+        the input is certain; the rest of the reservation is this proxy's own
+        caution and must not hide other clients' usage.
         """
-        if self.settled or self.input is None:
+        if self.reported or self.input is None:
             return self.tokens
         return min(self.tokens, self.input)
 
@@ -410,6 +414,26 @@ class DeploymentBudget:
                 return result
             result += SETTLE_SECONDS
         return result
+
+    def earliest_possible_fit(self, cost: float, now: float) -> float:
+        """The earliest time ``cost`` could fit, at best.
+
+        Running requests usually settle well below their reservation, so this
+        counts each of them at its input part alone, as if no output followed.
+        A request that cannot fit even then by some time certainly cannot.
+        """
+        trimmed = [
+            (charge, charge.tokens)
+            for charge in self.charges
+            if not charge.settled and charge.input is not None
+        ]
+        for charge, tokens in trimmed:
+            charge.tokens = min(tokens, charge.input or 0.0)
+        try:
+            return self.next_fit_time(cost, now)
+        finally:
+            for charge, tokens in trimmed:
+                charge.tokens = tokens
 
     def _window_limit_at(self, nominal: float, effective: int | None) -> int | None:
         """A request window's limit for an effective RPM, as ``request_windows``."""

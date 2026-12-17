@@ -454,10 +454,40 @@ class Deployment:
             self._head = None
 
     def _retry_after_ms(self, cost: int, now: float) -> int:
+        """How long a refused client should wait before trying again.
+
+        At least until the request alone would fit, and, with requests still
+        queued ahead, until the deployment's TPM could have served them all.
+        """
         at = self.budget.next_fit_time(cost, now)
         if not math.isfinite(at):
             at = now + self.settings.max_wait_seconds
+
+        tpm = self.budget.effective_tpm(now)
+        queued = sum(w.cost for w in self.waiters)
+        if tpm and queued:
+            at = max(at, now + (queued + cost) / tpm * 60)
         return max(1000, math.ceil((at - now) * 1000))
+
+    # --- Counters -------------------------------------------------------------
+
+    def count(self, name: str) -> None:
+        """Add one to a counter shown by the status endpoint."""
+        self.counters[name] += 1
+
+    def hintless_backoff_step(self, now: float) -> int:
+        """The backoff step for a 429 without a retry hint.
+
+        429s from one burst arrive while its cooldown is still running; they
+        share one step instead of escalating it.
+        """
+        if now >= self.budget.not_before:
+            self.hintless_429s += 1
+        return self.hintless_429s
+
+    def reset_backoff(self) -> None:
+        """A hinted 429 or a response ends a run of hint-less 429s."""
+        self.hintless_429s = 0
 
     # --- Scheduling -----------------------------------------------------------
 
@@ -524,9 +554,17 @@ class Deployment:
 
         windows_now = self.budget.usage(now)
         head_at = self._head_at
-        # A head that cannot start before its own deadline is not protected:
-        # it will expire, and holding capacity back for it would waste it.
-        protect = math.isfinite(head_at) and head_at <= head.deadline
+        protect = math.isfinite(head_at)
+        if protect:
+            at_best = self.budget.earliest_possible_fit(head.cost, now)
+            if at_best > head.deadline:
+                # Doomed even if every running request used no output: it will
+                # expire, and holding capacity back for it would waste it.
+                protect = False
+            elif at_best < head_at:
+                # The head waits for running requests to settle. What they
+                # free belongs to it, so nothing else may start meanwhile.
+                return None
         windows_at_head = self.budget.usage(head_at) if protect else None
 
         for waiter in others:
@@ -671,11 +709,12 @@ class Deployment:
         # is generated, so the output leaves the window a minute after the
         # response, not after the admission.
         reservation.charge.tokens = input_tokens
+        reservation.charge.reported = True
         if output_tokens > 0:
             output = self.budget.charge(
                 output_tokens, now, reservation.flow, request=False
             )
-            output.settled = True
+            output.settled = output.reported = True
 
         error = self.controller.estimator.reconcile(
             self.name,
@@ -704,6 +743,7 @@ class Deployment:
     def settle_rejected(self, reservation: Reservation) -> None:
         """Azure refused the request: its tokens return, its request slot does not."""
         reservation.charge.tokens = 0
+        reservation.charge.reported = True
         self._finish(reservation)
 
     def settle_failed(
@@ -851,8 +891,15 @@ class Deployment:
 
 
 def _fairness(waiter: _Waiter, usage: Mapping[str, float]) -> tuple[float, int]:
-    """Serve the flow that used least in the last minute, then the oldest request."""
-    return usage.get(waiter.flow, 0.0), waiter.arrival
+    """Serve the request whose flow would have used least once it runs.
+
+    That is weighted fair queueing over the last minute: a flow's recent
+    usage plus the request's cost. Ranking by recent usage alone favours a
+    session that sends small requests, which stays "least" more often. A
+    waiting flow's usage falls as its charges leave the window, so no flow
+    waits longer than about a window for its turn. Ties go to the oldest.
+    """
+    return usage.get(waiter.flow, 0.0) + waiter.cost, waiter.arrival
 
 
 # --- The process-wide controller ----------------------------------------------

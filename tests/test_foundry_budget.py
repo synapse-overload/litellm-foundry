@@ -328,6 +328,40 @@ class AzureLimitTests(unittest.TestCase):
         self.assertEqual(len(b.charges), 0)
 
 
+class ObservationWindowTests(unittest.TestCase):
+    def test_azure_s_own_window_is_one_minute(self):
+        """The proxy keeps 61 s for itself, but Azure forgot the charge at 60 s."""
+        b = DeploymentBudget(tpm=100_000, rpm=None)  # The default 1 s guard.
+        old = b.charge(30_000, 0.0, FLOW)
+        old.settled = old.reported = True
+        mine = b.charge(10_000, 60.5, FLOW, input_tokens=10_000)
+
+        # Azure counted 30,000: our 10,000 and 20,000 of someone else's.
+        b.observe(
+            RateLimitHeaders(limit_tokens=100_000, remaining_tokens=70_000),
+            mine.seq,
+            60.5,
+        )
+
+        self.assertEqual(b.external_at(60.5)[0], 20_000)
+
+    def test_a_failed_request_s_reservation_does_not_hide_others(self):
+        b = budget(tpm=100_000, rpm=None)
+        timed_out = b.charge(40_000, 0.0, FLOW, input_tokens=10_000)
+        # Ended without usage: the whole reservation stays charged.
+        timed_out.settled = True
+        probe = b.charge(1_000, 1.0, FLOW, input_tokens=1_000)
+
+        # Azure counted 36,000: 11,000 certainly ours, 25,000 not.
+        b.observe(
+            RateLimitHeaders(limit_tokens=100_000, remaining_tokens=64_000),
+            probe.seq,
+            1.0,
+        )
+
+        self.assertEqual(b.external_at(1.0)[0], 25_000)
+
+
 class ReductionTests(unittest.TestCase):
     def test_temporary_reduction_is_applied_refreshed_and_restored(self):
         b = budget(tpm=100_000, rpm=600, reduction_hold=120.0)

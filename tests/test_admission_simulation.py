@@ -100,9 +100,16 @@ class Response:
         }
 
 
-def body(input_tokens: int) -> dict[str, object]:
-    # About four bytes of English per token; the estimator does not know that.
-    return {"input": "word " * int(input_tokens * 0.8)}
+def body(session: int, input_tokens: int) -> dict[str, object]:
+    """A request whose text the tokenizer counts at 80% of what Azure bills.
+
+    Each session names its conversation with ``prompt_cache_key``, as the
+    Responses API allows, so the queue can share capacity between sessions.
+    """
+    return {
+        "input": "word " * int(input_tokens * 0.8),
+        "prompt_cache_key": f"session-{session}",
+    }
 
 
 class SimulationTestCase(unittest.TestCase):
@@ -128,7 +135,13 @@ class AdmissionSimulationTests(SimulationTestCase):
     async def shared_deployment(self) -> None:
         """Another client uses 30% of the TPM; the proxy learns it from headers."""
         clock = FakeClock(start=1000.0, wall=1_800_000_037.0)
-        handler = backoff.FoundryBackoff(clock, uniform=lambda: 0.5, jitter_ms=int)
+        handler = backoff.FoundryBackoff(
+            clock,
+            uniform=lambda: 0.5,
+            jitter_ms=int,
+            # Counted inline: a worker thread would race the simulated clock.
+            offload_text_bytes=math.inf,
+        )
         handler.controller.deployment(
             "astra",
             tpm=TPM,
@@ -144,7 +157,7 @@ class AdmissionSimulationTests(SimulationTestCase):
                 await handler.run(
                     "astra",
                     partial(azure.call, input_tokens, output_tokens),
-                    data=body(input_tokens),
+                    data=body(number, input_tokens),
                 )
 
         await self.drive(
@@ -155,14 +168,20 @@ class AdmissionSimulationTests(SimulationTestCase):
         counters = handler.controller.deployments["astra"].counters
         ours = azure.served_tokens / ((TPM - 60 * external) * DURATION / 60)
         # Measured: one 429 while the proxy first learns of the other client,
-        # then none, at 95% of the capacity the other client leaves.
+        # then none, at 94% of the capacity the other client leaves.
         self.assertLessEqual(azure.throttled, 3, counters)
         self.assertGreater(ours, 0.9, counters)
         self.measured_shared = (azure.throttled, ours)
 
     async def saturated_sessions(self) -> None:
         clock = FakeClock(start=1000.0, wall=1_800_000_037.0)
-        handler = backoff.FoundryBackoff(clock, uniform=lambda: 0.5, jitter_ms=int)
+        handler = backoff.FoundryBackoff(
+            clock,
+            uniform=lambda: 0.5,
+            jitter_ms=int,
+            # Counted inline: a worker thread would race the simulated clock.
+            offload_text_bytes=math.inf,
+        )
         handler.controller.deployment(
             "astra",
             tpm=TPM,
@@ -179,7 +198,7 @@ class AdmissionSimulationTests(SimulationTestCase):
                 await handler.run(
                     "astra",
                     partial(azure.call, input_tokens, output_tokens),
-                    data=body(input_tokens),
+                    data=body(number, input_tokens),
                 )
                 served[number] += input_tokens + output_tokens
 
@@ -187,13 +206,14 @@ class AdmissionSimulationTests(SimulationTestCase):
 
         counters = handler.controller.deployments["astra"].counters
         utilization = azure.served_tokens / (TPM * DURATION / 60)
-        # Measured: no 429 at 94% of the TPM limit, close to the 96% the
+        # Measured: no 429 at 93% of the TPM limit, close to the 96% the
         # previous wrapper reaches with some 230 rejected requests. The rest
-        # is the price of the window guard and the input margin.
+        # is the price of the window guard, the input margin, and holding
+        # capacity for a queue head while running requests settle.
         self.assertEqual(azure.throttled, 0, counters)
-        self.assertGreater(utilization, 0.92, counters)
+        self.assertGreater(utilization, 0.91, counters)
         # Sessions with larger requests do not crowd out the others: measured
-        # within 16% of each other in tokens served.
+        # within 22% of each other in tokens served.
         self.assertLess(max(served) / min(served), 1.25, served)
 
     def test_the_previous_wrapper_meets_429s(self):
@@ -207,9 +227,25 @@ class AdmissionSimulationTests(SimulationTestCase):
         longer retry hint, at least one second. Both added up to one second of
         random jitter, seeded here.
         """
-        asyncio.run(self.previous_wrapper())
+        throttled, utilization = asyncio.run(self.previous_wrapper())
 
-    async def previous_wrapper(self) -> None:
+        # Measured: about 230 rejected requests at 96% of the TPM limit. Azure
+        # counts each rejection against the deployment's rate limit.
+        self.assertGreater(throttled, 150)
+        self.assertGreater(utilization, 0.94)
+
+    def test_the_previous_wrapper_on_a_shared_deployment(self):
+        """The same model with another client using 30% of the TPM."""
+        throttled, _ = asyncio.run(self.previous_wrapper(external=500))
+
+        # Measured: about 235 rejected requests. Its share of what the other
+        # client leaves is not compared: the fake checks only a request's
+        # input on arrival, so outputs can push past the limit, and a wrapper
+        # that overshoots can appear to use more than 100%.
+        self.assertGreater(throttled, 150)
+
+    async def previous_wrapper(self, external: int = 0) -> tuple[int, float]:
+        """Run the model; returns (Azure 429s, share of the TPM served)."""
         clock = FakeClock(start=1000.0, wall=1_800_000_037.0)
         azure = FakeAzure(clock)
         jitter = random.Random(7)
@@ -245,13 +281,11 @@ class AdmissionSimulationTests(SimulationTestCase):
                     counted[minute()] = counted.get(minute(), 0) + total
                     break
 
-        await self.drive(clock, [session(n) for n in range(SESSIONS)])
+        others = [azure.other_client(external)] if external else []
+        await self.drive(clock, [*others, *(session(n) for n in range(SESSIONS))])
 
         utilization = azure.served_tokens / (TPM * DURATION / 60)
-        self.measured_previous = (azure.throttled, utilization)
-        # Measured: about 230 rejected requests at 97% of the TPM limit. Azure
-        # counts each rejection against the deployment's rate limit.
-        self.assertGreater(azure.throttled, 150)
+        return azure.throttled, utilization
 
 
 if __name__ == "__main__":

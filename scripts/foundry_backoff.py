@@ -197,7 +197,7 @@ class FoundryBackoff(CustomLogger):
         )
         if estimate.continuation != "none":
             # Shows whether clients chain requests with previous_response_id.
-            deployment.counters[f"continuation_{estimate.continuation}"] += 1
+            deployment.count(f"continuation_{estimate.continuation}")
         try:
             cost = deployment.admission_cost(estimate)
         except AdmissionRejected as rejected:
@@ -274,14 +274,11 @@ class FoundryBackoff(CustomLogger):
                 configured_rpm=budget.configured_rpm,
             )
             if headers.retry_after_ms:
-                deployment.hintless_429s = 0
+                deployment.reset_backoff()
                 delay = max(1000, headers.retry_after_ms) + self.jitter_ms()
             else:
-                # 429s from one burst arrive while its cooldown is running;
-                # they share one backoff step instead of escalating it.
-                if self.clock.now() >= deployment.budget.not_before:
-                    deployment.hintless_429s += 1
-                delay = backoff_delay_ms(deployment.hintless_429s, self.uniform)
+                step = deployment.hintless_backoff_step(self.clock.now())
+                delay = backoff_delay_ms(step, self.uniform)
 
         deployment.cooldown(delay)
         if reached_azure:
@@ -292,8 +289,8 @@ class FoundryBackoff(CustomLogger):
         else:
             deployment.release_unsent(reservation)
 
-        deployment.counters[f"upstream_429_{kind}"] += 1
-        deployment.counters["retries"] += 1
+        deployment.count(f"upstream_429_{kind}")
+        deployment.count("retries")
         event(
             logging.WARNING,
             "upstream_429",
@@ -331,7 +328,7 @@ class FoundryBackoff(CustomLogger):
         headers = parse_rate_limit_headers(
             provider_headers(hidden.get("additional_headers")), self.clock.wall()
         )
-        deployment.hintless_429s = 0
+        deployment.reset_backoff()
 
         usage_source = getattr(result, "usage", None)
         usage = usage_tokens(usage_source)
@@ -393,7 +390,7 @@ class FoundryBackoff(CustomLogger):
         """A stream that failed after it started keeps its whole charge."""
         reservation = self._awaiting_usage(kwargs)
         if reservation is not None:
-            reservation.deployment.counters["stream_failed"] += 1
+            reservation.deployment.count("stream_failed")
             reservation.deployment.settle_without_usage(reservation)
 
     def _awaiting_usage(self, kwargs: Any) -> Reservation | None:

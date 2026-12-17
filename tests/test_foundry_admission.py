@@ -50,12 +50,15 @@ class AdmissionTestCase(unittest.IsolatedAsyncioTestCase):
             settings=AdmissionSettings(**settings),
         )
 
-    def admit(self, deployment, tokens, *, flow="-", wait=180.0, call_id=None):
+    def admit(
+        self, deployment, tokens, *, output=0, flow="-", wait=180.0, call_id=None
+    ):
         """Start one admission as a task; returns the task."""
-        cost = deployment.admission_cost(estimate(tokens))
+        requested = estimate(tokens, output=output)
+        cost = deployment.admission_cost(requested)
         return asyncio.create_task(
             deployment.admit(
-                estimate(tokens),
+                requested,
                 cost,
                 flow=flow,
                 arrival=self.controller.next_arrival(),
@@ -66,6 +69,11 @@ class AdmissionTestCase(unittest.IsolatedAsyncioTestCase):
 
     def window_tokens(self, deployment):
         return deployment.budget.tokens_used(self.clock.now())
+
+    async def admitted(self, d, tokens, **kwargs):
+        task = self.admit(d, tokens, **kwargs)
+        await settle()
+        return task.result()
 
 
 class SharedBudgetTests(AdmissionTestCase):
@@ -259,6 +267,64 @@ class FairnessTests(AdmissionTestCase):
         with self.assertRaises(AdmissionRejected):
             doomed.result()
 
+    async def test_a_head_waiting_for_settlement_keeps_what_it_frees(self):
+        """A running request reserves 45,000 but will use 6,000.
+
+        The head needs 40,000 and may wait ten seconds. Small requests that
+        fit beside it at its pessimistic start would take the room the
+        settlement frees at t=5, and the head would expire.
+        """
+        d = self.deployment(tpm=50_000)
+        running = await self.admitted(d, 5_000, output=40_000)
+        head = self.admit(d, 40_000, wait=10)
+        await settle()
+
+        smalls = []
+        for second in range(1, 8):
+            smalls.append(self.admit(d, 5_000, flow="chatty", wait=0.5))
+            await self.clock.advance(1)
+            if second == 5:
+                d.settle_success(running, 5_000, 1_000, None)
+
+        self.assertEqual(head.result().admitted_at, 1005.0)
+        await settle()
+
+    async def test_a_waiter_starts_when_time_alone_makes_room(self):
+        """No event happens at t=60; the timer must wake the small request."""
+        d = self.deployment(tpm=100_000)
+        await self.admitted(d, 15_000)
+        await self.clock.advance(10)
+        await self.admitted(d, 50_000)
+        await self.clock.advance(10)
+        await self.admitted(d, 30_000)
+        await self.clock.advance(10)
+
+        head = self.admit(d, 60_000)  # Fits when the 50,000 leave at t=70.
+        await settle()
+        small = self.admit(d, 10_000)  # Fits at t=60 without delaying it.
+        await settle()
+
+        await self.clock.advance(30)
+        self.assertEqual(small.result().admitted_at, 1060.0)
+        await self.clock.advance(10)
+        self.assertEqual(head.result().admitted_at, 1070.0)
+
+    async def test_retry_hints_count_the_requests_queued_ahead(self):
+        d = self.deployment(tpm=100_000, max_queue=2)
+        await self.admitted(d, 100_000)
+        self.admit(d, 50_000)
+        self.admit(d, 50_000)
+        await settle()
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            await self.admit(d, 50_000)
+
+        # 150,000 tokens of queued work need at least 90 s of a 100,000 TPM.
+        self.assertEqual(caught.exception.code, "queue_full")
+        hint = caught.exception.retry_after_ms
+        assert hint is not None
+        self.assertGreaterEqual(hint, 90_000)
+
 
 class CancellationAndExpiryTests(AdmissionTestCase):
     async def test_client_cancellation_while_queued_leaves_no_trace(self):
@@ -430,6 +496,17 @@ class SizeTests(AdmissionTestCase):
         self.assertIn("admission model", rejected.message)
         self.assertIsNone(rejected.retry_after_ms)
 
+    def test_without_a_configured_tpm_azure_s_reported_limit_applies(self):
+        d = self.deployment(tpm=None)
+        d.budget.reported_tpm = 10_000
+
+        # 7,000 of input and 4,096 of output: clamped, so it can still run.
+        self.assertEqual(d.admission_cost(estimate(7_000, output=4_096)), 10_000)
+        with self.assertRaises(AdmissionRejected) as caught:
+            d.admission_cost(estimate(12_000))
+        self.assertEqual(caught.exception.code, "request_exceeds_tpm_budget")
+        self.assertEqual(caught.exception.diagnostics["input_lower_bound"], 11_400)
+
     def test_only_the_output_reservation_is_clamped_to_the_budget(self):
         d = self.deployment(tpm=100_000)
         self.assertEqual(d.admission_cost(estimate(90_000, output=30_000)), 100_000)
@@ -462,11 +539,6 @@ class SizeTests(AdmissionTestCase):
 
 
 class ReservationTests(AdmissionTestCase):
-    async def admitted(self, d, tokens, **kwargs):
-        task = self.admit(d, tokens, **kwargs)
-        await settle()
-        return task.result()
-
     async def test_failure_outcomes_release_what_azure_did_not_use(self):
         d = self.deployment(tpm=100_000, rpm=1_000, rpm_intervals_seconds=[])
         now = self.clock.now
