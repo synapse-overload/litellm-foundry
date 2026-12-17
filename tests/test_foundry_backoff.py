@@ -605,8 +605,9 @@ class TokenizerTests(unittest.IsolatedAsyncioTestCase):
         large = await handler.measure({"input": "x" * 10_000})
 
         self.assertEqual((small.text_tokens, large.text_tokens), (25, 2_500))
-        # Three counts each (text, instructions, schemas): inline, then not.
-        self.assertEqual(threads, [True] * 3 + [False] * 3)
+        # Four counts each (text, instructions, schemas, uncertain text):
+        # inline, then in a worker thread.
+        self.assertEqual(threads, [True] * 4 + [False] * 4)
 
     def test_a_tokenizer_that_fails_to_load_falls_back_to_bytes(self):
         with patch("tiktoken.get_encoding", side_effect=OSError("offline")):

@@ -313,7 +313,8 @@ class Deployment:
         A request whose input alone certainly exceeds the TPM limit can never
         fit this model. One that only fails to fit with its output reservation
         is clamped to the limit, so that it runs once the window is empty.
-        Without a configured TPM, Azure's reported one is the limit.
+        Without a configured TPM, the highest TPM Azure has reported is the
+        limit, so that a temporary reduction does not become permanent.
         """
         context = self.settings.context_tokens
         lower = estimate.input_lower_bound()
@@ -333,7 +334,7 @@ class Deployment:
 
         tpm = self.budget.configured_tpm
         if tpm is None:
-            tpm = self.budget.reported_tpm
+            tpm = self.budget.peak_reported_tpm
         if tpm is not None and lower > tpm:
             raise self._rejection(
                 413,

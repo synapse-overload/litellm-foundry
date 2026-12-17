@@ -39,15 +39,28 @@ BASE64_DATA_RATIO = 0.75
 FILE_BYTES_PER_TOKEN = 12.0
 
 # The refusal bound gives counted text this tolerance, because the deployed
-# models' tokenizer may differ from o200k_base [Unverified].
-UNCALIBRATED_TOLERANCE = 0.10
-CALIBRATED_TOLERANCE = 0.05
+# models' tokenizer may differ from o200k_base [Unverified]. Calibration does
+# not narrow it: the ratio is learned over the whole body, schemas and framing
+# included, so it does not measure how the text alone is tokenized.
+TOKENIZER_TOLERANCE = 0.10
 
 # Reasoning efforts kept apart in the output history; anything else a client
 # sends is pooled, so the history cannot grow with arbitrary strings.
 KNOWN_EFFORTS = frozenset(
     {"default", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
+
+# Items whose payload is an image the model sees, not text: a computer-use
+# screenshot and an image the model generated, sent back in a later turn.
+_IMAGE_KINDS = frozenset({"input_image", "image_url", "image", "computer_screenshot"})
+
+# Items whose text Azure may or may not bill again: reasoning summaries of
+# earlier turns [Unverified]. Reserved for, never relied on for a refusal.
+_UNCERTAIN_KINDS = frozenset({"reasoning"})
+
+# Where a string in the body goes: plain visible text, the instructions (which
+# are visible text too), or text whose billing is uncertain.
+Target = Literal["text", "instructions", "uncertain"]
 
 # Keys that hold identifiers or enumerations rather than model-visible text.
 _NON_TEXT_KEYS = frozenset({"id", "call_id", "status", "type", "role", "detail"})
@@ -77,12 +90,14 @@ class BodyMeasure:
     ``instructions``, which are also counted on their own because a
     continuation sends them again. Tool definitions and output schemas are
     kept apart: Azure presents them to the model in its own format, so their
-    JSON size says little about their tokens.
+    JSON size says little about their tokens. Reasoning summaries are kept
+    apart too, because whether Azure bills them again is not known.
     """
 
     text_bytes: int = 0
     instruction_bytes: int = 0
     schema_bytes: int = 0
+    uncertain_bytes: int = 0
     items: int = 0
     tools: int = 0
     images: int = 0
@@ -93,9 +108,11 @@ class BodyMeasure:
     text_tokens: int | None = None
     instruction_tokens: int | None = None
     schema_tokens: int | None = None
+    uncertain_tokens: int | None = None
     texts: list[str] = field(default_factory=list, repr=False)
     instructions: list[str] = field(default_factory=list, repr=False)
     schemas: list[str] = field(default_factory=list, repr=False)
+    uncertain: list[str] = field(default_factory=list, repr=False)
 
     def count(self, counter: TokenCounter | None) -> None:
         """Tokenize the collected strings, then let them go."""
@@ -103,7 +120,8 @@ class BodyMeasure:
             self.text_tokens = counter("".join(self.texts))
             self.instruction_tokens = counter("".join(self.instructions))
             self.schema_tokens = counter("".join(self.schemas))
-        self.texts, self.instructions, self.schemas = [], [], []
+            self.uncertain_tokens = counter("".join(self.uncertain))
+        self.texts, self.instructions, self.schemas, self.uncertain = [], [], [], []
 
     def raw_tokens(self) -> int:
         """Tokens of everything but media, before calibration."""
@@ -113,6 +131,7 @@ class BodyMeasure:
         return (
             _tokens(self.text_tokens, self.text_bytes)
             + _tokens(self.schema_tokens, self.schema_bytes)
+            + _tokens(self.uncertain_tokens, self.uncertain_bytes)
             + encrypted
             + self.items * ITEM_OVERHEAD_TOKENS
             + self.tools * TOOL_OVERHEAD_TOKENS
@@ -137,10 +156,6 @@ class BodyMeasure:
         )
         return images + math.ceil(self.file_bytes / FILE_BYTES_PER_TOKEN)
 
-    def media_floor(self) -> int:
-        """The fewest tokens the media can cost: every image at low detail."""
-        return self.images * LOW_DETAIL_IMAGE_TOKENS
-
 
 def _tokens(counted: int | None, size: int) -> int:
     return counted if counted is not None else math.ceil(size / BYTES_PER_TOKEN)
@@ -156,7 +171,7 @@ def measure_body(
     """
     measure = BodyMeasure()
 
-    _walk(body.get("instructions"), measure, instructions=True)
+    _walk(body.get("instructions"), measure, "instructions")
     for key in _BODY_TEXT_KEYS:
         _walk(body.get(key), measure)
 
@@ -188,32 +203,40 @@ def _add_schema(value: object, measure: BodyMeasure) -> None:
     measure.schema_bytes += len(encoded.encode("utf-8"))
 
 
-def _walk(value: object, measure: BodyMeasure, *, instructions: bool = False) -> None:
+def _walk(value: object, measure: BodyMeasure, target: Target = "text") -> None:
     if isinstance(value, str):
-        size = len(value.encode("utf-8", "surrogatepass"))
-        measure.texts.append(value)
-        measure.text_bytes += size
-        if instructions:
-            measure.instructions.append(value)
-            measure.instruction_bytes += size
+        _add_string(value, measure, target)
     elif isinstance(value, list):
         for item in value:
-            _walk(item, measure, instructions=instructions)
+            _walk(item, measure, target)
     elif isinstance(value, Mapping):
-        _walk_item(value, measure, instructions=instructions)
+        _walk_item(value, measure, target)
+
+
+def _add_string(value: str, measure: BodyMeasure, target: Target) -> None:
+    # Images and files are recognized by the item that holds them, not by
+    # their content: a data URL typed into a message is text the model reads.
+    size = len(value.encode("utf-8", "surrogatepass"))
+    if target == "uncertain":
+        measure.uncertain.append(value)
+        measure.uncertain_bytes += size
+        return
+    measure.texts.append(value)
+    measure.text_bytes += size
+    if target == "instructions":
+        measure.instructions.append(value)
+        measure.instruction_bytes += size
 
 
 def _walk_item(
-    item: Mapping[str, object], measure: BodyMeasure, *, instructions: bool
+    item: Mapping[str, object], measure: BodyMeasure, target: Target
 ) -> None:
     """Measure one message, content part, tool call or reasoning item."""
     kind = item.get("type")
     if "role" in item or kind in ("message", "function_call", "function_call_output"):
         measure.items += 1
 
-    if kind in ("input_image", "image_url", "image") or (
-        kind is None and "image_url" in item
-    ):
+    if kind in _IMAGE_KINDS or (kind is None and "image_url" in item):
         measure.images += 1
         detail = item.get("detail")
         url = item.get("image_url")
@@ -222,19 +245,26 @@ def _walk_item(
         measure.low_detail_images += detail == "low"
         return
 
+    if kind == "image_generation_call":
+        # Its result is the generated image, as base64.
+        measure.images += 1
+        return
+
     if kind in ("input_file", "file", "input_audio"):
         # Count the decoded size of inline data; names and ids are negligible.
         for data in _strings(item):
             measure.file_bytes += int(len(data) * BASE64_DATA_RATIO)
         return
 
+    if kind in _UNCERTAIN_KINDS:
+        target = "uncertain"
     for key, value in item.items():
         if key in _NON_TEXT_KEYS:
             continue
         if key == "encrypted_content" and isinstance(value, str):
             measure.encrypted_bytes += len(value)
         else:
-            _walk(value, measure, instructions=instructions)
+            _walk(value, measure, target)
 
 
 def _strings(value: object) -> list[str]:
@@ -265,7 +295,6 @@ class Estimate:
     # truncation "auto": Azure drops old items instead of refusing the request.
     server_truncation: bool = False
     media_tokens: int = 0  # images and inline files, as reserved
-    media_floor: int = 0  # the fewest tokens the media can cost
     guessed_tokens: int = 0  # assumed for a continuation the proxy cannot see
     certain_text_tokens: int = 0  # counted visible text, without re-sent parts
     ratio: float = 1.0  # the calibration ratio the estimate used
@@ -278,19 +307,16 @@ class Estimate:
         """A low estimate of input tokens, used before refusing a request.
 
         Refusing is final, so this counts only what the request certainly
-        holds: the remembered context, which Azure reported; the counted
+        holds: the remembered context, which Azure reported, and the counted
         visible text, scaled down if calibration found the deployment counts
-        fewer tokens, less a tolerance for tokenizer differences; and media at
-        their minimum. Tool schemas, encrypted reasoning, framing, files, a
-        guessed continuation and re-sent instructions count for nothing.
+        fewer tokens, less a tolerance for tokenizer differences. Images and
+        files, whose token cost depends on the model, tool schemas, encrypted
+        reasoning, reasoning summaries, framing, a guessed continuation and
+        re-sent instructions count for nothing.
         """
-        tolerance = (
-            CALIBRATED_TOLERANCE
-            if self.confidence == "calibrated"
-            else UNCALIBRATED_TOLERANCE
-        )
+        tolerance = TOKENIZER_TOLERANCE
         text = self.certain_text_tokens * min(1.0, self.ratio) * (1 - tolerance)
-        return self.prior_context_tokens + math.floor(text) + self.media_floor
+        return self.prior_context_tokens + math.floor(text)
 
     def describe(self) -> dict[str, object]:
         return {
@@ -406,7 +432,6 @@ class TokenEstimator:
             images=measure.images,
             server_truncation=body.get("truncation") == "auto",
             media_tokens=media,
-            media_floor=measure.media_floor(),
             guessed_tokens=guessed,
             # A continuation sends the instructions again, but the remembered
             # context already holds the previous ones [Inferred from OpenAI's

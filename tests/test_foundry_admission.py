@@ -557,16 +557,22 @@ class SizeTests(AdmissionTestCase):
         self.assertIn("admission model", rejected.message)
         self.assertIsNone(rejected.retry_after_ms)
 
-    def test_without_a_configured_tpm_azure_s_reported_limit_applies(self):
+    async def test_without_a_configured_tpm_azure_s_reported_limit_applies(self):
         d = self.deployment(tpm=None)
-        d.budget.reported_tpm = 10_000
+        running = await self.admitted(d, 1_000)
+        d.observe(RateLimitHeaders(limit_tokens=10_000), running)
 
         # 7,000 of input and 4,096 of output: clamped, so it can still run.
         self.assertEqual(d.admission_cost(estimate(7_000, output=4_096)), 10_000)
         with self.assertRaises(AdmissionRejected) as caught:
             d.admission_cost(estimate(12_000))
         self.assertEqual(caught.exception.code, "request_exceeds_tpm_budget")
-        self.assertEqual(caught.exception.diagnostics["input_lower_bound"], 11_400)
+        self.assertEqual(caught.exception.diagnostics["input_lower_bound"], 10_800)
+
+        # A later, temporarily reduced limit does not become the whole budget.
+        later = await self.admitted(d, 1_000)
+        d.observe(RateLimitHeaders(limit_tokens=5_000), later)
+        self.assertEqual(d.admission_cost(estimate(7_000)), 7_000)
 
     def test_only_the_output_reservation_is_clamped_to_the_budget(self):
         d = self.deployment(tpm=100_000)

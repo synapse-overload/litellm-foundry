@@ -193,6 +193,9 @@ class DeploymentBudget:
         # The limits in Azure's newest applied headers, if it sent them.
         self.reported_tpm: int | None = None
         self.reported_rpm: int | None = None
+        # The highest TPM Azure has reported: its allocation, as opposed to a
+        # temporary reduction, when nothing is configured.
+        self.peak_reported_tpm: int | None = None
         self.latest_observed_seq = 0
         self.last_headers: RateLimitHeaders | None = None
         self.last_observed_at: float | None = None
@@ -559,6 +562,9 @@ class DeploymentBudget:
         self.last_observed_at = now
         if headers.limit_tokens is not None:
             self.reported_tpm = headers.limit_tokens
+            self.peak_reported_tpm = max(
+                self.peak_reported_tpm or 0, headers.limit_tokens
+            )
         if headers.limit_requests is not None:
             self.reported_rpm = headers.limit_requests
 

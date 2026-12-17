@@ -123,7 +123,41 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual((measure.images, measure.low_detail_images), (2, 1))
         self.assertLess(measure.raw_tokens(), 100)
         self.assertEqual(measure.media_tokens(1536), 1536 + 85)
-        self.assertEqual(measure.media_floor(), 2 * 85)
+
+    def test_screenshots_and_generated_images_are_media_not_text(self):
+        screenshot = "data:image/png;base64," + "A" * 600_000
+        body = {
+            "input": [
+                {
+                    "type": "computer_call_output",
+                    "call_id": "c1",
+                    "output": {"type": "computer_screenshot", "image_url": screenshot},
+                },
+                {"type": "image_generation_call", "id": "ig", "result": "B" * 400_000},
+            ]
+        }
+        measure = measure_body(body, quarter)
+
+        self.assertEqual(measure.images, 2)
+        self.assertLess(measure.text_tokens or 0, 10)
+        estimate = TokenEstimator(counter=quarter).estimate("astra", body, SETTINGS)
+        self.assertLess(estimate.input_lower_bound(), 10)
+
+    def test_reasoning_summaries_are_reserved_but_not_relied_on(self):
+        summary = "I considered the options at length. " * 500
+        body = {
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs",
+                    "summary": [{"type": "summary_text", "text": summary}],
+                }
+            ]
+        }
+        estimate = TokenEstimator(counter=quarter).estimate("astra", body, SETTINGS)
+
+        self.assertGreaterEqual(estimate.input_tokens, len(summary) // 4)
+        self.assertEqual(estimate.input_lower_bound(), 0)
 
     def test_chat_completions_bodies_are_measured_too(self):
         body = {
@@ -311,9 +345,9 @@ class EstimatorTests(unittest.TestCase):
         fresh = estimator.estimate("astra", {"input": "x" * 360_000}, SETTINGS)
 
         # Calibrated estimate is 270,000, but a refusal relies on the counted
-        # 90,000 less the tolerance.
+        # 90,000 less the tolerance, which calibration does not narrow.
         self.assertEqual(fresh.input_tokens, 270_000)
-        self.assertEqual(fresh.input_lower_bound(), math.floor(90_000 * 0.95))
+        self.assertEqual(fresh.input_lower_bound(), math.floor(90_000 * 0.9))
 
         for actual in (50_000, 60_000, 70_000):
             estimator.calibration("astra").recent_inputs.append(actual)
