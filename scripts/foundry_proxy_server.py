@@ -7,19 +7,32 @@ always runs one worker. Extra workers would each admit against the full budget.
 import logging
 import os
 import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import click
 
 STATUS_PATH = "/foundry/admission"
 LOG_LEVEL_VARIABLE = "FOUNDRY_ADMISSION_LOG_LEVEL"
 
 
-def single_worker_arguments(arguments: list[str]) -> list[str]:
-    """Return the arguments with exactly one worker, or raise ValueError."""
-    result = list(arguments)
+WORKER_OPTION = "--num_workers"
 
-    for index, argument in enumerate(result):
-        if argument == "--num_workers":
-            value = result[index + 1] if index + 1 < len(result) else ""
-        elif argument.startswith("--num_workers="):
+
+def single_worker_arguments(arguments: list[str]) -> list[str]:
+    """Return the arguments with exactly one worker, or raise ValueError.
+
+    Every occurrence of the option is checked, because the last one wins. What
+    follows ``--`` is not an option, so the addition goes before it.
+    """
+    end = arguments.index("--") if "--" in arguments else len(arguments)
+    options, rest = arguments[:end], arguments[end:]
+
+    found = False
+    for index, argument in enumerate(options):
+        if argument == WORKER_OPTION:
+            value = options[index + 1] if index + 1 < len(options) else ""
+        elif argument.startswith(f"{WORKER_OPTION}="):
             value = argument.partition("=")[2]
         else:
             continue
@@ -29,9 +42,24 @@ def single_worker_arguments(arguments: list[str]) -> list[str]:
                 "The Foundry proxy keeps its rate-limit accounting in one process; "
                 "--num_workers must be 1."
             )
-        return result
+        found = True
 
-    return [*result, "--num_workers", "1"]
+    return [*options, *([] if found else [WORKER_OPTION, "1"]), *rest]
+
+
+def check_single_worker(command: "click.Command", arguments: list[str]) -> None:
+    """Raise ValueError unless LiteLLM's own parser resolves to one worker.
+
+    This is the value the server will use, whatever way of writing an option
+    the check above does not know about.
+    """
+    # Resilient parsing skips --help and --version, which the real run handles.
+    context = command.make_context("litellm", [*arguments], resilient_parsing=True)
+    workers = context.params.get("num_workers")
+    if workers != 1:
+        raise ValueError(
+            f"LiteLLM would start {workers} workers; the Foundry proxy needs exactly 1."
+        )
 
 
 def configure_logging() -> None:
@@ -78,8 +106,14 @@ def main() -> None:
 
     from litellm.proxy import common_request_processing
     from litellm.proxy.proxy_cli import run_server
+    from litellm.responses import streaming_iterator
 
-    from scripts.foundry_backoff import handler, with_backoff
+    from scripts.foundry_backoff import handler, with_backoff, with_estimate_mark
+
+    try:
+        check_single_worker(run_server, sys.argv[1:])
+    except ValueError as error:
+        sys.exit(f"Error: {error}")
 
     configure_logging()
     # Load the tokenizer now rather than inside the first request.
@@ -87,6 +121,11 @@ def main() -> None:
     install_status_route()
     common_request_processing.route_request = with_backoff(
         common_request_processing.route_request
+    )
+    # Private to LiteLLM, but the version is pinned, and starting without it
+    # after an upgrade would silently take estimates for Azure's counts.
+    streaming_iterator._estimate_usage_safely = with_estimate_mark(
+        streaming_iterator._estimate_usage_safely
     )
     run_server()
 

@@ -7,22 +7,24 @@ the scheduler deterministically. See docs/admission-control.md.
 """
 
 import asyncio
-from collections import Counter
-from collections.abc import Mapping
+from collections import Counter, deque
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields, replace
 import hashlib
+import heapq
 import json
 import logging
 import math
 import time
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+import uuid
 
 if TYPE_CHECKING or __package__:
-    from .foundry_budget import Charge, DeploymentBudget, Usage
+    from .foundry_budget import Assumption, Charge, DeploymentBudget, Forecast
     from .foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
     from .foundry_ratelimit import RateLimitHeaders, retry_headers
 else:
-    from foundry_budget import Charge, DeploymentBudget, Usage
+    from foundry_budget import Assumption, Charge, DeploymentBudget, Forecast
     from foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
     from foundry_ratelimit import RateLimitHeaders, retry_headers
 
@@ -32,6 +34,12 @@ log = logging.getLogger("foundry.admission")
 log.addHandler(logging.NullHandler())
 
 ANONYMOUS_FLOW = "-"
+
+# A waiter may start before the head of the queue if it, together with those
+# that did so before, delays the head in at most this share of the ways the
+# running requests are likely to settle. Zero would stop all backfill whenever
+# the head's start depends on a settlement.
+MAXIMUM_DELAY_RISK = 0.10
 
 
 # --- Time ---------------------------------------------------------------------
@@ -84,8 +92,10 @@ class AdmissionSettings:
     def from_mapping(cls, values: Mapping[str, object]) -> "AdmissionSettings":
         """Validate settings read from YAML; raise ValueError naming the key."""
         known = {item.name for item in fields(cls)}
-        if unknown := set(values) - known:
-            raise ValueError(f"Unknown foundry_admission settings: {sorted(unknown)}")
+        if unknown := [key for key in values if key not in known]:
+            # YAML keys need not be strings, so they may not sort together.
+            names = ", ".join(sorted(map(repr, unknown)))
+            raise ValueError(f"Unknown foundry_admission settings: {names}")
 
         checked: dict[str, Any] = {
             key: _setting(key, value) for key, value in values.items()
@@ -143,6 +153,8 @@ def _setting(key: str, value: object) -> object:
         case "input_safety_margin":
             return number(0, 1)
         case "rpm_intervals_seconds":
+            # An empty list is valid: it turns the short windows off, so only
+            # the per-minute limit paces requests.
             if not isinstance(value, list) or not all(
                 isinstance(v, int | float) and not isinstance(v, bool) and 0 < v < 60
                 for v in value
@@ -159,6 +171,36 @@ def _setting(key: str, value: object) -> object:
     raise AssertionError(key)  # from_mapping rejects unknown keys first.
 
 
+def deployment_overrides(policy: Mapping[str, object]) -> dict[str, Mapping[Any, Any]]:
+    """The policy's per-deployment sections, keyed by casefolded name.
+
+    Azure deployment names ignore case, so two spellings of one name are a
+    mistake rather than two deployments. A ``deployments`` key without a value
+    counts as absent; any other value must be a map of maps.
+    """
+    sections = policy.get("deployments")
+    if sections is None:
+        return {}
+    if not isinstance(sections, Mapping):
+        raise ValueError("foundry_admission.deployments must map deployment names.")
+
+    overrides: dict[str, Mapping[Any, Any]] = {}
+    for name, section in sections.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(
+                f"foundry_admission.deployments: {name!r} is not a deployment name."
+            )
+        if not isinstance(section, Mapping):
+            raise ValueError(f"foundry_admission.deployments.{name} must be a map.")
+        if name.casefold() in overrides:
+            raise ValueError(
+                f"foundry_admission.deployments names {name} more than once; "
+                "deployment names ignore case."
+            )
+        overrides[name.casefold()] = section
+    return overrides
+
+
 def settings_for(
     policy: Mapping[str, object] | None, deployment: str
 ) -> AdmissionSettings | None:
@@ -168,17 +210,11 @@ def settings_for(
     """
     if policy is None:
         return None
+    if not isinstance(policy, Mapping):
+        raise ValueError("foundry_admission must be a map of settings.")
 
     defaults = {key: value for key, value in policy.items() if key != "deployments"}
-    overrides = policy.get("deployments") or {}
-    if not isinstance(overrides, Mapping):
-        raise ValueError("foundry_admission.deployments must map deployment names.")
-
-    by_name = {str(name).casefold(): value for name, value in overrides.items()}
-    specific = by_name.get(deployment.casefold(), {})
-    if not isinstance(specific, Mapping):
-        raise ValueError(f"foundry_admission.deployments.{deployment} must be a map.")
-
+    specific = deployment_overrides(policy).get(deployment.casefold(), {})
     return AdmissionSettings.from_mapping({**defaults, **specific})
 
 
@@ -223,6 +259,11 @@ ReservationState = Literal[
 ]
 
 
+# Who counted the usage reported for a stream: Azure; LiteLLM, because the client
+# did not ask Azure for it; or LiteLLM, because Azure unexpectedly left it out.
+UsageOrigin = Literal["azure", "litellm", "missing"]
+
+
 @dataclass(slots=True, eq=False)
 class Reservation:
     """Capacity held for one admitted request until its usage is known."""
@@ -236,6 +277,17 @@ class Reservation:
     waited: float
     lease_until: float
     state: ReservationState = "admitted"
+    # Names this attempt in LiteLLM's callbacks. The call id cannot: a client
+    # may choose it, and two live requests may then share it.
+    token: str = field(default_factory=lambda: uuid.uuid4().hex)
+    # Whether LiteLLM's callbacks for this attempt carry ``token``.
+    tagged: bool = False
+    # Whether another live reservation has had the same call id.
+    call_id_shared: bool = False
+    # The 429s that this request's earlier attempts already handled.
+    earlier_errors: tuple[BaseException, ...] = ()
+    # Tells who counted a stream's usage, once it has ended; None if unknown.
+    usage_origin: Callable[[], UsageOrigin] | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -252,6 +304,16 @@ class _Waiter:
     since: float = 0.0
     # Set once the request could not start at once; only then did it wait.
     queued: bool = False
+
+
+@dataclass(slots=True, eq=False)
+class Preparation:
+    """A request whose body is being counted, before it can join the queue."""
+
+    deadline: float
+    future: "asyncio.Future[Any]"
+    # True until a worker takes the body; the request holds a queue slot then.
+    waiting: bool = True
 
 
 @dataclass(slots=True)
@@ -292,8 +354,11 @@ class Deployment:
         )
 
         self.waiters: list[_Waiter] = []
+        self.preparations: list[Preparation] = []
         self._head: _Waiter | None = None
         self._head_at = math.inf
+        # Tokens admitted ahead of the current head while it waited.
+        self._head_passed = 0.0
         self._timer: asyncio.Task[None] | None = None
         self._timer_at = math.inf
 
@@ -307,14 +372,12 @@ class Deployment:
 
     # --- Size checks ----------------------------------------------------------
 
-    def admission_cost(self, estimate: Estimate) -> int:
-        """Return the cost to reserve, or raise if waiting cannot help.
+    def check_size(self, estimate: Estimate) -> None:
+        """Raise if waiting cannot help, because the request is too large.
 
-        A request whose input alone certainly exceeds the TPM limit can never
-        fit this model. One that only fails to fit with its output reservation
-        is clamped to the limit, so that it runs once the window is empty.
-        Without a configured TPM, the highest TPM Azure has reported is the
-        limit, so that a temporary reduction does not become permanent.
+        A request whose input alone exceeds the context window or the whole
+        TPM can never run. A refusal is final, so it needs a configured limit:
+        one learned from Azure's headers may be a temporary reduction.
         """
         context = self.settings.context_tokens
         lower = estimate.input_lower_bound()
@@ -322,8 +385,7 @@ class Deployment:
             f"Estimated input of at least {lower:,} tokens "
             f"(about {estimate.input_tokens:,})"
         )
-        # With truncation "auto" Azure shortens the context instead of failing.
-        if context is not None and lower > context and not estimate.server_truncation:
+        if context is not None and lower > context:
             raise self._rejection(
                 400,
                 "context_length_exceeded",
@@ -333,8 +395,6 @@ class Deployment:
             )
 
         tpm = self.budget.configured_tpm
-        if tpm is None:
-            tpm = self.budget.peak_reported_tpm
         if tpm is not None and lower > tpm:
             raise self._rejection(
                 413,
@@ -345,28 +405,84 @@ class Deployment:
                 estimate,
             )
 
+    def reservation_cost(self, estimate: Estimate) -> int:
+        """The tokens to reserve: the estimate, but never more than one minute's.
+
+        A request that only fails to fit with its output reservation or its
+        uncertain parts can still run once the window is empty. The limit can
+        become known, or rise, while a request waits; its cost follows.
+        """
+        tpm = self.budget.base_tpm
         return estimate.cost if tpm is None else min(estimate.cost, tpm)
 
+    def admission_cost(self, estimate: Estimate) -> int:
+        """Return the cost to reserve, or raise if waiting cannot help."""
+        self.check_size(estimate)
+        return self.reservation_cost(estimate)
+
     def _rejection(
-        self, status: int, code: str, message: str, estimate: Estimate
+        self,
+        status: int,
+        code: str,
+        message: str,
+        estimate: Estimate | None,
+        *,
+        reason: str | None = None,
+        counter: str | None = None,
+        retry_after_ms: int | None = None,
     ) -> AdmissionRejected:
-        self.counters[f"rejected_{code}"] += 1
-        diagnostics = self.diagnostics(estimate, reason=code)
-        event(logging.WARNING, "rejected", deployment=self.name, **diagnostics)
+        """Count, log and build one refusal."""
+        self.counters[counter or f"rejected_{code}"] += 1
+        diagnostics = self.diagnostics(estimate, reason=reason or code)
+        event(
+            logging.WARNING, "rejected", deployment=self.name, code=code, **diagnostics
+        )
         return AdmissionRejected(
-            status=status, code=code, message=message, diagnostics=diagnostics
+            status=status,
+            code=code,
+            message=message,
+            diagnostics=diagnostics,
+            retry_after_ms=retry_after_ms,
         )
 
-    def diagnostics(self, estimate: Estimate, *, reason: str) -> dict[str, object]:
+    def diagnostics(
+        self, estimate: Estimate | None, *, reason: str
+    ) -> dict[str, object]:
         now = self.clock.now()
         return {
-            **estimate.describe(),
+            **(estimate.describe() if estimate is not None else {}),
             "configured_tpm": self.budget.configured_tpm,
             "effective_tpm": self.budget.effective_tpm(now),
             "effective_rpm": self.budget.effective_rpm(now),
             "context_tokens": self.settings.context_tokens,
             "reason": reason,
         }
+
+    # --- Counting bodies ------------------------------------------------------
+
+    def prepare(self, deadline: float) -> Preparation:
+        """Track a body being counted, so that its wait ends at ``deadline``."""
+        entry = Preparation(deadline, asyncio.get_running_loop().create_future())
+        self.preparations.append(entry)
+        self._pump()
+        return entry
+
+    def finish_preparation(self, entry: Preparation) -> None:
+        if entry in self.preparations:
+            self.preparations.remove(entry)
+
+    def occupancy(self) -> int:
+        """Requests holding a queue slot: waiting for capacity or for a worker."""
+        return len(self.waiters) + sum(p.waiting for p in self.preparations)
+
+    def queue_full(self, estimate: Estimate | None, cost: float) -> AdmissionRejected:
+        return self._rejection(
+            429,
+            "queue_full",
+            f"The admission queue for {self.name} is full.",
+            estimate,
+            retry_after_ms=self._retry_after_ms(cost, self._forecast(self.clock.now())),
+        )
 
     # --- Waiting --------------------------------------------------------------
 
@@ -377,27 +493,29 @@ class Deployment:
         *,
         flow: str,
         arrival: int,
-        deadline: float,
+        deadline: float | None,
         call_id: str | None,
         since: float | None = None,
     ) -> Reservation:
         """Wait until ``cost`` fits, then return the reservation that holds it.
 
-        ``since`` is when the request first asked to start, if earlier: a
-        retried request keeps the priority it had earned by waiting.
+        ``deadline`` None admits the request now or refuses it. ``since`` is
+        when the request first asked to start, if earlier: a retried request
+        keeps the priority it had earned by waiting.
         """
         now = self.clock.now()
         self.controller.expire_leases(now)
+        deadline = now if deadline is None else deadline
 
         if self.budget.not_before > deadline:
-            delay = math.ceil((self.budget.not_before - now) * 1000)
-            self.counters["rejected_cooldown_exceeds_wait"] += 1
-            raise AdmissionRejected(
-                status=429,
-                code="deployment_cooling_down",
-                message=f"{self.name} is cooling down after an Azure 429.",
-                diagnostics=self.diagnostics(estimate, reason="cooldown"),
-                retry_after_ms=delay,
+            raise self._rejection(
+                429,
+                "deployment_cooling_down",
+                f"{self.name} is cooling down after an Azure 429.",
+                estimate,
+                reason="cooldown",
+                counter="rejected_cooldown_exceeds_wait",
+                retry_after_ms=self._retry_after_ms(cost, self._forecast(now)),
             )
 
         waiter = _Waiter(
@@ -412,19 +530,12 @@ class Deployment:
             since=now if since is None else min(since, now),
         )
         self.waiters.append(waiter)
-        self._pump()
+        self._pump(now)
 
         if not waiter.future.done():
-            if len(self.waiters) > self.settings.max_queue:
+            if self.occupancy() > self.settings.max_queue:
                 self._remove(waiter)
-                self.counters["rejected_queue_full"] += 1
-                raise AdmissionRejected(
-                    status=429,
-                    code="queue_full",
-                    message=f"The admission queue for {self.name} is full.",
-                    diagnostics=self.diagnostics(estimate, reason="queue_full"),
-                    retry_after_ms=self._retry_after_ms(cost, now),
-                )
+                raise self.queue_full(estimate, cost)
             waiter.queued = True
             self.counters["queued"] += 1
             event(
@@ -437,10 +548,17 @@ class Deployment:
             )
 
         try:
-            return await waiter.future
+            reservation = await waiter.future
         except BaseException as error:
             self._abandon(waiter, cancelled=isinstance(error, asyncio.CancelledError))
             raise
+
+        # The event loop may have been busy between the grant and this moment.
+        resumed = self.clock.now()
+        if waiter.queued and resumed > deadline:
+            self.release_unsent(reservation)
+            raise self._timeout(estimate, "queue", self._forecast(resumed), cost)
+        return reservation
 
     def _abandon(self, waiter: _Waiter, *, cancelled: bool) -> None:
         """Clean up after a waiter that will not dispatch."""
@@ -462,21 +580,51 @@ class Deployment:
         if self._head is waiter:
             self._head = None
 
-    def _retry_after_ms(self, cost: int, now: float) -> int:
+    def _timeout(
+        self, estimate: Estimate | None, reason: str, forecast: Forecast, cost: float
+    ) -> AdmissionRejected:
+        """The refusal of a request whose wait has ended."""
+        return self._rejection(
+            429,
+            "queue_timeout",
+            f"{self.name} had no capacity for this request within "
+            f"{self.settings.max_wait_seconds:g} seconds.",
+            estimate,
+            reason=reason,
+            counter="expired_in_queue",
+            retry_after_ms=self._retry_after_ms(cost, forecast),
+        )
+
+    def _retry_after_ms(self, cost: float, forecast: Forecast) -> int:
         """How long a refused client should wait before trying again.
 
-        At least until the request alone would fit, and, with requests still
-        queued ahead, until the deployment's TPM could have served them all.
+        At least until the request alone would fit, whatever holds it back:
+        tokens, requests, a cooldown or Azure's reset. With requests queued
+        ahead, also until those could have been served, but not beyond the last
+        of their deadlines, because by then every one of them has left.
         """
-        at = self.budget.next_fit_time(cost, now)
+        now = forecast.now
+        at = forecast.next_fit(cost)
         if not math.isfinite(at):
             at = now + self.settings.max_wait_seconds
 
-        tpm = self.budget.effective_tpm(now)
-        queued = sum(w.cost for w in self.waiters)
-        if tpm and queued:
-            at = max(at, now + (queued + cost) / tpm * 60)
+        ahead = [w for w in self.waiters if w.deadline > now]
+        if ahead:
+            tokens = cost + sum(w.cost for w in ahead)
+            served = self._drained(tokens, len(ahead) + 1, forecast)
+            at = max(at, min(served, max(w.deadline for w in ahead)))
         return max(1000, math.ceil((at - now) * 1000))
+
+    def _drained(self, tokens: float, requests: int, forecast: Forecast) -> float:
+        """When the deployment could have admitted this much work, at best."""
+        now = forecast.now
+        tpm, rpm = self.budget.effective_tpm(now), self.budget.effective_rpm(now)
+        token_minutes = 0 if not tpm else max(0, math.ceil(tokens / tpm) - 1)
+        request_minutes = 0 if not rpm else max(0, math.ceil(requests / rpm) - 1)
+
+        # Full windows follow one another; the first starts once it is free.
+        first = forecast.next_fit(tpm if tpm and token_minutes else tokens)
+        return first + max(token_minutes, request_minutes) * self.budget.minute
 
     # --- Counters -------------------------------------------------------------
 
@@ -500,49 +648,64 @@ class Deployment:
 
     # --- Scheduling -----------------------------------------------------------
 
-    def _pump(self) -> None:
+    def _forecast(self, now: float) -> Forecast:
+        likely = self.controller.estimator.likely_output(
+            self.name, self.settings.estimator()
+        )
+        return self.budget.forecast(now, likely)
+
+    def _pump(self, now: float | None = None) -> None:
         """Admit every waiter that may start now, then arm the timer.
 
-        Granting comes before expiry, so that a request whose wait ends now
-        still starts if it fits now, and a zero wait admits what fits. When a
-        waiter expires, the others are considered again: the expired one may
-        have been the head that held them back.
+        Waiters whose wait is already over leave first: the timer, or the event
+        loop, may be late, and they must not be sent. A request whose wait ends
+        at this very moment still starts if it fits. When one of those leaves
+        instead, the others are considered again, because it may have been the
+        head that held them back.
+
+        The whole pass runs without yielding, on one forecast of the budget.
         """
-        now = self.clock.now()
+        now = self.clock.now() if now is None else now
         self.budget.prune(now)
+        self._expire_preparations(now)
 
-        while True:
-            self._grant_ready(now)
-            if not self._expire(now):
-                break
+        # A waiter whose task was cancelled has a cancelled future.
+        for stale in [w for w in self.waiters if w.future.done()]:
+            self._remove(stale)
 
-        self._arm_timer(now)
+        forecast = None
+        if self.waiters:
+            forecast = self._forecast(now)
+            expired = self._take([w for w in self.waiters if w.deadline < now])
+            while True:
+                self._grant_ready(forecast)
+                due = self._take([w for w in self.waiters if w.deadline <= now])
+                if not due:
+                    break
+                expired += due
+            for waiter in expired:
+                self._refuse_expired(waiter, forecast)
 
-    def _grant_ready(self, now: float) -> None:
+        self._arm_timer(now, forecast)
+
+    def _take(self, waiters: list[_Waiter]) -> list[_Waiter]:
+        for waiter in waiters:
+            self._remove(waiter)
+        return waiters
+
+    def _grant_ready(self, forecast: Forecast) -> None:
         """Grant the head while it fits, and backfill around it when it does not."""
-        while self.waiters:
-            # A waiter whose task was cancelled has a cancelled future.
-            for stale in [w for w in self.waiters if w.future.done()]:
-                self._remove(stale)
-            if not self.waiters:
+        line = _Line(self.waiters, forecast.flows, self._aging_rate(forecast.now))
+
+        while (head := self._head or line.next()) is not None:
+            if forecast.blocker(head.cost) is not None:
+                if self._head is not head:
+                    self._head = head
+                    self._head_passed = 0.0
+                self._head_at = forecast.next_fit(head.cost)
+                self._backfill(head, line, forecast)
                 return
-
-            usage = self.budget.flow_tokens(now)
-            rate = self._aging_rate(now)
-            head = self._head or min(
-                self.waiters, key=lambda w: _fairness(w, usage, rate)
-            )
-
-            if self.budget.blocker(head.cost, now) is None:
-                self._grant(head, now)
-                continue
-
-            self._head = head
-            self._head_at = self.budget.next_fit_time(head.cost, now)
-            if (other := self._backfill(head, usage, now)) is not None:
-                self._grant(other, now)
-                continue
-            return
+            self._grant(head, forecast)
 
     def _aging_rate(self, now: float) -> float | None:
         """Tokens of priority a waiter earns per second: a second of the TPM.
@@ -553,61 +716,70 @@ class Deployment:
         tpm = self.budget.effective_tpm(now)
         return None if tpm is None else tpm / 60
 
-    def _backfill(
-        self, head: _Waiter, usage: Mapping[str, float], now: float
-    ) -> _Waiter | None:
-        """Find a waiter that can start now without delaying the head.
+    def _backfill(self, head: _Waiter, line: "_Line", forecast: Forecast) -> None:
+        """Start the waiters that can go now without delaying the head.
 
-        The windows are measured once at ``now`` and once at the head's start,
-        so each candidate costs a few comparisons rather than a pass over the
-        charge log.
+        One walk over the line is enough. Grants only use capacity up, so a
+        waiter refused once in this pass would be refused again.
         """
-        others = sorted(
-            (w for w in self.waiters if w is not head),
-            key=lambda w: _fairness(w, usage, self._aging_rate(now)),
-        )
-        if not others:
-            return None
+        others = [w.cost for w in self.waiters if w is not head]
+        # Fitting is monotone in cost: if the cheapest cannot start, none can.
+        if not others or forecast.blocker(min(others)) is not None:
+            return
 
-        # Fitting is monotone in cost: if the cheapest waiter cannot start, none can.
-        if self.budget.blocker(min(w.cost for w in others), now) is not None:
-            return None
-
-        windows_now = self.budget.usage(now)
-        # The head's start is checked at two moments. Its pessimistic start
-        # counts every reservation in full. Running requests usually settle
-        # far below theirs, though, whose output part is a high percentile, so
-        # the head is likely to start sooner: when they settle at their input
-        # plus a typical output. A waiter may go first only if the head still
-        # fits beside it at both moments.
-        checks: list[tuple[float, Usage]] = []
-        head_at = self._head_at
-        # A head that misses its deadline even if running requests produce no
-        # output at all will expire; holding capacity back for it wastes it.
-        if (
-            math.isfinite(head_at)
-            and self.budget.earliest_possible_fit(head.cost, now) <= head.deadline
-        ):
-            checks.append((head_at, self.budget.usage(head_at)))
-            typical = self.controller.estimator.typical_output(
-                self.name, self.settings.estimator()
-            )
-            likely = self.budget.earliest_possible_fit(head.cost, now, typical)
-            if likely < head_at:
-                checks.append((likely, self.budget.optimistic_usage(likely, typical)))
-
-        for waiter in others:
-            if self.budget.blocker(waiter.cost, now, usage=windows_now) is not None:
+        protected = self._protection(head, forecast)
+        while (waiter := line.next()) is not None:
+            if waiter is head or forecast.blocker(waiter.cost) is not None:
                 continue
-            hypothetical = Charge(0, now, waiter.cost, True, waiter.flow)
-            if all(
-                self.budget.blocker(head.cost, at, hypothetical, usage=windows) is None
-                for at, windows in checks
-            ):
-                return waiter
-        return None
+            if protected is None or protected(waiter.cost):
+                self._grant(waiter, forecast)
+                self._head_passed += waiter.cost
 
-    def _grant(self, waiter: _Waiter, now: float) -> None:
+    def _protection(
+        self, head: _Waiter, forecast: Forecast
+    ) -> Callable[[float], bool] | None:
+        """A test whether another cost may start now without delaying ``head``.
+
+        Running requests settle at an unknown moment with an unknown output.
+        Usage only falls until the next grant, so the head starts by a given
+        time exactly if it fits at that time. Two starts are therefore
+        guaranteed, with every window counted: the one if the running requests
+        produce their likely output, and the one if they use their whole
+        reservation.
+
+        They may also produce less, and the head then starts sooner, as early
+        as the moment it would fit if they produced nothing. That whole range
+        is covered by ``Forecast.delay_risk``, for a start at that moment and
+        for one by the head's deadline, after which it would be refused.
+
+        None means that the head needs no protection: it cannot start before
+        its deadline even at best, so holding capacity for it would waste it.
+        """
+        soonest = forecast.next_fit(head.cost, assume="least")
+        if soonest > head.deadline:
+            return None
+
+        starts: list[tuple[float, Assumption]] = [
+            (head.deadline, "least"),
+            (forecast.next_fit(head.cost, assume="likely"), "likely"),
+            (self._head_at, "reserved"),
+        ]
+        starts = [(at, assume) for at, assume in starts if at <= head.deadline]
+
+        def harmless(cost: float) -> bool:
+            return all(
+                forecast.blocker(head.cost, at, assume=assume, beside=cost) is None
+                for at, assume in starts
+            ) and all(
+                forecast.delay_risk(head.cost, at, cost, self._head_passed)
+                <= MAXIMUM_DELAY_RISK
+                for at in (soonest, head.deadline)
+            )
+
+        return harmless
+
+    def _grant(self, waiter: _Waiter, forecast: Forecast) -> None:
+        now = forecast.now
         self._remove(waiter)
 
         # Azure counts the input on arrival and the output as it is generated.
@@ -618,6 +790,7 @@ class Deployment:
         charge = self.budget.charge(
             waiter.cost, now, waiter.flow, input_tokens=input_part
         )
+        forecast.add(charge)
         waited = now - waiter.enqueued_at if waiter.queued else 0.0
         reservation = Reservation(
             deployment=self,
@@ -645,50 +818,43 @@ class Deployment:
         )
         waiter.future.set_result(reservation)
 
-    def _expire(self, now: float) -> int:
-        """Refuse the waiters whose wait has ended; returns how many."""
-        expired = [w for w in self.waiters if w.deadline <= now]
-        for waiter in expired:
-            self._remove(waiter)
-            if waiter.future.done():
-                continue
+    def _refuse_expired(self, waiter: _Waiter, forecast: Forecast) -> None:
+        reason = forecast.blocker(waiter.cost) or "queue"
+        if reason == "tpm" and self.budget.tpm_reduction is not None:
+            reason = "tpm_temporarily_reduced"
+        waiter.future.set_exception(
+            self._timeout(waiter.estimate, reason, forecast, waiter.cost)
+        )
 
-            self.counters["expired_in_queue"] += 1
-            reason = self.budget.blocker(waiter.cost, now) or "queue"
-            if reason == "tpm" and self.budget.tpm_reduction is not None:
-                reason = "tpm_temporarily_reduced"
-            diagnostics = self.diagnostics(waiter.estimate, reason=reason)
-            event(
-                logging.WARNING, "expired_in_queue", deployment=self.name, **diagnostics
-            )
-            waiter.future.set_exception(
-                AdmissionRejected(
-                    status=429,
-                    code="queue_timeout",
-                    message=(
-                        f"{self.name} had no capacity for this request within "
-                        f"{self.settings.max_wait_seconds:g} seconds."
-                    ),
-                    diagnostics=diagnostics,
-                    retry_after_ms=self._retry_after_ms(waiter.cost, now),
-                )
-            )
-        return len(expired)
+    def _expire_preparations(self, now: float) -> None:
+        """Refuse the requests whose body was not counted in time."""
+        for entry in [p for p in self.preparations if p.deadline <= now]:
+            self.preparations.remove(entry)
+            if not entry.future.done():
+                rejected = self._timeout(None, "token_count", self._forecast(now), 0)
+                entry.future.set_exception(rejected)
 
-    def _arm_timer(self, now: float) -> None:
+    def _arm_timer(self, now: float, forecast: Forecast | None) -> None:
         """Sleep until the next deadline or the next time a waiter may fit.
 
         A single task per deployment does this, so waiting never polls.
         """
         times = [w.deadline for w in self.waiters]
-        if self._head is not None:
-            times.append(self._head_at)
+        times += [p.deadline for p in self.preparations]
 
-        # Fitting is monotone in cost, so no other waiter can start before the
-        # cheapest one; one calculation covers them all.
-        others = [w.cost for w in self.waiters if w is not self._head]
-        if others:
-            times.append(self.budget.next_fit_time(min(others), now))
+        head = self._head
+        if forecast is not None and head is not None:
+            times.append(self._head_at)
+            # Fitting is monotone in cost, so no other waiter can start before
+            # the cheapest one; one calculation covers them all. It starts when
+            # it fits, or, if it was held back to protect the head, once both
+            # would fit whatever the running requests are likely to produce.
+            others = [w.cost for w in self.waiters if w is not head]
+            if others:
+                cheapest = min(others)
+                both = head.cost + cheapest
+                times.append(forecast.next_fit(cheapest))
+                times.append(forecast.next_fit(both, assume="likely", requests=2))
 
         wake = min((t for t in times if t > now), default=math.inf)
         if not math.isfinite(wake):
@@ -722,11 +888,13 @@ class Deployment:
         reasoning_tokens: int = 0,
         *,
         from_azure: bool = True,
+        headers: RateLimitHeaders | None = None,
     ) -> None:
         """Replace the reservation with the reported usage.
 
         ``from_azure`` is false when LiteLLM counted the tokens itself; the
         charge still follows that count, but the estimator does not learn.
+        ``headers`` are those of the same response, if not yet observed.
         """
         if reservation.state == "settled":
             return
@@ -736,7 +904,7 @@ class Deployment:
         # is generated, so the output leaves the window a minute after the
         # response, not after the admission.
         reservation.charge.tokens = input_tokens
-        reservation.charge.reported = True
+        reservation.charge.reported = from_azure
         if output_tokens > 0:
             output = self.budget.charge(
                 output_tokens, now, reservation.flow, request=False
@@ -765,13 +933,17 @@ class Deployment:
             actual_output=output_tokens,
             input_error=None if error is None else round(error, 3),
         )
-        self._finish(reservation)
+        self._finish(reservation, headers)
 
-    def settle_rejected(self, reservation: Reservation) -> None:
+    def settle_rejected(
+        self, reservation: Reservation, headers: RateLimitHeaders | None = None
+    ) -> None:
         """Azure refused the request: its tokens return, its request slot does not."""
+        if reservation.state == "settled":
+            return
         reservation.charge.tokens = 0
         reservation.charge.reported = True
-        self._finish(reservation)
+        self._finish(reservation, headers)
 
     def settle_failed(
         self, reservation: Reservation, *, azure_may_be_working: bool
@@ -784,19 +956,25 @@ class Deployment:
         that never reached Azure is charged too, because it cannot be told
         apart reliably; that only overstates usage for one window.
         """
+        if reservation.state == "settled":
+            return
         charge = reservation.charge
         if not azure_may_be_working:
             charge.tokens = min(charge.tokens, reservation.estimate.input_reserved)
         self.counters["settled_failed"] += 1
         self._finish(reservation)
 
-    def settle_without_usage(self, reservation: Reservation) -> None:
-        """No usage will arrive, because a stream failed or ended without it.
+    def settle_without_usage(
+        self, reservation: Reservation, headers: RateLimitHeaders | None = None
+    ) -> None:
+        """No usage will arrive: a stream failed, or a response did not report it.
 
         The charge stays as reserved, which is the conservative assumption.
         """
+        if reservation.state == "settled":
+            return
         self.counters["settled_without_usage"] += 1
-        self._finish(reservation)
+        self._finish(reservation, headers)
 
     def settle_interrupted(
         self, reservation: Reservation, reported: tuple[int, int] | None
@@ -829,22 +1007,43 @@ class Deployment:
 
     def release_unsent(self, reservation: Reservation) -> None:
         """Refund a reservation whose request never reached Azure."""
+        if reservation.state == "settled":
+            return
         self.budget.remove(reservation.charge)
         self._finish(reservation)
 
-    def _finish(self, reservation: Reservation) -> None:
+    def _finish(
+        self, reservation: Reservation, headers: RateLimitHeaders | None = None
+    ) -> None:
+        """End a reservation and wake the queue, once.
+
+        The response's headers are applied in between. They are compared with
+        what Azure counted, so they need the settled charge; and what they
+        reveal must be known before the freed capacity is given away.
+        """
         reservation.state = "settled"
         reservation.charge.settled = True
         self.controller.unregister(reservation)
+        if headers is not None:
+            self._apply(headers, reservation)
         self._pump()
 
     # --- Azure feedback -------------------------------------------------------
 
     def observe(self, headers: RateLimitHeaders, reservation: Reservation) -> None:
-        """Apply the rate-limit headers Azure returned for ``reservation``."""
+        """Apply the headers of a response that is still running."""
+        self._apply(headers, reservation)
+        self._pump()
+
+    def _apply(self, headers: RateLimitHeaders, reservation: Reservation) -> None:
         now = self.clock.now()
         charge = reservation.charge
+        base_tpm = self.budget.base_tpm
         result = self.budget.observe(headers, charge.seq, now, sent_at=charge.time)
+
+        if self.budget.base_tpm != base_tpm:
+            for waiter in self.waiters:
+                waiter.cost = self.reservation_cost(waiter.estimate)
 
         if result.stale:
             self.counters["stale_observations"] += 1
@@ -862,7 +1061,6 @@ class Deployment:
         if result.reduction_cleared:
             self.counters["reductions_cleared"] += 1
             event(logging.WARNING, "azure_limit_restored", deployment=self.name)
-        self._pump()
 
     def cooldown(self, delay_ms: int) -> None:
         self.budget.cooldown(self.clock.now() + delay_ms / 1000)
@@ -880,6 +1078,7 @@ class Deployment:
             **self.budget.snapshot(now),
             "queue": {
                 "depth": len(self.waiters),
+                "counting": len(self.preparations),
                 "limit": self.settings.max_queue,
                 "flows": len({w.flow for w in self.waiters}),
                 "head_cost": None if head is None else head.cost,
@@ -920,22 +1119,68 @@ class Deployment:
 def _fairness(
     waiter: _Waiter, usage: Mapping[str, float], rate: float | None
 ) -> tuple[float, int]:
-    """Serve the request whose flow would have used least, allowing for waiting.
+    """Serve the flow that would have used least, allowing for waiting.
 
     The key is the flow's usage in the last minute plus the request's cost,
     as in weighted fair queueing, less ``rate`` tokens for every second the
     request has waited. Every waiter ages at the same rate, so this orders
-    waiters as ``usage + cost + rate * since`` would: a virtual start tag. A
-    request that arrives more than ``(usage + cost) / rate`` seconds after
-    another ranks behind it, and with ``rate`` at a minute's share of the TPM
-    and both terms at most one TPM, that is at most about two minutes. Without
-    aging, a large request could wait forever behind a steady stream of small
-    ones whose usage keeps leaving the window. Ties go to the oldest.
+    waiters as ``usage + cost + rate * since`` would: a virtual start tag. With
+    ``rate`` at a minute's share of the TPM and both terms at most one TPM, a
+    request that arrives more than about two minutes after another ranks behind
+    it. Without aging, a large request could wait forever behind a steady
+    stream of small ones whose usage keeps leaving the window. Aging bounds
+    which later arrivals can overtake a request, not how long it waits: that
+    also depends on the work already queued ahead. Ties go to the oldest.
     """
     if rate is None:
         return waiter.since, waiter.arrival
     key = usage.get(waiter.flow, 0.0) + waiter.cost + rate * waiter.since
     return key, waiter.arrival
+
+
+class _Line:
+    """The waiters in the order the scheduler considers them.
+
+    Flows compete by ``_fairness``, but within a flow requests keep their order
+    of arrival, whatever they cost: only a flow's oldest waiter competes, and
+    the next one takes its place. ``usage`` grows as the pass grants requests,
+    which can only move a flow back, so a key is checked again when it is drawn.
+    """
+
+    def __init__(
+        self, waiters: Iterable[_Waiter], usage: Mapping[str, float], rate: float | None
+    ) -> None:
+        self._usage = usage
+        self._rate = rate
+        self._flows: dict[str, deque[_Waiter]] = {}
+        for waiter in sorted(waiters, key=lambda w: (w.since, w.arrival)):
+            self._flows.setdefault(waiter.flow, deque()).append(waiter)
+
+        self._heap = [
+            (_fairness(queue[0], usage, rate), flow)
+            for flow, queue in self._flows.items()
+        ]
+        heapq.heapify(self._heap)
+
+    def next(self) -> _Waiter | None:
+        """Draw the next waiter that has not been granted already."""
+        while self._heap:
+            key, flow = self._heap[0]
+            queue = self._flows[flow]
+            current = _fairness(queue[0], self._usage, self._rate)
+            if current > key:
+                heapq.heapreplace(self._heap, (current, flow))
+                continue
+
+            waiter = queue.popleft()
+            if queue:
+                key = _fairness(queue[0], self._usage, self._rate)
+                heapq.heapreplace(self._heap, (key, flow))
+            else:
+                heapq.heappop(self._heap)
+            if not waiter.future.done():
+                return waiter
+        return None
 
 
 # --- The process-wide controller ----------------------------------------------
@@ -948,7 +1193,8 @@ class AdmissionController:
     clock: Clock = field(default_factory=SystemClock)
     estimator: TokenEstimator = field(default_factory=TokenEstimator)
     deployments: dict[str, Deployment] = field(default_factory=dict)
-    reservations: dict[int, Reservation] = field(default_factory=dict)
+    # By token, which is unique to one attempt.
+    reservations: dict[str, Reservation] = field(default_factory=dict)
     by_call_id: dict[str, Reservation] = field(default_factory=dict)
     _arrivals: int = 0
     _leases_checked: float = -math.inf
@@ -975,15 +1221,36 @@ class AdmissionController:
         return self._arrivals
 
     def register(self, reservation: Reservation) -> None:
-        self.reservations[id(reservation)] = reservation
-        if reservation.call_id:
-            self.by_call_id[reservation.call_id] = reservation
+        self.reservations[reservation.token] = reservation
+        if not reservation.call_id:
+            return
+        holder = self.by_call_id.setdefault(reservation.call_id, reservation)
+        if holder is not reservation:
+            # The id no longer tells the two apart, for as long as either lives.
+            holder.call_id_shared = reservation.call_id_shared = True
+            reservation.deployment.count("shared_call_ids")
 
     def unregister(self, reservation: Reservation) -> None:
-        self.reservations.pop(id(reservation), None)
+        self.reservations.pop(reservation.token, None)
         call_id = reservation.call_id
         if call_id and self.by_call_id.get(call_id) is reservation:
             del self.by_call_id[call_id]
+
+    def find(self, token: object, call_id: object) -> Reservation | None:
+        """The live reservation a LiteLLM callback belongs to, if certain.
+
+        A callback that carries a token belongs to that attempt and to no
+        other. The call id is only used for an attempt that could not be
+        tagged, and only while no other live request has used the same id.
+        """
+        if isinstance(token, str):
+            return self.reservations.get(token)
+        if not isinstance(call_id, str):
+            return None
+        reservation = self.by_call_id.get(call_id)
+        if reservation is None or reservation.tagged or reservation.call_id_shared:
+            return None
+        return reservation
 
     def reservations_for(self, deployment: Deployment) -> list[Reservation]:
         return [r for r in self.reservations.values() if r.deployment is deployment]

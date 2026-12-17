@@ -122,10 +122,20 @@ class SimulationTestCase(unittest.TestCase):
             await clock.advance(STEP)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        for result in await asyncio.gather(*tasks, return_exceptions=True):
+            # A session that stopped early would make the load look lighter.
+            if not isinstance(result, asyncio.CancelledError):
+                raise AssertionError(f"A simulated task ended: {result!r}")
 
 
 class AdmissionSimulationTests(SimulationTestCase):
+    def test_a_failing_session_fails_the_simulation(self):
+        async def broken() -> None:
+            raise ValueError("unexpected")
+
+        with self.assertRaisesRegex(AssertionError, "unexpected"):
+            asyncio.run(self.drive(FakeClock(), [broken()]))
+
     def test_saturated_sessions_avoid_429s_and_keep_throughput(self):
         asyncio.run(self.saturated_sessions())
 

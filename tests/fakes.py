@@ -1,6 +1,7 @@
 """A controllable clock for the admission tests."""
 
 import asyncio
+from collections.abc import Callable
 import heapq
 import itertools
 
@@ -67,3 +68,10 @@ async def settle(rounds: int = 25) -> None:
     """Let every runnable task run until it blocks again."""
     for _ in range(rounds):
         await asyncio.sleep(0)
+
+
+async def until(condition: Callable[[], object], seconds: float = 10.0) -> None:
+    """Wait in real time for something a real thread or socket has to do."""
+    async with asyncio.timeout(seconds):
+        while not condition():
+            await asyncio.sleep(0.002)

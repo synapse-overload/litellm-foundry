@@ -8,12 +8,12 @@ import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING or __package__:
-    from .foundry_admission import settings_for
+    from .foundry_admission import deployment_overrides, settings_for
     from .private_files import _reject_links, atomic_write
     from .upstream_credentials import responses_endpoint
 else:
     # Run directly from the scripts directory, without the package.
-    from foundry_admission import settings_for
+    from foundry_admission import deployment_overrides, settings_for
     from private_files import _reject_links, atomic_write
     from upstream_credentials import responses_endpoint
 
@@ -70,15 +70,13 @@ def _check_admission(admission: Any) -> None:
     if not isinstance(admission, dict):
         raise ValueError("foundry_admission must be a map of settings.")
 
-    overrides = admission.get("deployments") or {}
-    if not isinstance(overrides, dict) or not all(
-        isinstance(name, str) and MODEL_NAME.fullmatch(name) for name in overrides
-    ):
-        raise ValueError("foundry_admission.deployments must map deployment names.")
-
     # Checking the defaults and each override validates every value.
     settings_for(admission, "")
-    for name in overrides:
+    for name in deployment_overrides(admission):
+        if not MODEL_NAME.fullmatch(name):
+            raise ValueError(
+                f"foundry_admission.deployments: {name!r} is not a deployment name."
+            )
         settings_for(admission, name)
 
 

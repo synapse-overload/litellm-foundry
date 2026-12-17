@@ -8,14 +8,21 @@ to LiteLLM's objects and callbacks.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from dataclasses import replace
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    MutableMapping,
+)
+from dataclasses import dataclass, replace
+from functools import partial
 import logging
 import math
 import random
 from typing import TYPE_CHECKING, Any
 
-from fastapi import HTTPException
 from litellm import RateLimitError
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
@@ -23,6 +30,8 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_par
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
 )
+from litellm.proxy._types import ProxyException
+from litellm.proxy.common_utils.openai_error_payload import openai_error_type_for_status
 from litellm.types.router import RouterRateLimitError
 
 from scripts.foundry_admission import (
@@ -33,11 +42,14 @@ from scripts.foundry_admission import (
     Deployment,
     Reservation,
     SystemClock,
+    UsageOrigin,
     event,
     flow_key,
 )
+from scripts.foundry_counting import COUNTING_WORKERS, CountingPool
 from scripts.foundry_estimate import (
     BodyMeasure,
+    BodyTooLarge,
     TokenCounter,
     TokenEstimator,
     measure_body,
@@ -46,6 +58,7 @@ from scripts.foundry_estimate import (
 )
 from scripts.foundry_ratelimit import (
     RETRY_HEADER_NAMES,
+    RateLimitHeaders,
     ThrottleKind,
     backoff_delay_ms,
     classify_throttle,
@@ -67,23 +80,48 @@ MAXIMUM_JITTER_MS = 1000
 # pseudo method. The policy no longer enables it, but it can be re-enabled.
 _LOCAL_LIMITER_METHOD = "MODEL_RATE_LIMIT_CHECK"
 
+# Where LiteLLM's callbacks find the attempt they belong to. LiteLLM passes a
+# request's ``model_call_details`` to them, and never sends it to the provider.
+TOKEN_KEY = "foundry_admission_token"
 
-class AdmissionError(HTTPException):
-    """A refusal this proxy sends without calling Azure."""
+# When a refused retry could start, kept on the Azure error the client gets.
+_LOCAL_DELAY = "foundry_retry_after_ms"
+
+
+class AdmissionError(ProxyException):
+    """A refusal this proxy sends without calling Azure.
+
+    It is LiteLLM's own proxy error, because that is the only kind whose body
+    can carry a ``code`` other than the HTTP status. OpenAI-compatible clients
+    read the reason there, such as ``context_length_exceeded``.
+    """
 
     def __init__(self, rejected: AdmissionRejected) -> None:
+        details = rejected.body()["error"]
+        assert isinstance(details, dict)
         super().__init__(
-            rejected.status,
-            detail=rejected.body()["error"],
-            headers=rejected.headers() or None,
+            message=rejected.message,
+            type=openai_error_type_for_status(rejected.status),
+            param=None,
+            code=rejected.status,
+            openai_code=rejected.code,
+            headers=rejected.headers(),
+            provider_specific_fields=details,
         )
+        self.status_code = rejected.status
+        # LiteLLM reads this when it has to report the error inside a stream.
+        self.detail = details
         self.rejected = rejected
 
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), "code": self.rejected.code}
 
-# Bodies with more text than this are tokenized in a worker thread, which
-# tiktoken allows because it releases the GIL; smaller ones, at about 10 MB/s,
-# take under 7 ms on the event loop.
-OFFLOAD_TEXT_BYTES = 64 * 1024
+
+# Bodies with more material than this are measured in a worker thread, which
+# tiktoken allows because it releases the GIL; smaller ones take a few
+# milliseconds on the event loop. The limit covers everything that is walked or
+# tokenized: text, schemas, reasoning and the number of elements.
+OFFLOAD_BYTES = 32 * 1024
 
 
 def load_o200k() -> TokenCounter | None:
@@ -116,7 +154,8 @@ class FoundryBackoff(CustomLogger):
         uniform: Callable[[], float] = random.random,
         jitter_ms: Callable[[], int] = lambda: random.randint(0, MAXIMUM_JITTER_MS),
         tokenizer: Callable[[], TokenCounter | None] = load_o200k,
-        offload_text_bytes: float = OFFLOAD_TEXT_BYTES,
+        offload_text_bytes: float = OFFLOAD_BYTES,
+        counting_workers: int = COUNTING_WORKERS,
     ) -> None:
         super().__init__()
         self.controller = AdmissionController(
@@ -127,6 +166,7 @@ class FoundryBackoff(CustomLogger):
         self.jitter_ms = jitter_ms
         self._load_tokenizer: Callable[[], TokenCounter | None] | None = tokenizer
         self.offload_text_bytes = offload_text_bytes
+        self.counting = CountingPool(counting_workers)
 
     def token_counter(self) -> TokenCounter | None:
         """Load the tokenizer once, on first use or at startup."""
@@ -135,14 +175,33 @@ class FoundryBackoff(CustomLogger):
             self._load_tokenizer = None
         return self.controller.estimator.counter
 
-    async def measure(self, body: Mapping[str, object]) -> BodyMeasure:
-        """Measure a body, tokenizing a large one in a worker thread."""
-        measure = measure_body(body)
+    async def measure(
+        self, body: Mapping[str, object], deployment: Deployment, deadline: float
+    ) -> BodyMeasure:
+        """Measure a body, a large one in a worker thread.
+
+        Raises ``AdmissionRejected`` when no worker finishes by ``deadline`` or
+        too many requests wait for one. With a zero wait limit there is no time
+        to wait for a worker, so a large body is estimated from its bytes.
+        """
         counter = self.token_counter()
-        if counter is not None and measure.text_bytes > self.offload_text_bytes:
-            await asyncio.to_thread(measure.count, counter)
-        else:
-            measure.count(counter)
+        try:
+            return measure_body(body, counter, limit=self.offload_text_bytes)
+        except BodyTooLarge:
+            pass
+
+        if deployment.settings.max_wait_seconds > 0:
+            work = partial(measure_body, body, counter)
+            try:
+                return await self.counting.measure(deployment, deadline, work)
+            except AdmissionRejected:
+                raise
+            except Exception as error:  # The estimate is not worth the request.
+                name = type(error).__name__
+                event(logging.ERROR, "count_failed", error=name)
+
+        measure = measure_body(body)
+        measure.count(None)
         return measure
 
     @property
@@ -187,45 +246,61 @@ class FoundryBackoff(CustomLogger):
         already be on its way to the client.
         """
         body: Mapping[str, object] = data or {}
+        details = _callback_details(body.get("litellm_logging_obj"))
+        _tag(details, "")  # Until a reservation exists, callbacks concern none.
+
         deployment = self.deployment_for(model, router)
         if deployment is None:
             event(logging.WARNING, "unadmitted", reason="no single route")
             return await dispatch()
 
-        estimate = self.controller.estimator.estimate(
-            model, body, deployment.settings.estimator(), await self.measure(body)
-        )
-        if estimate.continuation != "none":
-            # Shows whether clients chain requests with previous_response_id.
-            deployment.count(f"continuation_{estimate.continuation}")
+        # The wait starts now: measuring a large body is part of it.
+        started = self.clock.now()
+        arrival = self.controller.next_arrival()
+        wait = deployment.settings.max_wait_seconds
+        deadline = started + wait
         try:
-            cost = deployment.admission_cost(estimate)
+            measure = await self.measure(body, deployment, deadline)
+            estimate = self.controller.estimator.estimate(
+                model, body, deployment.settings.estimator(), measure
+            )
+            if estimate.continuation != "none":
+                # Shows whether clients chain requests with previous_response_id.
+                deployment.count(f"continuation_{estimate.continuation}")
+            deployment.check_size(estimate)
         except AdmissionRejected as rejected:
             raise AdmissionError(rejected) from None
 
-        started = self.clock.now()
-        deadline = started + deployment.settings.max_wait_seconds
-        arrival = self.controller.next_arrival()
+        flow = flow_key(body)
         call_id = body.get("litellm_call_id")
-        last_error: RateLimitError | RouterRateLimitError | None = None
+        errors: list[RateLimitError | RouterRateLimitError] = []
 
         while True:
             try:
                 reservation = await deployment.admit(
                     estimate,
-                    cost,
-                    flow=flow_key(body),
+                    # Azure's headers may have revealed or restored a limit.
+                    deployment.reservation_cost(estimate),
+                    flow=flow,
                     arrival=arrival,
-                    deadline=deadline,
+                    # A zero wait means "now or not at all" for the first
+                    # attempt, and no second one.
+                    deadline=None if wait == 0 and not errors else deadline,
                     call_id=call_id if isinstance(call_id, str) else None,
                     since=started,
                 )
             except AdmissionRejected as rejected:
-                # After an upstream 429, the client should see Azure's error.
-                if last_error is not None:
-                    raise last_error from None
-                raise AdmissionError(rejected) from None
+                if not errors:
+                    raise AdmissionError(rejected) from None
+                # After an upstream 429, the client should see Azure's error,
+                # with the time this proxy needs if that is longer.
+                setattr(errors[-1], _LOCAL_DELAY, rejected.retry_after_ms)
+                raise errors[-1] from None
 
+            if errors:
+                deployment.count("retries")
+            reservation.earlier_errors = tuple(errors)
+            reservation.tagged = _tag(details, reservation.token)
             reservation.state = "dispatched"
             try:
                 result = await dispatch()
@@ -233,7 +308,7 @@ class FoundryBackoff(CustomLogger):
                 if _is_final(error):
                     deployment.release_unsent(reservation)
                     raise
-                last_error = error
+                errors.append(error)
                 self._throttled(deployment, reservation, error)
                 continue
             except asyncio.CancelledError:
@@ -245,7 +320,15 @@ class FoundryBackoff(CustomLogger):
                 )
                 raise
 
-            self._dispatched(deployment, reservation, result)
+            try:
+                self._dispatched(deployment, reservation, result)
+            except Exception as error:
+                # Azure has answered. Whatever is wrong with the accounting, the
+                # client gets the response and the reservation is not lost.
+                name = type(error).__name__
+                event(logging.ERROR, "settlement_failed", error=name)
+                if not _is_stream(result):
+                    deployment.settle_without_usage(reservation)
             return result
 
     def _throttled(
@@ -260,7 +343,7 @@ class FoundryBackoff(CustomLogger):
         queue, which must not send other requests into the same throttle.
         """
         raw = _error_headers(error)
-        headers = parse_rate_limit_headers(raw, self.clock.wall())
+        headers = self._read_headers(raw)
         message = str(getattr(error, "message", "") or error)
         reached_azure = not _never_reached_azure(error)
 
@@ -285,14 +368,11 @@ class FoundryBackoff(CustomLogger):
         deployment.cooldown(delay)
         if reached_azure:
             # Azure counts rejected requests against RPM, not their tokens.
-            # Refund first, so the headers are compared with what Azure counted.
-            deployment.settle_rejected(reservation)
-            deployment.observe(headers, reservation)
+            deployment.settle_rejected(reservation, headers)
         else:
             deployment.release_unsent(reservation)
 
         deployment.count(f"upstream_429_{kind}")
-        deployment.count("retries")
         event(
             logging.WARNING,
             "upstream_429",
@@ -317,27 +397,40 @@ class FoundryBackoff(CustomLogger):
         wall = self.clock.wall()
         return math.ceil((60 - wall % 60) * 1000) + self.jitter_ms()
 
+    def _read_headers(self, raw: Mapping[str, str]) -> RateLimitHeaders:
+        """Parse upstream headers; nothing they contain may fail the request."""
+        try:
+            return parse_rate_limit_headers(raw, self.clock.wall())
+        except Exception as error:
+            name = type(error).__name__
+            event(logging.WARNING, "unreadable_headers", error=name)
+            return RateLimitHeaders()
+
     def _dispatched(
         self, deployment: Deployment, reservation: Reservation, result: object
     ) -> None:
-        """Read Azure's headers and, for a complete response, its usage.
+        """Read Azure's headers and, for a complete response, its usage."""
+        streaming = _is_stream(result)
+        if streaming:
+            # The success or failure callback settles it.
+            reservation.state = "streaming"
+            own_details = _callback_details(getattr(result, "logging_obj", None))
+            reservation.tagged |= _tag(own_details, reservation.token)
+            reservation.usage_origin = _usage_origin(result)
 
-        A complete response is settled before its headers are applied, so that
-        they are compared with Azure's reported usage rather than the
-        reservation.
-        """
-        hidden = get_hidden_params_dict(result)
-        headers = parse_rate_limit_headers(
-            provider_headers(hidden.get("additional_headers")), self.clock.wall()
-        )
         deployment.reset_backoff()
+        headers = self._read_headers(upstream_headers(result))
+        if streaming:
+            deployment.observe(headers, reservation)
+            return
 
         usage_source = getattr(result, "usage", None)
         usage = usage_tokens(usage_source)
-        if usage is None:
-            # A stream: the success or failure callback settles it.
-            reservation.state = "streaming"
-            deployment.observe(headers, reservation)
+        is_chat = str(getattr(result, "object", "")).startswith("chat.completion")
+        if usage is None or (is_chat and usage == NO_USAGE):
+            # Azure may have left usage out, or may still be generating a
+            # background response. Either way nothing says what it used.
+            deployment.settle_without_usage(reservation, headers)
             return
 
         response_id = getattr(result, "id", None)
@@ -346,8 +439,8 @@ class FoundryBackoff(CustomLogger):
             *usage,
             response_id=response_id if isinstance(response_id, str) else None,
             reasoning_tokens=reasoning_tokens(usage_source),
+            headers=headers,
         )
-        deployment.observe(headers, reservation)
 
     # --- LiteLLM callbacks ----------------------------------------------------
 
@@ -369,7 +462,11 @@ class FoundryBackoff(CustomLogger):
         if _client_disconnected(kwargs):
             deployment.settle_interrupted(reservation, usage)
             return
-        if usage is None:
+        if reservation.usage_origin is not None:
+            origin = reservation.usage_origin()
+        else:
+            origin = "litellm" if _usage_counted_by_litellm(kwargs) else "azure"
+        if usage is None or usage == NO_USAGE or origin == "missing":
             deployment.settle_without_usage(reservation)
             return
 
@@ -383,7 +480,7 @@ class FoundryBackoff(CustomLogger):
             *usage,
             response_id=response_id if isinstance(response_id, str) else None,
             reasoning_tokens=reasoning_tokens(usage_source),
-            from_azure=not _usage_counted_by_litellm(kwargs),
+            from_azure=origin == "azure",
         )
 
     async def async_log_failure_event(
@@ -391,16 +488,20 @@ class FoundryBackoff(CustomLogger):
     ) -> None:
         """A stream that failed after it started keeps its whole charge."""
         reservation = self._awaiting_usage(kwargs)
-        if reservation is not None:
-            reservation.deployment.count("stream_failed")
-            reservation.deployment.settle_without_usage(reservation)
+        if reservation is None:
+            return
+        if any(kwargs.get("exception") is e for e in reservation.earlier_errors):
+            return  # A late report of a 429 that was handled before this attempt.
+        reservation.deployment.count("stream_failed")
+        reservation.deployment.settle_without_usage(reservation)
 
     def _awaiting_usage(self, kwargs: Any) -> Reservation | None:
         """The reservation a callback settles; None when ``run`` handles it."""
-        call_id = kwargs.get("litellm_call_id") if isinstance(kwargs, Mapping) else None
-        if not isinstance(call_id, str):
+        if not isinstance(kwargs, Mapping):
             return None
-        reservation = self.controller.by_call_id.get(call_id)
+        reservation = self.controller.find(
+            kwargs.get(TOKEN_KEY), kwargs.get("litellm_call_id")
+        )
         if reservation is None or reservation.state not in ("streaming", "abandoned"):
             return None
         return reservation
@@ -431,6 +532,7 @@ class FoundryBackoff(CustomLogger):
         )
         if deployment is not None:
             delay = math.ceil((deployment.budget.not_before - self.clock.now()) * 1000)
+        delay = max(delay, getattr(error, _LOCAL_DELAY, None) or 0)
         if delay <= 0:
             hint = retry_delay_ms(_error_headers(error), self.clock.wall())
             delay = max(1000, hint) + self.jitter_ms()
@@ -448,6 +550,29 @@ class FoundryBackoff(CustomLogger):
         error.headers.update(retry_headers(delay))
 
 
+# What LiteLLM reports when the provider sent no usage. Azure cannot have meant
+# it: no request has an empty input.
+NO_USAGE = (0, 0)
+
+
+def _callback_details(logging_obj: object) -> MutableMapping[str, object] | None:
+    """The dictionary LiteLLM passes to the callbacks of one request."""
+    details = getattr(logging_obj, "model_call_details", None)
+    return details if isinstance(details, MutableMapping) else None
+
+
+def _tag(details: MutableMapping[str, object] | None, token: str) -> bool:
+    if details is None:
+        return False
+    details[TOKEN_KEY] = token
+    return True
+
+
+def _is_stream(result: object) -> bool:
+    """Whether a result still has to be read; a missing usage does not tell."""
+    return hasattr(result, "__aiter__")
+
+
 def _may_still_run(error: BaseException) -> bool:
     """Whether Azure may still be generating after ``error``.
 
@@ -460,13 +585,74 @@ def _may_still_run(error: BaseException) -> bool:
     return not refused
 
 
+@dataclass(slots=True)
+class _EstimateMark:
+    """Set when LiteLLM estimated the usage of one Responses stream itself."""
+
+    estimated: bool = False
+
+
+_ESTIMATE_KEY = "foundry_usage_estimate"
+
+
+def with_estimate_mark(estimate: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap LiteLLM's usage estimator so that its results can be recognized.
+
+    When a Responses stream ends without usage, LiteLLM estimates it from the
+    text and puts the result where Azure's would be. Nothing in it tells the
+    two apart, and it leaves out tools and reasoning. The estimator receives the
+    stream's own request data, which is where the mark goes.
+    """
+
+    def estimate_usage(
+        model: str,
+        request_input: object,
+        responses_api_request: object,
+        *args: object,
+        **options: object,
+    ) -> object:
+        if isinstance(responses_api_request, MutableMapping):
+            mark = responses_api_request.setdefault(_ESTIMATE_KEY, _EstimateMark())
+            mark.estimated = True
+        return estimate(model, request_input, responses_api_request, *args, **options)
+
+    return estimate_usage
+
+
+def _usage_origin(stream: object) -> Callable[[], UsageOrigin] | None:
+    """A way to tell, once ``stream`` has ended, who counted its usage.
+
+    It holds on to a mark or to the chunks, not to the stream, so a stream whose
+    end is never reported is not kept alive. The Responses API always reports
+    usage, so an estimate there means that something is missing. A Chat
+    Completions stream reports it in a chunk, but only on request.
+    """
+    for layer in _stream_layers(stream):
+        request = getattr(layer, "request_data", None)
+        if hasattr(layer, "completed_response") and isinstance(request, MutableMapping):
+            # LiteLLM may have read ahead to the end and left its mark already.
+            mark = request.setdefault(_ESTIMATE_KEY, _EstimateMark())
+            return lambda: "missing" if mark.estimated else "azure"
+
+    chunks = getattr(stream, "chunks", None)
+    if not isinstance(chunks, list):
+        return None
+
+    def from_chunks() -> UsageOrigin:
+        reported = any(getattr(chunk, "usage", None) is not None for chunk in chunks)
+        return "azure" if reported else "litellm"
+
+    return from_chunks
+
+
 def _usage_counted_by_litellm(kwargs: Mapping[str, object]) -> bool:
     """Whether a streamed Chat Completion's usage is LiteLLM's own count.
 
-    Azure reports usage in a Chat Completions stream only when the request
-    asks for it with ``stream_options.include_usage``. LiteLLM adds that by
-    default where the model supports it; otherwise it counts the relayed
-    tokens itself. The Responses API always reports usage.
+    Only used for a stream that ``_usage_origin`` cannot see into. Azure reports
+    usage in a Chat Completions stream only when the request asks for it with
+    ``stream_options.include_usage``. LiteLLM adds that by default where the
+    model supports it; otherwise it counts the relayed tokens itself. The
+    Responses API always reports usage.
     """
     if kwargs.get("call_type") not in ("acompletion", "completion"):
         return False
@@ -494,6 +680,37 @@ def provider_headers(raw: object) -> dict[str, str]:
         if isinstance(key, str) and key.lower().startswith("llm_provider-")
     }
     return normalize_headers(prefixed)
+
+
+# How the pinned LiteLLM nests a Chat Completions stream that it converts from the
+# Responses API: router wrapper, chat wrapper, converter, Responses stream.
+_STREAM_LAYERS = ("_source_stream", "completion_stream", "streaming_response")
+
+
+def upstream_headers(result: object) -> dict[str, str]:
+    """Azure's rate-limit headers for a result, wherever LiteLLM kept them.
+
+    Converting a Responses stream to a Chat Completions stream drops the
+    provider's headers from the outer object, and the router then fills in its
+    own. The original stream is still inside and has the real ones.
+    """
+    for layer in _stream_layers(result):
+        hidden = get_hidden_params_dict(layer)
+        headers = provider_headers(hidden.get("additional_headers"))
+        if any(name.startswith("x-ratelimit-") for name in headers):
+            return headers
+    return {}
+
+
+def _stream_layers(result: object) -> Iterator[object]:
+    """A result and, from the outside in, the streams it wraps."""
+    layer: object = result
+    for _ in range(len(_STREAM_LAYERS) + 1):
+        yield layer
+        inner = (getattr(layer, name, None) for name in _STREAM_LAYERS)
+        layer = next((value for value in inner if value is not None), None)
+        if layer is None:
+            return
 
 
 def _client_disconnected(kwargs: Mapping[str, object]) -> bool:
@@ -603,8 +820,10 @@ def route_limits(
 
     settings = AdmissionSettings()
     policy = _field(info, "foundry_admission")
-    if isinstance(policy, Mapping):
+    if policy is not None:
         try:
+            if not isinstance(policy, Mapping):
+                raise ValueError("foundry_admission must be a map of settings.")
             settings = AdmissionSettings.from_mapping(policy)
         except ValueError as error:
             event(logging.ERROR, "invalid_settings", deployment=model, error=str(error))

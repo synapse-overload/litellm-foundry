@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from scripts import foundry_deployments, proxy
+from scripts import foundry_deployments, foundry_proxy_server, proxy
 
 
 def deployment(
@@ -249,6 +249,13 @@ class ProxyTests(unittest.TestCase):
                     "GET", "/v1/models", headers={"Authorization": f"Bearer {token}"}
                 )
 
+    def assert_one_worker(self, arguments):
+        """The real server's argument check accepts them and adds nothing."""
+        self.assertEqual(
+            foundry_proxy_server.single_worker_arguments(arguments), arguments
+        )
+        self.assertEqual(arguments[arguments.index("--num_workers") + 1], "1")
+
     def test_bare_proxy_command_starts_with_default_settings(self):
         with patch.object(proxy, "start", return_value=17) as start:
             self.assertEqual(proxy.main([]), 17)
@@ -389,6 +396,7 @@ class ProxyTests(unittest.TestCase):
         args, kwargs = run.call_args
 
         self.assertEqual(args[0][1:3], ["-m", "scripts.foundry_proxy_server"])
+        self.assert_one_worker(args[0][3:])
         self.assertEqual(args[0][-4:], ["--host", "127.0.0.1", "--port", "4012"])
         self.assertNotIn("fake-upstream", args[0])
         self.assertEqual(kwargs["env"]["AZURE_API_KEY"], "fake-upstream")
@@ -497,6 +505,15 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(second["foundry_admission"]["max_wait_seconds"], 60)
 
         for invalid, message in (
+            ({"deployments": []}, "must map"),
+            ({"deployments": False}, "must map"),
+            ({"deployments": {"astra": None}}, "astra must be a map"),
+            ({"deployments": {"bad name!": {}}}, "not a deployment name"),
+            ({"deployments": {"A": {"max_queue": 0}, "a": {}}}, "more than once"),
+            ({"deployments": {"a": {}, "A": {"max_queue": 0}}}, "more than once"),
+            ({"deployments": {3: {}}}, "3 is not a deployment name"),
+            ({"surprise": 2, 42: 3}, "42"),
+            (False, "map of settings"),
             ({"max_queue": 0}, "max_queue"),
             ({"deployments": {"astra": {"oops": 1}}}, "Unknown"),
             ({"deployments": ["astra"]}, "deployments"),

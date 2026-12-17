@@ -17,6 +17,14 @@ RETRY_HEADER_NAMES = ("retry-after", "retry-after-ms")
 # further away than that is treated as a misreading rather than trusted.
 MAXIMUM_RESET_SECONDS = 60.0
 
+# Headers are upstream input. A count with more digits than this cannot be a
+# real limit, and Python refuses to convert a string of thousands of digits.
+MAXIMUM_COUNT_DIGITS = 15
+
+# Azure's longest documented quota period is a day. A hint beyond a week is a
+# malformed value, and honouring it would stop the deployment until a restart.
+MAXIMUM_HINT_MS = 7 * 24 * 60 * 60 * 1000
+
 # Exponential backoff for 429s without a usable hint.
 BACKOFF_BASE_MS = 2_000
 BACKOFF_CAP_MS = 60_000
@@ -99,13 +107,17 @@ def parse_rate_limit_headers(
 
 
 def _count(value: str | None, *, positive: bool = False) -> int | None:
-    """A non-negative decimal integer, or None."""
-    if value is None or not value.isascii() or not value.isdecimal():
-        return None
-    number = int(value)
+    """A non-negative decimal integer of a plausible size, or None."""
+    number = _decimal(value)
     if positive and number == 0:
         return None
     return number
+
+
+def _decimal(value: str | None) -> int | None:
+    if value is None or not value.isascii() or not value.isdecimal():
+        return None
+    return int(value) if len(value) <= MAXIMUM_COUNT_DIGITS else None
 
 
 def parse_duration(value: str | None) -> float | None:
@@ -144,10 +156,11 @@ def retry_delay_ms(headers: Mapping[str, str], wall_now: float) -> int:
 
 
 def _hint_ms(name: str, value: str, wall_now: float) -> int:
-    """Convert one retry header to milliseconds; 0 when it cannot be read."""
+    """Convert one retry header to milliseconds; 0 when it cannot be used."""
     if value.isascii() and value.isdecimal():
         # retry-after counts seconds, retry-after-ms counts milliseconds.
-        return int(value) * (1000 if name == "retry-after" else 1)
+        hint = (_decimal(value) or 0) * (1000 if name == "retry-after" else 1)
+        return hint if hint <= MAXIMUM_HINT_MS else 0
 
     if name != "retry-after":
         return 0
@@ -157,7 +170,8 @@ def _hint_ms(name: str, value: str, wall_now: float) -> int:
         date = parsedate_to_datetime(value)
         if date.tzinfo is None:
             date = date.replace(tzinfo=UTC)
-        return max(0, math.ceil((date.timestamp() - wall_now) * 1000))
+        hint = max(0, math.ceil((date.timestamp() - wall_now) * 1000))
+        return hint if hint <= MAXIMUM_HINT_MS else 0
     except (ValueError, OverflowError, OSError):
         return 0  # An invalid provider hint must not hide the 429.
 

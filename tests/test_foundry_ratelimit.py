@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime
 from email.utils import format_datetime
 import unittest
@@ -91,6 +92,51 @@ class HeaderParsingTests(unittest.TestCase):
             ratelimit.retry_headers(1001),
             {"retry-after-ms": "1001", "retry-after": "2"},
         )
+
+
+class MalformedHeaderTests(unittest.TestCase):
+    def test_an_oversized_number_does_not_hide_its_valid_siblings(self):
+        """Python refuses to convert 4,400 digits; upstream input may hold them."""
+        huge = "9" * 4_400
+        valid = {
+            "x-ratelimit-limit-tokens": "1000",
+            "x-ratelimit-remaining-tokens": "400",
+            "x-ratelimit-reset-tokens": "5",
+            "x-ratelimit-limit-requests": "60",
+            "x-ratelimit-remaining-requests": "59",
+            "x-ratelimit-reset-requests": "1",
+            "retry-after-ms": "1500",
+        }
+        fields = {
+            "x-ratelimit-limit-tokens": "limit_tokens",
+            "x-ratelimit-remaining-tokens": "remaining_tokens",
+            "x-ratelimit-reset-tokens": "reset_tokens",
+            "x-ratelimit-limit-requests": "limit_requests",
+            "x-ratelimit-remaining-requests": "remaining_requests",
+            "x-ratelimit-reset-requests": "reset_requests",
+            "retry-after-ms": "retry_after_ms",
+        }
+        whole = ratelimit.parse_rate_limit_headers(valid, 0.0)
+        for name, field in fields.items():
+            with self.subTest(name):
+                parsed = ratelimit.parse_rate_limit_headers({**valid, name: huge}, 0.0)
+                self.assertEqual(parsed, replace(whole, **{field: None}))
+
+    def test_an_absurd_hint_is_ignored_and_a_long_one_is_kept(self):
+        day = 24 * 60 * 60
+        hints = {
+            str(day): day * 1000,  # Azure documents daily quotas.
+            "9" * 4_400: 0,
+            "9" * 14: 0,
+            "Fri, 31 Dec 9999 23:59:59 GMT": 0,
+        }
+        for value, expected in hints.items():
+            with self.subTest(value=value[:20]):
+                delay = ratelimit.retry_delay_ms({"retry-after": value}, 0.0)
+                self.assertEqual(delay, expected)
+        # The longer of two usable hints still wins over an unusable one.
+        both = {"retry-after": "9" * 4_400, "retry-after-ms": "2500"}
+        self.assertEqual(ratelimit.retry_delay_ms(both, 0.0), 2_500)
 
 
 class ClassificationTests(unittest.TestCase):

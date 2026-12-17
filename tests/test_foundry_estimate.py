@@ -90,6 +90,13 @@ class MeasureTests(unittest.TestCase):
         # Tool definitions and the output schema are kept apart.
         self.assertGreater(measure.schema_bytes, 5 * 300)
 
+    def test_encrypted_reasoning_is_reserved_by_its_decoded_size(self):
+        def tokens(encrypted):
+            item = {"type": "reasoning", "encrypted_content": encrypted}
+            return measure_body({"input": [item]}).raw_tokens()
+
+        self.assertEqual(tokens("A" * 4_000) - tokens(""), 1_000)
+
     def test_identifiers_are_not_counted_as_text(self):
         with_ids = measure_body(
             {
@@ -243,8 +250,9 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(continued.prior_context_tokens, 250_000)
         self.assertGreater(continued.input_tokens, 250_000)
         self.assertLess(continued.input_tokens, 250_100)
-        # Remembered context is Azure's own count and needs no tolerance.
-        self.assertGreaterEqual(continued.input_lower_bound(), 250_000)
+        # Azure may compact or prune it before this turn, so it is reserved for
+        # but proves nothing about this request.
+        self.assertLess(continued.input_lower_bound(), 100)
 
     def test_unknown_continuation_is_partial_and_assumes_a_typical_request(self):
         first = self.estimator.estimate("astra", {"input": "x"}, SETTINGS)
@@ -387,9 +395,9 @@ class EstimatorTests(unittest.TestCase):
             "astra", {"instructions": "i" * 60_000, "input": "n" * 4_000}, SETTINGS
         )
 
-        self.assertEqual(continued.input_lower_bound(), 100_000 + 900)
+        # Both send the same visible text; the remembered context adds nothing.
+        self.assertEqual(continued.input_lower_bound(), math.floor(16_000 * 0.9))
         self.assertEqual(fresh.input_lower_bound(), math.floor(16_000 * 0.9))
-        # The reservation still counts them, which errs on the safe side.
         self.assertGreater(continued.input_tokens, 115_000)
 
     def test_tool_schemas_count_towards_the_reservation_only(self):
@@ -503,3 +511,206 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(estimate_module.usage_tokens(Chat()), (3, 4))
         self.assertIsNone(estimate_module.usage_tokens({"input_tokens": 5}))
         self.assertIsNone(estimate_module.usage_tokens(None))
+
+
+class CertaintyTests(unittest.TestCase):
+    """What a final refusal may rely on, as opposed to what is reserved for."""
+
+    def estimate(self, body, counter=quarter, settings=SETTINGS):
+        return TokenEstimator(counter=counter).estimate("astra", body, settings)
+
+    def test_metadata_is_reserved_for_but_never_relied_on(self):
+        long = "metadata " * 4_000  # 9,000 tokens for the stand-in tokenizer.
+        tool_list = {"name": "t", "input_schema": {"description": long}}
+        citation = {"type": "url_citation", "title": long}
+        source = {"type": "url", "url": long}
+        items = {
+            "mcp tools": {"type": "mcp_list_tools", "tools": [tool_list]},
+            "file search": {
+                "type": "file_search_call",
+                "results": [{"file_id": "f", "text": long}],
+            },
+            "web search": {"type": "web_search_call", "action": {"sources": [source]}},
+            "citations": {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "Hi", "annotations": [citation]}
+                ],
+            },
+            "reasoning": {"type": "reasoning", "summary": [{"text": long}]},
+            "unknown item": {"type": "invented_next_year", "text": long},
+        }
+        for name, item in items.items():
+            with self.subTest(name):
+                estimate = self.estimate({"input": [item]})
+                self.assertGreaterEqual(estimate.input_tokens, 9_000)
+                self.assertEqual(estimate.input_lower_bound(), 0)
+
+    def test_text_the_model_reads_is_relied_on_wherever_it_stands(self):
+        text = "x" * 40_000  # 10,000 tokens.
+        bodies = {
+            "string input": {"input": text},
+            "instructions": {"instructions": text},
+            "message string": {"input": [{"role": "user", "content": text}]},
+            "message part": {
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": text}]}
+                ]
+            },
+            "tool arguments": {
+                "input": [{"type": "function_call", "name": "f", "arguments": text}]
+            },
+            "tool output": {
+                "input": [{"type": "function_call_output", "output": text}]
+            },
+            "custom tool output": {
+                "input": [{"type": "custom_tool_call_output", "output": text}]
+            },
+            "chat message": {"messages": [{"role": "user", "content": text}]},
+            "chat tool call": {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "function": {"name": "", "arguments": text},
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+        for name, body in bodies.items():
+            with self.subTest(name):
+                self.assertEqual(self.estimate(body).input_lower_bound(), 9_000)
+
+    def test_the_bound_takes_the_smaller_count_of_joined_and_separate_parts(self):
+        def merging(text):  # Joining parts saves tokens: one per 8 characters.
+            return math.ceil(len(text) / 8)
+
+        def splitting(text):  # Joining parts costs tokens at every joint.
+            return 1 + text.count("ab")
+
+        def parts(*texts):
+            content = [{"type": "input_text", "text": text} for text in texts]
+            return {"input": [{"role": "user", "content": content}]}
+
+        merged = self.estimate(parts(*["a"] * 2_000), merging)
+        self.assertEqual(merged.input_lower_bound(), math.floor(250 * 0.9))
+        # The reservation expects the parts to be framed separately.
+        self.assertGreaterEqual(merged.input_tokens, 2_000)
+
+        split = self.estimate(parts(*["a", "b"] * 500), splitting)
+        # Joined, "abab..." has a joint between every pair: 501 tokens, not 1,000.
+        self.assertEqual(split.input_lower_bound(), math.floor(501 * 0.9))
+
+    def test_remembered_context_leaves_out_the_instructions_it_replaces(self):
+        estimator = TokenEstimator(counter=quarter)
+        first = estimator.estimate(
+            "astra", {"instructions": "i" * 40_000, "input": "x" * 400}, SETTINGS
+        )
+        estimator.reconcile("astra", first, 10_100, 50, "resp_1")
+
+        def turn(**instructions):
+            body = {"previous_response_id": "resp_1", "input": "y" * 40}
+            return estimator.estimate("astra", {**body, **instructions}, SETTINGS)
+
+        omitted = turn()
+        repeated = turn(instructions="i" * 40_000)
+        replaced = turn(instructions="j" * 8)
+
+        self.assertEqual(omitted.prior_context_tokens, 150)
+        self.assertEqual(omitted.input_tokens, 160)
+        self.assertEqual(repeated.input_tokens, 10_160)  # Once, not twice.
+        self.assertEqual(replaced.input_tokens, 162)
+        # Only what this request itself shows can refuse it.
+        self.assertEqual(omitted.input_lower_bound(), 9)
+        self.assertEqual(repeated.input_lower_bound(), math.floor(10_010 * 0.9))
+
+    def test_server_side_truncation_leaves_nothing_certain(self):
+        body = {"input": "x" * 400_000, "truncation": "auto"}
+        estimate = self.estimate(body)
+
+        self.assertEqual(estimate.input_tokens, 100_000)
+        self.assertEqual(estimate.input_lower_bound(), 0)
+
+    def test_names_of_stored_content_make_the_estimate_partial(self):
+        for body in (
+            {"prompt": {"id": "pmpt_1", "variables": {"x": "a"}}},
+            {"input": [{"type": "item_reference", "id": "msg_1"}]},
+        ):
+            with self.subTest(body=body):
+                estimator = TokenEstimator(counter=quarter)
+                estimator.calibration("astra").recent_inputs.extend([5_000] * 3)
+                estimate = estimator.estimate("astra", body, SETTINGS)
+
+                self.assertEqual(estimate.continuation, "unknown")
+                self.assertEqual(estimate.input_tokens, 5_000)
+                self.assertEqual(estimate.input_lower_bound(), 0)
+                estimator.reconcile("astra", estimate, 8_000, 10, None)
+                self.assertEqual(estimator.calibration("astra").samples, 0)
+
+    def test_free_images_still_keep_a_request_out_of_the_calibration(self):
+        estimator = TokenEstimator(counter=quarter)
+        free = EstimatorSettings(image_tokens=0)
+        image = {"type": "input_image", "image_url": "data:,"}
+        body = {"input": [image, {"type": "input_text", "text": "Hi there"}]}
+
+        estimate = estimator.estimate("astra", body, free)
+        estimator.reconcile("astra", estimate, 1_500, 1, None)
+
+        self.assertEqual(estimate.media_tokens, 0)
+        self.assertEqual(estimator.calibration("astra").samples, 0)
+        self.assertEqual(estimator.calibration("astra").ratio, 1.0)
+
+    def test_a_byte_estimate_neither_uses_nor_moves_the_token_calibration(self):
+        estimator = TokenEstimator(counter=quarter)
+        estimator.calibration("astra").ratio = 2.0
+        measure = measure_body({"input": "x" * 3_000})
+        measure.count(None)  # No worker could count it in time.
+
+        estimate = estimator.estimate("astra", {"input": "x"}, SETTINGS, measure)
+        estimator.reconcile("astra", estimate, 10, 10, None)
+
+        self.assertEqual(estimate.input_tokens, 1_000)
+        self.assertEqual(estimate.input_lower_bound(), 0)
+        self.assertEqual(estimator.calibration("astra").ratio, 2.0)
+
+
+class MeasureLimitTests(unittest.TestCase):
+    def test_every_kind_of_material_counts_against_the_limit(self):
+        text = "x" * 50_000
+        bodies: dict[str, dict[str, Any]] = {
+            "text": {"input": text},
+            "schema": {"tools": [{"description": text}]},
+            "output schema": {"text": {"format": {"schema": {"description": text}}}},
+            "reasoning": {
+                "input": [{"type": "reasoning", "summary": [{"text": text}]}]
+            },
+            "elements": {"input": [{"type": "input_text", "text": "hi"}] * 5_000},
+            "schema elements": {"tools": [{"enum": list(range(5_000))}]},
+        }
+        for name, body in bodies.items():
+            with self.subTest(name):
+                with self.assertRaises(estimate_module.BodyTooLarge):
+                    measure_body(body, quarter, limit=32 * 1024)
+                self.assertTrue(measure_body(body, quarter).tokenized)
+
+    def test_media_does_not_count_because_it_is_never_tokenized(self):
+        image = {"type": "input_image", "image_url": "data:," + "A" * 1_000_000}
+        measure = measure_body({"input": [image]}, quarter, limit=32 * 1024)
+        self.assertEqual(measure.images, 1)
+
+    def test_impossible_usage_is_not_usage(self):
+        for usage in (
+            {"input_tokens": 10**30, "output_tokens": 1},
+            {"input_tokens": -1, "output_tokens": 1},
+            {"input_tokens": True, "output_tokens": 1},
+            {"input_tokens": "5", "output_tokens": 1},
+        ):
+            with self.subTest(usage=usage):
+                self.assertIsNone(estimate_module.usage_tokens(usage))
+        zero = {"input_tokens": 0, "output_tokens": 0}
+        self.assertEqual(estimate_module.usage_tokens(zero), (0, 0))

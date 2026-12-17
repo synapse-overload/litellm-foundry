@@ -1,4 +1,5 @@
 import math
+import random
 import unittest
 
 from scripts import foundry_budget
@@ -95,6 +96,16 @@ class WindowTests(unittest.TestCase):
 
         self.assertIsNone(b.blocker(1, promised))
         self.assertLess(promised, 1135.46)
+
+    def test_reported_usage_ends_at_the_promised_moment_too(self):
+        """(t + 60) - t is often just below 60 in floating point."""
+        rng = random.Random(5)
+        for _ in range(500):
+            b = budget(tpm=100, rpm=10, rpm_intervals=())
+            charge = b.charge(100, rng.random() * 10_000, FLOW)
+            promised = b.next_fit_time(100, charge.time)
+            self.assertEqual(b.tokens_used(promised), 0)
+            self.assertEqual(b.requests_used(promised, b.minute), 0)
 
     def test_short_windows_allow_at_least_one_request(self):
         b = budget(tpm=None, rpm=6)
@@ -372,6 +383,116 @@ class ObservationWindowTests(unittest.TestCase):
         )
 
         self.assertEqual(b.external_at(1.0)[0], 25_000)
+
+    def test_what_headers_reveal_is_dated_from_when_the_request_was_sent(self):
+        """A slow response describes the past, so its usage also ends sooner."""
+        b = budget(tpm=100_000, rpm=600, rpm_intervals=())
+        slow = b.charge(0, 100.0, FLOW)
+
+        b.observe(
+            RateLimitHeaders(
+                remaining_tokens=0,
+                reset_tokens=30.0,
+                remaining_requests=0,
+                reset_requests=30.0,
+            ),
+            slow.seq,
+            120.0,
+            sent_at=100.0,
+        )
+
+        assert b.external_tokens is not None and b.external_requests is not None
+        self.assertEqual(b.external_tokens.until, 130.0)
+        self.assertEqual(b.external_requests.until, 130.0)
+        self.assertEqual(b.external_at(129.9), (100_000, 599))
+        self.assertEqual(b.external_at(130.0), (0.0, 0.0))
+
+
+class LearnedLimitTests(unittest.TestCase):
+    """Without configuration, Azure's own reports are all there is to go by."""
+
+    def test_a_reduction_of_a_learned_limit_expires_like_any_other(self):
+        b = budget(tpm=None, rpm=None, rpm_intervals=(), reduction_hold=120.0)
+        for seq, tpm, rpm in ((1, 5_000, 300), (2, 1_000, 60)):
+            headers = RateLimitHeaders(limit_tokens=tpm, limit_requests=rpm)
+            result = b.observe(headers, seq, 0.0)
+
+        self.assertTrue(result.reduction_started)
+        self.assertEqual((b.effective_tpm(0.0), b.effective_rpm(0.0)), (1_000, 60))
+        self.assertEqual(b.blocker(1_200, 119.0), "azure-tpm")
+        # No further response is needed to recover.
+        self.assertEqual(b.next_fit_time(1_200, 0.0), 120.0)
+        self.assertEqual((b.effective_tpm(120.0), b.effective_rpm(120.0)), (5_000, 300))
+        self.assertIsNone(b.blocker(5_000, 120.0))
+
+    def test_a_confirmed_reduction_is_held_longer(self):
+        b = budget(tpm=None, rpm=None, reduction_hold=120.0)
+        for seq, tpm, at in ((1, 5_000, 0.0), (2, 1_000, 0.0), (3, 1_000, 100.0)):
+            b.observe(RateLimitHeaders(limit_tokens=tpm), seq, at)
+        self.assertEqual(b.effective_tpm(200.0), 1_000)
+        self.assertEqual(b.effective_tpm(220.0), 5_000)
+
+
+class ForecastTests(unittest.TestCase):
+    def test_a_forecast_agrees_with_a_scan_of_the_windows(self):
+        """Random budgets against the definition, at every moment that matters."""
+        rng = random.Random(301)
+        for _ in range(400):
+            b = DeploymentBudget(tpm=1_000, rpm=rng.choice([60, 120, 180, 600]))
+            now = 1_000.0
+            for at in sorted(now - rng.random() * 75 for _ in range(rng.randrange(16))):
+                tokens = rng.randrange(210)
+                b.charge(tokens, at, FLOW, input_tokens=rng.randrange(tokens + 1))
+            b.observe(
+                RateLimitHeaders(
+                    limit_tokens=rng.choice([800, 1_000, 1_500]),
+                    remaining_tokens=rng.randrange(1_000),
+                    reset_tokens=rng.random() * 60,
+                ),
+                len(b.charges) + 1,
+                now,
+            )
+            forecast = b.forecast(now)
+            cost = rng.randrange(1, 1_001)
+            fit = forecast.next_fit(cost)
+
+            moments = {now, *(c.time + w for c in b.charges for w in b.widths)}
+            moments |= {b.external_tokens.until} if b.external_tokens else set()
+            moments |= {b.tpm_reduction.until} if b.tpm_reduction else set()
+            for at in sorted(t for t in moments if t >= now):
+                # A forecast for later equals a fresh look at that time, and
+                # the first moment without a blocker is the promised one.
+                self.assertEqual(forecast.blocker(cost, at), b.blocker(cost, at))
+                self.assertEqual(forecast.blocker(cost, at) is None, at >= fit)
+
+    def test_running_requests_count_by_assumption(self):
+        b = budget(tpm=1_000, rpm=None)
+        b.charge(600, 0.0, FLOW, input_tokens=100)
+        done = b.charge(50, 0.0, FLOW, input_tokens=10)
+        done.settled = True
+        forecast = b.forecast(1.0, likely_output=200)
+
+        fits = {"least": 850, "likely": 650, "reserved": 350}
+        for assume, cost in fits.items():
+            with self.subTest(assume):
+                self.assertIsNone(forecast.blocker(cost, assume=assume))
+                self.assertEqual(forecast.blocker(cost + 1, assume=assume), "tpm")
+
+    def test_delay_risk_is_the_share_of_settlements_that_would_be_spoiled(self):
+        b = budget(tpm=50_000, rpm=None)
+        b.charge(45_000, 0.0, FLOW, input_tokens=5_000)
+        forecast = b.forecast(0.0, likely_output=4_000)  # 5,000 to 9,000 in use.
+
+        # 42,000 fits while usage is at most 8,000; beside 1,000, at most 7,000.
+        self.assertEqual(forecast.delay_risk(42_000, 0.0, 1_000), 0.25)
+        # Beside 5,000, only below 3,000: every chance the head had is gone.
+        self.assertEqual(forecast.delay_risk(42_000, 0.0, 5_000), 0.75)
+        # What was let past earlier counts as well.
+        self.assertEqual(forecast.delay_risk(42_000, 0.0, 1_000, 1_000), 0.5)
+        # Nothing to spoil: the cost fits beside any likely output.
+        self.assertEqual(forecast.delay_risk(30_000, 0.0, 5_000), 0.0)
+        # The other request has left the window again by then.
+        self.assertEqual(forecast.delay_risk(42_000, 60.0, 5_000), 0.0)
 
 
 class ReductionTests(unittest.TestCase):

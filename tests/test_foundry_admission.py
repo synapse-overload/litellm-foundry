@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import replace
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -74,6 +75,70 @@ class AdmissionTestCase(unittest.IsolatedAsyncioTestCase):
         task = self.admit(d, tokens, **kwargs)
         await settle()
         return task.result()
+
+
+class SettlementOrderTests(AdmissionTestCase):
+    """A completed response is one event: charge, headers, then the queue."""
+
+    async def test_headers_apply_before_a_settlement_wakes_the_queue(self):
+        d = self.deployment(tpm=1_000)
+        running = await self.admitted(d, 100, output=850)
+        queued = self.admit(d, 600)
+        await settle()
+
+        d.settle_success(
+            running,
+            100,
+            0,
+            None,
+            headers=RateLimitHeaders(limit_tokens=1_000, remaining_tokens=100),
+        )
+        await settle()
+
+        # Azure counted 900 tokens, 800 of them not ours: only 100 are free.
+        self.assertFalse(queued.done())
+        self.assertEqual(d.budget.external_at(self.clock.now())[0], 800)
+        self.assertEqual(self.window_tokens(d), 100)
+        # The others' usage is dropped a minute after the request was sent.
+        await self.clock.advance(60)
+        self.assertEqual(queued.result().admitted_at, 1060.0)
+
+    async def test_headers_of_a_refusal_also_precede_the_queue(self):
+        d = self.deployment(tpm=1_000)
+        refused = await self.admitted(d, 950)
+        queued = self.admit(d, 600)
+        await settle()
+
+        d.settle_rejected(
+            refused, RateLimitHeaders(limit_tokens=1_000, remaining_tokens=100)
+        )
+        await settle()
+
+        self.assertFalse(queued.done())
+        self.assertEqual(d.budget.external_at(self.clock.now())[0], 900)
+
+    async def test_a_reservation_ends_once_however_often_it_is_reported(self):
+        d = self.deployment(tpm=100_000)
+        ends = {
+            "success": lambda r: d.settle_success(r, 70, 7, None),
+            "rejected": d.settle_rejected,
+            "failed": lambda r: d.settle_failed(r, azure_may_be_working=False),
+            "no usage": d.settle_without_usage,
+            "interrupted": lambda r: d.settle_interrupted(r, (9_999, 9_999)),
+            "unsent": d.release_unsent,
+        }
+        for first, end in ends.items():
+            with self.subTest(first=first):
+                reservation = await self.admitted(d, 100, output=50)
+                end(reservation)
+                tokens = self.window_tokens(d)
+                counters = dict(d.counters)
+                for again in ends.values():
+                    again(reservation)
+                d.abandon(reservation)
+                self.assertEqual(self.window_tokens(d), tokens)
+                self.assertEqual(d.counters, counters)
+                self.assertEqual(self.controller.reservations, {})
 
 
 class SharedBudgetTests(AdmissionTestCase):
@@ -370,6 +435,189 @@ class FairnessTests(AdmissionTestCase):
         await self.clock.advance(10)
         self.assertEqual(head.result().admitted_at, 1070.0)
 
+    async def test_a_head_keeps_every_chance_a_small_settlement_gives_it(self):
+        """The running request may produce less than is typical.
+
+        The head fits beside up to 3,000 tokens of output, less than the 4,096
+        expected, so it depends on a small settlement. A 5,000-token request
+        would leave it no chance at all, and it would expire.
+        """
+        for wait in (10, 100):
+            with self.subTest(wait=wait):
+                self.controller.deployments.clear()
+                d = self.deployment(tpm=50_000)
+                running = await self.admitted(d, 5_000, output=40_000)
+                head = self.admit(d, 42_000, wait=wait)
+                await settle()
+                follower = self.admit(d, 5_000)
+                await self.clock.advance(5)
+                self.assertFalse(follower.done())
+
+                d.settle_success(running, 5_000, 1_000, None)
+                await settle()
+
+                # 48,000 fits; with the follower it would have been 53,000.
+                self.assertEqual(head.result().waited, 5.0)
+                self.assertFalse(follower.done())
+                follower.cancel()
+                await settle()
+
+    async def test_requests_too_small_to_matter_still_pass_such_a_head(self):
+        """Holding everything back for an uncertain start would waste capacity."""
+        d = self.deployment(tpm=50_000)
+        await self.admitted(d, 5_000, output=40_000)
+        self.admit(d, 42_000, wait=10)
+        await settle()
+        small = [self.admit(d, 100, flow=f"s{n}") for n in range(20)]
+        await settle()
+
+        # Each spoils 100 of 4,096 possible outputs. Together they may spoil a
+        # tenth, so four pass and the rest wait.
+        self.assertEqual(sum(t.done() for t in small), 4)
+        for task in small:
+            task.cancel()
+        await settle()
+
+    async def test_a_head_keeps_its_start_if_nothing_settles(self):
+        """The running request outlives its likely output and keeps 30,000."""
+        d = self.deployment(tpm=100_000)
+        done = await self.admitted(d, 40_000)
+        d.settle_success(done, 40_000, 0, None)
+        await self.clock.advance(30)
+        await self.admitted(d, 10_000, output=30_000)
+        head = self.admit(d, 60_000)
+        await settle()
+        # Fits now, and beside the head at t=60 if the output is as expected.
+        follower = self.admit(d, 5_000)
+        await self.clock.advance(30)
+
+        self.assertEqual(head.result().admitted_at, 1060.0)
+        self.assertFalse(follower.done())
+        follower.cancel()
+        await settle()
+
+    async def several_small_runs(self, d):
+        """13 requests that may add up to 52,000 tokens of output by t=60."""
+        for _ in range(13):
+            await self.admitted(d, 150, output=4_000)
+        await self.clock.advance(30)
+        done = await self.admitted(d, 13_000)
+        d.settle_success(done, 13_000, 0, None)
+
+    async def test_a_head_keeps_its_start_if_outputs_are_as_expected(self):
+        """At t=60 the head fits with the one remaining request, but only just."""
+        d = self.deployment(tpm=100_000)
+        await self.several_small_runs(d)
+        running = await self.admitted(d, 1_000, output=10_000)
+        head = self.admit(d, 80_000)
+        await settle()
+        follower = self.admit(d, 2_000)
+        await self.clock.advance(10)
+        d.settle_success(running, 1_000, 4_090, None)
+        await self.clock.advance(20)
+
+        # 13,000 + 5,090 + 80,000 fits; another 2,000 would not.
+        self.assertEqual(head.result().admitted_at, 1060.0)
+        self.assertFalse(follower.done())
+        follower.cancel()
+        await settle()
+
+    async def test_a_head_keeps_its_last_chance_before_its_deadline(self):
+        """Now a follower hardly matters, but by the deadline it would."""
+        d = self.deployment(tpm=100_000)
+        await self.several_small_runs(d)
+        running = [await self.admitted(d, 1_000, output=10_000) for _ in range(2)]
+        head = self.admit(d, 80_000, wait=40)
+        await settle()
+        follower = self.admit(d, 2_000)
+        await self.clock.advance(10)
+        for reservation in running:
+            d.settle_success(reservation, 1_000, 2_000, None)
+        await self.clock.advance(20)
+
+        # 13,000 + 6,000 + 80,000 fits; with 2,000 more only at t=90, too late.
+        self.assertEqual(head.result().admitted_at, 1060.0)
+        self.assertFalse(follower.done())
+        follower.cancel()
+        await settle()
+
+    async def test_a_head_keeps_the_last_request_slot_it_needs(self):
+        """The follower costs one token, but also one of three requests."""
+        d = self.deployment(tpm=50_000, rpm=3, rpm_intervals_seconds=[])
+        await self.admitted(d, 0)
+        running = await self.admitted(d, 5_000, output=40_000)
+        head = self.admit(d, 42_000, wait=10)
+        await settle()
+        follower = self.admit(d, 1)
+        await self.clock.advance(5)
+        d.settle_success(running, 5_000, 1_000, None)
+        await settle()
+
+        self.assertEqual(head.result().admitted_at, 1005.0)
+        self.assertFalse(follower.done())
+        follower.cancel()
+        await settle()
+
+    async def test_a_flow_falls_back_as_soon_as_it_is_served(self):
+        """Both of A's requests are smaller than B's, but A just had a turn."""
+        d = self.deployment(tpm=1_000)
+        await self.admitted(d, 1_000, flow="filler")
+        head, first, second, other = (
+            self.admit(d, cost, flow=flow)
+            for cost, flow in ((100, "h"), (300, "a"), (320, "a"), (350, "b"))
+        )
+        await self.clock.advance(60)
+
+        self.assertTrue(head.done() and first.done() and other.done())
+        self.assertFalse(second.done())
+        second.cancel()
+        await settle()
+
+    async def test_requests_of_one_flow_keep_their_order_whatever_they_cost(self):
+        d = self.deployment(tpm=1_000)
+        await self.admitted(d, 1_000)
+        head, large, small = (self.admit(d, cost) for cost in (1_000, 900, 200))
+        await settle()
+
+        await self.clock.advance(60)
+        self.assertTrue(head.done())
+        await self.clock.advance(60)
+
+        # Both fit now, but not together: the older one goes first.
+        self.assertTrue(large.done())
+        self.assertFalse(small.done())
+        await self.clock.advance(60)
+        self.assertTrue(small.done())
+
+    async def test_equal_requests_of_different_flows_go_in_order_of_arrival(self):
+        d = self.deployment(tpm=1_000)
+        await self.admitted(d, 1_000)
+        tasks = [self.admit(d, 600, flow=flow) for flow in ("x", "b", "a")]
+        await settle()
+
+        for done in (1, 2, 3):
+            await self.clock.advance(60)
+            self.assertEqual([t.done() for t in tasks], [n < done for n in range(3)])
+
+    async def test_a_held_back_request_starts_when_time_alone_makes_it_safe(self):
+        """Nothing settles; a charge leaving the window makes room for both."""
+        d = self.deployment(tpm=50_000)
+        done = await self.admitted(d, 6_000)
+        d.settle_success(done, 6_000, 0, None)
+        await self.clock.advance(20)
+        await self.admitted(d, 5_000, output=38_000)
+        head = self.admit(d, 38_000)  # Fits beside up to 1,000 of output.
+        await settle()
+        follower = self.admit(d, 1_000)
+        await settle()
+        self.assertFalse(follower.done())
+
+        await self.clock.advance(40)  # The 6,000 leave; both fit beside 4,096.
+        self.assertEqual(follower.result().admitted_at, 1060.0)
+        self.assertFalse(head.done())
+        await self.clock.advance(20)
+        self.assertEqual(head.result().admitted_at, 1080.0)
+
     async def test_retry_hints_count_the_requests_queued_ahead(self):
         d = self.deployment(tpm=100_000, max_queue=2)
         await self.admitted(d, 100_000)
@@ -385,6 +633,134 @@ class FairnessTests(AdmissionTestCase):
         hint = caught.exception.retry_after_ms
         assert hint is not None
         self.assertGreaterEqual(hint, 90_000)
+
+
+class RetryHintTests(AdmissionTestCase):
+    def hint(self, d, cost):
+        return d._retry_after_ms(cost, d._forecast(self.clock.now())) / 1000
+
+    async def test_a_hint_never_waits_for_work_that_will_have_given_up(self):
+        d = self.deployment(tpm=1_000)
+        await self.admitted(d, 1_000)
+        for _ in range(64):
+            self.admit(d, 1_000, wait=180)
+        await settle()
+
+        # Serving all of them would take 65 minutes; they leave after three.
+        self.assertEqual(self.hint(d, 1_000), 180)
+
+    async def test_a_hint_respects_the_request_limit_and_its_backlog(self):
+        d = self.deployment(tpm=None, rpm=2, rpm_intervals_seconds=[])
+        for _ in range(2):
+            await self.admitted(d, 1)
+        self.assertEqual(self.hint(d, 1), 60)
+        for _ in range(3):
+            self.admit(d, 1, wait=600)
+        await settle()
+        # Two start after a minute, the third and this one after two.
+        self.assertEqual(self.hint(d, 1), 120)
+
+    async def test_a_hint_covers_a_cooldown_and_what_follows_it(self):
+        d = self.deployment(tpm=1_000)
+        running = await self.admitted(d, 10)
+        d.observe(
+            RateLimitHeaders(limit_tokens=1_000, remaining_tokens=0, reset_tokens=50.0),
+            running,
+        )
+        d.cooldown(5_000)
+        self.assertEqual(self.hint(d, 500), 50)  # Azure's reset, not the cooldown.
+        d.cooldown(90_000)
+        self.assertEqual(self.hint(d, 500), 90)
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            await self.admit(d, 500, wait=10)
+        self.assertEqual(caught.exception.code, "deployment_cooling_down")
+        self.assertEqual(caught.exception.retry_after_ms, 90_000)
+
+
+class LearnedLimitTests(AdmissionTestCase):
+    async def test_a_waiter_outlives_a_reduction_without_another_response(self):
+        d = self.deployment(tpm=None)
+        first = await self.admitted(d, 10)
+        d.observe(RateLimitHeaders(limit_tokens=5_000), first)
+        second = await self.admitted(d, 10)
+        d.observe(RateLimitHeaders(limit_tokens=1_000), second)
+
+        waiting = self.admit(d, 1_200, wait=600)
+        await self.clock.advance(119)
+        self.assertFalse(waiting.done())
+        await self.clock.advance(1)
+        self.assertEqual(waiting.result().admitted_at, 1120.0)
+
+    async def test_a_limit_learned_while_waiting_reprices_the_queue(self):
+        d = self.deployment(tpm=None, rpm=1, rpm_intervals_seconds=[])
+        running = await self.admitted(d, 10)
+        queued = self.admit(d, 5, output=4_096)  # No limit known: 4,101 tokens.
+        await settle()
+
+        d.observe(RateLimitHeaders(limit_tokens=1_000), running)
+        self.assertEqual(d.waiters[0].cost, 1_000)
+        await self.clock.advance(60)
+        self.assertEqual(queued.result().charge.tokens, 1_000)
+
+        # A higher limit restores the full estimate.
+        later = self.admit(d, 5, output=4_096)
+        await settle()
+        d.observe(RateLimitHeaders(limit_tokens=50_000), queued.result())
+        self.assertEqual(d.waiters[0].cost, 4_101)
+        later.cancel()
+        await settle()
+
+
+class LateWakeupTests(AdmissionTestCase):
+    """The timer and the event loop can both be late."""
+
+    async def test_overdue_work_is_refused_even_if_it_fits_by_then(self):
+        d = self.deployment(tpm=1_000)
+        await self.admitted(d, 1_000)
+        overdue = self.admit(d, 200, wait=59)
+        patient = self.admit(d, 900, wait=100)
+        await settle()
+
+        self.clock.time += 61  # A stall: no timer ran at 59 or 60 seconds.
+        d._pump()
+        await settle()
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            overdue.result()
+        self.assertEqual(caught.exception.code, "queue_timeout")
+        self.assertEqual(patient.result().admitted_at, 1061.0)
+
+    async def test_work_that_fits_exactly_at_its_deadline_starts(self):
+        d = self.deployment(tpm=1_000)
+        await self.admitted(d, 1_000)
+        waiting = self.admit(d, 1_000, wait=60)
+        await self.clock.advance(60)
+        self.assertEqual(waiting.result().waited, 60.0)
+
+    async def test_a_grant_that_is_noticed_too_late_is_returned(self):
+        d = self.deployment(tpm=1_000)
+        running = await self.admitted(d, 1_000)
+        waiting = self.admit(d, 600, wait=5)
+        await settle()
+
+        d.settle_success(running, 100, 0, None)  # Grants it, in time.
+        self.clock.time += 6  # The loop stalls before the request resumes.
+        await settle()
+
+        with self.assertRaises(AdmissionRejected) as caught:
+            waiting.result()
+        self.assertEqual(caught.exception.code, "queue_timeout")
+        self.assertEqual(self.window_tokens(d), 100)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_an_attempt_after_the_deadline_never_starts(self):
+        d = self.deployment(tpm=1_000)
+        late = self.admit(d, 10, wait=-0.001)
+        await settle()
+        with self.assertRaises(AdmissionRejected):
+            late.result()
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 0)
 
 
 class CancellationAndExpiryTests(AdmissionTestCase):
@@ -446,6 +822,21 @@ class CancellationAndExpiryTests(AdmissionTestCase):
         self.assertTrue(head.done())
         self.assertTrue(behind.done())
         self.assertEqual(d.waiters, [])
+
+    async def test_a_waiter_held_back_by_a_head_starts_when_that_expires(self):
+        """The head could start in time, so it is protected until it gives up."""
+        d = self.deployment(tpm=50_000)
+        await self.admitted(d, 5_000, output=40_000)
+        head = self.admit(d, 42_000, wait=10)
+        await settle()
+        follower = self.admit(d, 5_000, wait=100)
+        await self.clock.advance(9.9)
+        self.assertFalse(head.done() or follower.done())
+
+        await self.clock.advance(0.1)  # Nothing else happens at this moment.
+        with self.assertRaises(AdmissionRejected):
+            head.result()
+        self.assertEqual(follower.result().admitted_at, 1010.0)
 
     async def test_maximum_wait_returns_429_with_retry_hints_and_diagnostics(self):
         d = self.deployment(tpm=10_000)
@@ -564,8 +955,15 @@ class SizeTests(AdmissionTestCase):
 
         # 7,000 of input and 4,096 of output: clamped, so it can still run.
         self.assertEqual(d.admission_cost(estimate(7_000, output=4_096)), 10_000)
+        # The first report may already be a temporary reduction. It limits what
+        # is reserved, but it cannot prove that 12,000 tokens will never fit.
+        self.assertEqual(d.admission_cost(estimate(12_000)), 10_000)
+        # A configured limit can.
+        known = self.controller.deployment(
+            "known", tpm=10_000, rpm=None, settings=AdmissionSettings()
+        )
         with self.assertRaises(AdmissionRejected) as caught:
-            d.admission_cost(estimate(12_000))
+            known.admission_cost(estimate(12_000))
         self.assertEqual(caught.exception.code, "request_exceeds_tpm_budget")
         self.assertEqual(caught.exception.diagnostics["input_lower_bound"], 10_800)
 
@@ -597,6 +995,17 @@ class SizeTests(AdmissionTestCase):
         self.assertEqual(rejected.diagnostics["context_tokens"], 400_000)
         self.assertIn("does not shorten", rejected.message)
         self.assertEqual(d.admission_cost(estimate(390_000)), 390_000)
+
+    def test_remembered_context_alone_never_refuses_a_request(self):
+        """Azure may compact it, so only the request's own text is certain."""
+        d = self.deployment(tpm=100_000, context_tokens=120_000)
+        continued = estimate(151_000, prior=150_000, continuation="known")
+
+        self.assertEqual(d.admission_cost(continued), 100_000)
+        # The same size in the request itself is refused.
+        with self.assertRaises(AdmissionRejected) as caught:
+            d.admission_cost(estimate(151_000))
+        self.assertEqual(caught.exception.code, "context_length_exceeded")
 
     def test_server_side_truncation_is_not_refused_for_its_length(self):
         d = self.deployment(tpm=10_000_000, context_tokens=400_000)
@@ -696,7 +1105,9 @@ class ReportingTests(AdmissionTestCase):
         snapshot = self.controller.snapshot()["deployments"]["astra"]
 
         self.assertEqual(snapshot["configured"], {"tpm": 10_000, "rpm": 100})
+        self.assertEqual(snapshot["local"]["tokens_used"], 10_000)
         self.assertEqual(snapshot["local"]["tokens_used_60s"], 10_000)
+        self.assertEqual(snapshot["local"]["window_seconds"], 60.0)
         self.assertEqual(snapshot["azure"]["remaining_tokens"], 0)
         self.assertEqual(snapshot["queue"]["depth"], 1)
         self.assertEqual(snapshot["queue"]["head_blocked_by"], "tpm")
@@ -712,6 +1123,26 @@ class ReportingTests(AdmissionTestCase):
         self.assertNotIn("conversation", key)
         self.assertEqual(admission.flow_key({}), admission.ANONYMOUS_FLOW)
         self.assertEqual(admission.flow_key({"prompt_cache_key": ""}), "-")
+
+    async def test_every_refusal_is_logged_with_its_code(self):
+        d = self.deployment(tpm=1_000, max_queue=1)
+        with self.assertLogs("foundry.admission", "WARNING") as logs:
+            with self.assertRaises(AdmissionRejected):
+                d.admission_cost(estimate(5_000))
+            await self.admitted(d, 1_000)
+            tasks = [self.admit(d, 1_000, wait=1) for _ in range(2)]
+            await self.clock.advance(1)
+            d.cooldown(60_000)
+            tasks.append(self.admit(d, 1, wait=1))
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        for code in (
+            "request_exceeds_tpm_budget",
+            "queue_full",
+            "queue_timeout",
+            "deployment_cooling_down",
+        ):
+            self.assertEqual(sum(f'"{code}"' in line for line in logs.output), 1, code)
 
     def test_events_are_json_without_request_contents(self):
         with self.assertLogs("foundry.admission", "WARNING") as logs:
@@ -741,6 +1172,47 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(
             AdmissionSettings.from_mapping(astra.as_dict()), astra
         )  # Round-trips through the generated configuration.
+
+    def test_valid_zeros_and_empty_sections_are_kept(self):
+        policy = {
+            "max_wait_seconds": 0,
+            "expected_output_tokens": 0,
+            "image_tokens": 0,
+            "input_safety_margin": 0,
+            "rpm_intervals_seconds": [],
+            "deployments": None,  # The key with nothing under it.
+        }
+        settings = settings_for(policy, "astra")
+        assert settings is not None
+        self.assertEqual(
+            (
+                settings.max_wait_seconds,
+                settings.expected_output_tokens,
+                settings.image_tokens,
+                settings.input_safety_margin,
+            ),
+            (0, 0, 0, 0),
+        )
+        # No short windows: only the minute limits requests.
+        budget = foundry_budget.DeploymentBudget(
+            tpm=None, rpm=60, rpm_intervals=settings.rpm_intervals_seconds
+        )
+        self.assertEqual(budget.request_limits(0.0), [(60.0, 60)])
+
+    def test_the_merged_policy_rejects_what_the_startup_check_does(self):
+        policies: list[Any] = [
+            [],
+            {"deployments": []},
+            {"deployments": ""},
+            {"deployments": 0},
+            {"deployments": {"A": {}, "a": {}}},
+            {"deployments": {"a": []}},
+            {"deployments": {None: {}}},
+            {1: 2, "x": 3},
+        ]
+        for policy in policies:
+            with self.subTest(policy=policy), self.assertRaises(ValueError):
+                settings_for(policy, "unrelated")
 
     def test_invalid_settings_name_the_key(self):
         for values, fragment in (
