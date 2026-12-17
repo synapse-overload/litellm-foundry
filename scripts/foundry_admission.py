@@ -610,7 +610,10 @@ class Deployment:
         self._remove(waiter)
 
         # Azure counts the input on arrival and the output as it is generated.
-        input_part = min(waiter.cost, waiter.estimate.input_reserved)
+        # The input part is the best estimate, without the safety margin: the
+        # margin is this proxy's caution, and taking it as counted by Azure
+        # would hide that much of other clients' usage.
+        input_part = min(waiter.cost, waiter.estimate.input_tokens)
         charge = self.budget.charge(
             waiter.cost, now, waiter.flow, input_tokens=input_part
         )

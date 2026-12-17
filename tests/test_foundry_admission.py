@@ -599,6 +599,27 @@ class SizeTests(AdmissionTestCase):
         self.assertEqual(d.admission_cost(truncating), 500_000)
 
 
+class MarginTests(AdmissionTestCase):
+    async def test_the_safety_margin_is_not_taken_as_counted_by_azure(self):
+        d = self.deployment(tpm=100_000)
+        margined = replace(estimate(20_000), input_reserved=22_000)
+        running = await d.admit(
+            margined,
+            d.admission_cost(margined),
+            flow="-",
+            arrival=self.controller.next_arrival(),
+            deadline=self.clock.now() + 60,
+            call_id=None,
+        )
+
+        # Azure counted our 20,000 and 30,000 of another client's.
+        d.observe(
+            RateLimitHeaders(limit_tokens=100_000, remaining_tokens=50_000), running
+        )
+
+        self.assertEqual(d.budget.external_at(self.clock.now())[0], 30_000)
+
+
 class ReservationTests(AdmissionTestCase):
     async def test_failure_outcomes_release_what_azure_did_not_use(self):
         d = self.deployment(tpm=100_000, rpm=1_000, rpm_intervals_seconds=[])
