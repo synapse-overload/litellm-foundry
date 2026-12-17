@@ -113,10 +113,18 @@ cooldown is honored.
   to read. That is too weak to settle the question either way. The design
   handles both, and the `continuation_known` and `continuation_unknown`
   counters in `proxy status` show what a real session sends.
-- [Verified, measured] tiktoken is installed as a LiteLLM dependency, but its
-  `o200k_base` vocabulary is not bundled: first use downloads about 5 MB from
-  `openaipublic.blob.core.windows.net`. That would break the proxy's offline
-  start, and the tokenizer of these deployments is not published anyway.
+- [Verified, `litellm_core_utils/default_encoding.py` and a run with the
+  network blocked] The pinned LiteLLM bundles tiktoken's `o200k_base`
+  vocabulary and points `TIKTOKEN_CACHE_DIR` at it on import, so the tokenizer
+  loads offline, in about 0.6 s. It counts 10 to 24 MB of text per second and
+  releases the GIL, so a large body can be counted in a worker thread
+  [Measured, tiktoken 0.14.0, Python 3.15.3]. An earlier version of this note
+  claimed the vocabulary needed a download; that was wrong, and the byte
+  heuristic it justified produced refusals Azure would not make (see
+  Estimation).
+- [Unverified] Whether the deployed GPT-6.x models use `o200k_base`. Their
+  tokenizer is not published, so the counts are calibrated against reported
+  usage, and refusals keep a tolerance.
 
 ## Design
 
@@ -169,10 +177,12 @@ generated, so the output leaves the window a minute after the response rather
 than after the admission.
 
 A sliding window that never exceeds the limit is also safe if Azure uses a
-token bucket that refills at TPM/60 per second instead of a window [Inferred]:
-a bucket only runs dry when usage over some interval exceeds TPM plus the
+token bucket that refills at TPM/60 per second instead of a window, provided
+the bucket holds at least one minute's worth, TPM tokens [Inferred]: a bucket
+of that size only runs dry when usage over some interval exceeds TPM plus the
 refill over that interval, and over any interval of up to 60 seconds the
-window already caps usage at TPM.
+window already caps usage at TPM. A smaller bucket would refuse bursts the
+window allows; the 1 and 10 second request windows are the only burst pacing.
 
 To find when a waiting request can start, the budget uses the fact that every
 constraint only loosens while no new request is admitted: charges leave the
@@ -183,10 +193,16 @@ Because fitting is also monotone in cost, the timer only needs that answer for
 the head of the queue and for the cheapest other waiter. A randomized check of
 2,000 budgets against a 10 ms brute-force scan found no case where the computed
 time was refused, later than the scan, or followed by a refusal. On a saturated
-1,500 RPM deployment with 64 waiters, one scheduling pass takes about 5 ms
-[Measured, Python 3.15.3 on this container's CPU]; an earlier version that
-searched over candidate times took 138 ms, which would have stalled every
-stream on the event loop.
+1,500 RPM deployment with 64 waiters, one scheduling pass takes 3 to 4 ms, and
+12 ms at 6,000 RPM [Measured, Python 3.15.3 on this container's CPU]; an
+earlier version that searched over candidate times took 138 ms, which would
+have stalled every stream on the event loop.
+
+A charge records whether its tokens are reported usage. Only then is all of
+it taken as counted by Azure; of a request still running, or one that ended
+without usage after a timeout or a disconnect, only the input is. The rest of
+such a reservation is this proxy's caution, and counting it as seen would hide
+other clients' usage.
 
 ### Azure observations
 
@@ -221,17 +237,23 @@ applies directly.
 
 ### Estimation
 
-The estimator walks the request body and counts UTF-8 bytes of every text
-field: instructions, messages, tool definitions and their JSON schemas, tool
-calls and outputs, and reasoning items. It divides by 3 bytes per token, which
-overestimates English prose and is close for JSON and code [Inferred from a
-tiktoken measurement of a JSON tool schema at 3.33 characters per token].
-Per deployment, an exponentially weighted ratio of reported `input_tokens` to
-the raw estimate corrects the systematic error after a few responses. It
-learns only from requests whose whole input is that text: no continuation, no
-images and no files. Otherwise the error of the other parts, such as a
-100,000-token remembered context, would be credited to a few hundred tokens of
-new text and multiplied accordingly.
+The estimator walks the request body and collects the model-visible text:
+instructions, messages, tool calls and their outputs, and reasoning summaries.
+It counts that text with the bundled `o200k_base` tokenizer, in a worker
+thread when the body holds more than 64 KB of text. Tool definitions and
+output schemas are counted the same way but kept apart, because Azure
+presents them to the model in its own format; encrypted reasoning is counted
+by its decoded size. Per deployment, an exponentially weighted ratio of
+reported `input_tokens` to this count corrects the systematic error after a
+few responses. It learns only from requests whose whole input is in the body:
+no continuation, no images and no files. Otherwise the error of the other
+parts, such as a 100,000-token remembered context, would be credited to a few
+hundred tokens of new text and multiplied accordingly.
+
+If the tokenizer cannot be loaded, UTF-8 bytes at 3 per token stand in. That
+errs high for prose and code, which is safe for a reservation, but bytes give
+no lower bound: a line of 80 `=` signs is one token. Without a tokenizer,
+text therefore never contributes to a refusal.
 
 Images and inline files are estimated apart from the text. An image costs a
 configurable fixed amount (1,536 tokens by default, 85 at low detail). An
@@ -270,23 +292,44 @@ runs.
   itself. The proxy never truncates anything.
 
 A refusal is final, so the lower bound counts only what the request certainly
-holds: the remembered context, the smaller of the raw and calibrated text
-estimates less a tolerance (5% when calibrated, 25% before), and every image at
-the low-detail minimum. Files and a guessed continuation context count for
-nothing. A drifting calibration can therefore delay requests, but never refuse
-one.
+holds: the remembered context, which Azure reported; the tokenized visible
+text, scaled down if calibration found the deployment counts fewer tokens than
+`o200k_base`, less a tolerance for tokenizer differences (10%, or 5% once
+calibrated); and every image at the low-detail minimum. Tool schemas,
+encrypted reasoning, per-item framing, files, a guessed continuation context
+and, on a known continuation, the re-sent `instructions` count for nothing:
+OpenAI documents that instructions are not carried over, so they are already
+part of the remembered context [Inferred for Azure]. On seven kinds of content,
+from prose to separator lines, the bound is 0.90 of the `o200k_base` count.
+Whether that holds for the deployed models depends on how far their tokenizer
+differs from `o200k_base` [Unverified]; a tokenizer that counted more than 10%
+fewer tokens would let an early refusal through, and calibration only narrows
+that once responses have been observed.
+
+Without a configured TPM, Azure's reported `x-ratelimit-limit-tokens` is the
+budget for both the clamp and the refusal. The refusal's diagnostics include
+the lower bound it compared.
 
 ### Queue and fairness
 
 Each deployment has a bounded queue (default 64 waiters) served by a single
 timer. When capacity is short, one waiter is selected as the head and keeps
-that position until it is admitted or leaves. The head is chosen from the flow
-that consumed the fewest tokens in the last minute, oldest first. A flow is the
-request's `prompt_cache_key` when present; requests without one share a single
-FIFO flow. Other waiters may start before the head only when doing so does not
-delay the head's earliest start (backfilling), so a large request is never
-starved by a stream of small ones. A head that cannot start before its own
-deadline is not protected, since it will expire anyway.
+that position until it is admitted or leaves. The head is the request whose
+flow would have used the fewest tokens in the last minute once it runs: the
+flow's recent usage plus the request's cost, which is weighted fair queueing.
+Ranking by recent usage alone favoured sessions that send small requests. A
+flow is the request's `prompt_cache_key` when present; requests without one
+share a single FIFO flow. A waiting flow's usage falls as its charges leave the
+window, so no flow waits much longer than a window for its turn.
+
+Other waiters may start before the head only when that does not delay the
+head's earliest start (backfilling), so a large request is never starved by a
+stream of small ones. The head's start computed from the current reservations
+is pessimistic, because running requests usually settle far below them. So
+when the head could start sooner if running requests settled at their input
+alone, nothing backfills: what the settlements free goes to the head. A head
+that misses its deadline even under that assumption is doomed and is not
+protected, since holding capacity for it would waste it.
 
 Each pass of the scheduler first grants what fits, then expires the waiters
 whose wait has ended, and grants again if one expired, because an expired head
@@ -341,27 +384,36 @@ headers, as external traffic.
 
 ## Measured effect
 
-`tests/test_admission_simulation.py` runs six saturating agent sessions
-against a fake deployment that enforces a sliding 100,000-TPM window, counts
-input at arrival and output at completion, and reports accurate headers. Over
-ten simulated minutes:
+`tests/test_admission_simulation.py` runs six saturating agent sessions, each
+naming its conversation with `prompt_cache_key`, against a fake deployment
+that enforces a sliding 100,000-TPM window, counts input at arrival and output
+at completion, and reports accurate headers. Over ten simulated minutes:
 
 | Scenario | Policy | Upstream 429s | Tokens served |
 | --- | --- | --- | --- |
-| Deployment to itself | Admission controller | 0 | 94% of TPM |
+| Deployment to itself | Admission controller | 0 | 93% of TPM, sessions within 22% of each other |
 | Deployment to itself | Previous wrapper | about 230 | 96% of TPM |
-| Another client uses 30% | Admission controller | 1 | 95% of what is left |
-| Another client uses 30% | Previous wrapper | about 235 | 99% of what is left |
+| Another client uses 30% | Admission controller | 1 | 94% of what is left |
+| Another client uses 30% | Previous wrapper | about 235 | not compared |
 
 The previous wrapper is modelled as it was: one cooldown shared by the
 deployment's requests, the longer retry hint plus up to a second of jitter,
 and LiteLLM's local limiter, which compared a counter keyed by the UTC minute
 with the TPM and charged it only after a response succeeded. It fills a little
 more of the window by sending requests until Azure refuses them, and Azure
-counts each refusal against the deployment's rate limit. The controller's
-remaining few percent are the price of the window guard and the input margin.
-The simulation is a model of Azure, not a measurement of it, and it does not
-exercise RPM limits, streams that outlast the window, or reordered responses.
+counts each refusal against the deployment's rate limit. Its share of what
+another client leaves is not compared, because the fake checks only a
+request's input on arrival: outputs can push the window past the limit, so a
+wrapper that overshoots can appear to use more than all of it. The
+controller's remaining few percent are the price of the window guard, the
+input margin, and holding capacity for a queue head while running requests
+settle.
+
+The simulation is a model of Azure, not a measurement of it. It dates every
+response's headers at the request's arrival, which is the design's own
+assumption, so the controller's result partly confirms itself there. It does
+not exercise RPM limits, streams that outlast the window, or reordered
+responses.
 
 An earlier version of this table, and the message of commit `1900ac3`, compared
 against a model in which each session retried on its own and reported about
@@ -386,3 +438,8 @@ sixfold.
 - The context limit is known only when LiteLLM's model map knows the base model
   or the policy sets `context_tokens`; otherwise only Azure detects overflow.
 - `x-ratelimit-reset-*` units are undocumented; see above.
+- The deployed models' tokenizer may differ from `o200k_base`; refusals keep a
+  10% tolerance for that, which is a judgement, not a measurement.
+- While a queue head waits for running requests to settle, small requests
+  that would fit wait too. That trades a little throughput, about one point in
+  the simulation, for never letting them take what the head needs.

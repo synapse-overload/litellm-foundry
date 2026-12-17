@@ -141,9 +141,10 @@ facts it relies on, and its limitations.
 - **Estimate.** Before admission the proxy estimates the request's tokens from
   its whole body: instructions, conversation history, tool definitions and
   schemas, tool calls and outputs, images at a fixed cost and inline files at
-  a rough rate. It uses about three bytes per token at first and calibrates
-  the ratio per deployment from the usage Azure reports for plain text
-  requests. A request that continues an earlier response with
+  a rough rate. Text is counted with the `o200k_base` tokenizer that LiteLLM
+  bundles, which works offline; the count is calibrated per deployment from
+  the usage Azure reports for plain text requests, because the deployed
+  models' own tokenizer is not published. A request that continues an earlier response with
   `previous_response_id` is charged that response's remembered context as well.
   Output is reserved as a high percentile of recently observed outputs, not as
   `max_output_tokens`, because Azure counts the tokens actually generated.
@@ -161,10 +162,11 @@ facts it relies on, and its limitations.
   Azure confirms or restores it. An older response never overrides a newer one.
 - **Queue.** A request that does not fit waits in its deployment's queue
   (64 requests by default) for up to three minutes, including any retries. The
-  queue serves the conversation that used the least capacity in the last minute
-  first, identified by the request's `prompt_cache_key`, and otherwise in
-  arrival order. Small requests may start early only if that does not delay the
-  request at the head. A client that disconnects leaves the queue at once.
+  queue shares capacity between conversations by fair queueing, identified by
+  the request's `prompt_cache_key`, and otherwise serves requests in arrival
+  order. Small requests may start early only if that cannot delay the request
+  at the head, including when running requests are about to free capacity for
+  it. A client that disconnects leaves the queue at once.
 
 | Situation | Response |
 | --- | --- |
@@ -173,9 +175,10 @@ facts it relies on, and its limitations.
 | The estimated input alone exceeds the deployment's whole TPM | HTTP 413 `request_exceeds_tpm_budget`, at once |
 | The estimated input exceeds the model's context window | HTTP 400 `context_length_exceeded`, at once |
 
-The two immediate refusals count only what the request certainly holds: text at
-the lower of the raw and calibrated estimates, images at their minimum, and
-files not at all. They include diagnostics (estimated input, output
+The two immediate refusals count only what the request certainly holds: the
+tokenized text less a 10% tolerance for tokenizer differences, images at their
+minimum, and tool schemas, files and re-sent instructions not at all. Without
+a tokenizer, text never causes a refusal. They include diagnostics (estimated input, output
 reservation, admission cost, effective TPM, context limit and reason), and
 never contain request text. The proxy never shortens a
 conversation. The context limit comes from LiteLLM's model map or from
