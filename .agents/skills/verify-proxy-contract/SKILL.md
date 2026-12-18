@@ -1,0 +1,51 @@
+---
+name: verify-proxy-contract
+description: Verify the local proxy's assumptions about the pinned LiteLLM Azure adapter when changing the dependency pin, request wrapper, streamed callbacks, or admission accounting.
+---
+
+# Verify the proxy contract
+
+Start with the assumption the change touches, in `scripts/foundry_backoff.py`
+or `docs/admission-control.md`, and state it as an observable outcome, such as
+"a converted Chat stream's rate-limit headers reach the budget before its first
+byte" or "a stream that ends without usage keeps its reservation". Then choose
+evidence at the boundary where that assumption could break:
+
+| Claim | Smallest useful check from the repository root |
+| --- | --- |
+| The Responses adapter exposes stream headers, and its callback settles reported usage | `uv run --locked test tests.test_foundry_backoff.AzureAdapterContractTests` |
+| The generated routes (Responses, Chat converted to Responses, native Chat) report Azure's headers, settle their own usage under a shared call id, and tell Azure's usage from LiteLLM's estimate | `uv run --locked test tests.test_foundry_routes` |
+| A cancellation, retry, refusal, late header or callback changes local state correctly | The matching case in `tests.test_foundry_backoff`, `tests.test_foundry_admission` or `tests.test_foundry_budget`, with the fake clock |
+| A scheduling change keeps its invariants and its throughput | `uv run --locked test tests.test_admission_stress tests.test_admission_simulation` |
+| Large bodies are counted off the event loop, within the queue's limits | `uv run --locked test tests.test_foundry_counting` |
+
+For a pin change, run all of these even if the unit tests pass, and check the
+LiteLLM internals the proxy depends on. A changelog will not announce changes
+to them:
+
+- `common_request_processing.route_request`, which the server entry point wraps.
+- `responses.streaming_iterator._estimate_usage_safely` and the `request_data`
+  it receives; the entry point wraps it to mark usage LiteLLM estimated.
+- The stream attributes `_source_stream`, `completion_stream` and
+  `streaming_response`, which `upstream_headers` walks to find Azure's headers.
+- `model_call_details`, which carries each attempt's token to the callbacks.
+- `ProxyException.to_dict` and the proxy's exception handler, which put the
+  refusal code into `error.code`.
+
+Keep the pinned adapter and its callbacks real and fake only the HTTP exchange,
+with `httpx.MockTransport` or a loopback server as in
+`tests/test_foundry_routes.py`. A mocked `route_request` or a callback called by
+hand cannot verify the contract. Use synthetic requests and credentials, never
+saved provider settings, Azure CLI or billable inference, and never start, stop
+or reconfigure a proxy someone is using: an end-to-end check gets its own
+`127.0.0.1` port and a temporary key file. Do not unlock dependencies to make a
+check pass.
+
+Behaviour is tested with the fake clock. A claim about speed needs the same
+workload on the old and the new code, on the same machine, with nothing else
+running; `git archive <commit>` gives the old code without another worktree.
+
+Report the pin, the checks run, what they observed, and what remains an
+assumption about Azure or Copilot. If a documented assumption changed, update
+its evidence in `docs/admission-control.md` as part of the change, not during
+review.

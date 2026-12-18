@@ -27,7 +27,7 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `scripts/foundry_budget.py`, `scripts/foundry_estimate.py`, `scripts/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
 | `main.bicep`, `foundry-models.json` | infrastructure and the pinned models |
 | `docs/admission-control.md` | why admission control works the way it does |
-| `.agents/skills/` | third-party agent skills for this project only; see its `README.md` |
+| `.agents/skills/` | shared project workflows and vendored Foundry skill; see its `README.md` |
 
 ## Commands
 
@@ -70,9 +70,11 @@ The earliest commits predate this rule.
 
 ## Agent skills and prompts
 
-Keep project-specific skills, agents and prompts inside this repository
-(`.agents/skills/`, `.github/`), never in the home directory, where they would
-apply to every project.
+Keep project-specific skills, agents and prompts in this repository, never
+in the home directory. Write skills in `.agents/skills/`, which Copilot CLI and
+Codex read; Claude Code finds each through an entry in `.claude/skills/` with
+the same name and description. `tests/test_agent_skills.py` checks that they
+agree. See `.agents/skills/README.md`.
 
 ## Never commit
 
