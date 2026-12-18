@@ -1,6 +1,8 @@
 import asyncio
+from collections.abc import AsyncIterable
 from contextlib import contextmanager
 from datetime import UTC, datetime
+import json
 import math
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +14,7 @@ import httpx
 
 with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy import common_request_processing, proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1183,6 +1186,70 @@ def proxy_app(handler, route):
         ),
     ):
         yield app
+
+
+class AzureAdapterContractTests(BackoffTestCase):
+    async def test_stream_headers_precede_usage_settlement_by_the_real_callback(self):
+        """Replace only the HTTP transport, not the adapter or logging callback."""
+        deployment = self.configure()
+        body = {"input": "hello", "litellm_call_id": "adapter-contract"}
+        # Without the router, use the base model: unknown aliases fake streaming.
+        model = "gpt-6.2-astra"
+
+        def azure(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/openai/v1/responses")
+            self.assertIs(json.loads(request.content)["stream"], True)
+            completed = {
+                "type": "response.completed",
+                "sequence_number": 1,
+                "response": {
+                    "id": "resp_fixture",
+                    "object": "response",
+                    "created_at": 1,
+                    "model": model,
+                    "status": "completed",
+                    "output": [],
+                    "usage": {
+                        "input_tokens": 1234,
+                        "output_tokens": 56,
+                        "total_tokens": 1290,
+                    },
+                },
+            }
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream", **RATE_LIMIT_HEADERS},
+                text=f"data: {json.dumps(completed)}\n\ndata: [DONE]\n\n",
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(azure)) as client:
+            self.enterContext(
+                patch.object(litellm, "_async_success_callback", [self.handler])
+            )
+
+            async def dispatch():
+                return await litellm.aresponses(
+                    model=f"azure/{model}",
+                    api_base="http://127.0.0.1/openai/v1",
+                    api_key="test-only",
+                    client=AsyncHTTPHandler(client=client),
+                    stream=True,
+                    **body,
+                )
+
+            stream = await self.handler.run("astra", dispatch, body)
+            self.assertEqual(deployment.snapshot()["azure"]["remaining_tokens"], 90_000)
+            self.assertIn(body["litellm_call_id"], self.controller.by_call_id)
+            assert isinstance(stream, AsyncIterable)
+            async for _ in stream:
+                pass
+
+            # LiteLLM dispatches success logging in a background task.
+            async with asyncio.timeout(5):
+                while body["litellm_call_id"] in self.controller.by_call_id:
+                    await asyncio.sleep(0.01)
+        self.assertEqual(deployment.counters["settled_success"], 1)
+        self.assertEqual(deployment.budget.tokens_used(self.clock.now()), 1290)
 
 
 class ProxyIntegrationTests(BackoffTestCase):
