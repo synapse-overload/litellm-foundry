@@ -14,8 +14,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SHARED = ROOT / ".agents" / "skills"
 CLAUDE = ROOT / ".claude" / "skills"
-# Kept exactly as published upstream; not offered to Claude Code.
-VENDORED = {"microsoft-foundry"}
 
 # From the Agent Skills format that all three agents read.
 NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
@@ -51,7 +49,7 @@ class AgentSkillTests(unittest.TestCase):
                 self.assertLessEqual(len(description), MAXIMUM_DESCRIPTION)
 
     def test_claude_code_finds_every_project_skill_as_the_others_do(self):
-        shared = {name for name in skills(SHARED) if name not in VENDORED}
+        shared = set(skills(SHARED))
         self.assertEqual(set(skills(CLAUDE)), shared)
 
         for name in sorted(shared):

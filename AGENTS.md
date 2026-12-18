@@ -27,7 +27,8 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `scripts/foundry_budget.py`, `scripts/foundry_estimate.py`, `scripts/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
 | `main.bicep`, `foundry-models.json` | infrastructure and the pinned models |
 | `docs/admission-control.md` | why admission control works the way it does |
-| `.agents/skills/` | shared project workflows and vendored Foundry skill; see its `README.md` |
+| `.agents/skills/` | skills shared by Copilot CLI, Codex and Claude Code; see its `README.md` |
+| `.agents/vendor/` | the vendored Microsoft Foundry skill, which no agent loads on its own |
 
 ## Commands
 
