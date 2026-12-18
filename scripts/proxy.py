@@ -24,6 +24,7 @@ import yaml
 
 if TYPE_CHECKING or __package__:
     from .foundry_deployments import effective_config
+    from .foundry_proxy_server import STATUS_PATH
     from .private_files import _reject_links, atomic_write
     from .upstream_credentials import (
         BASE_VAR,
@@ -34,6 +35,7 @@ if TYPE_CHECKING or __package__:
 else:
     # Run directly from the scripts directory, without the package.
     from foundry_deployments import effective_config
+    from foundry_proxy_server import STATUS_PATH
     from private_files import _reject_links, atomic_write
     from upstream_credentials import BASE_VAR, KEY_VAR, legacy_pair, responses_endpoint
 
@@ -373,26 +375,29 @@ def check_models(
 
 def _listed_models(port: int, token: str, *, timeout: float) -> set[str]:
     """Read the model IDs from the proxy's /v1/models endpoint."""
+    document = _get_json(port, token, "/v1/models", timeout=timeout)
+
+    models = document.get("data") if isinstance(document, dict) else None
+    if not isinstance(models, list) or not all(
+        isinstance(model, dict) and isinstance(model.get("id"), str) for model in models
+    ):
+        raise ValueError("Local proxy returned an invalid /v1/models catalog.")
+
+    return {model["id"] for model in models}
+
+
+def _get_json(port: int, token: str, path: str, *, timeout: float) -> Any:
+    """GET a JSON document from the local proxy with the client key."""
     connection = HTTPConnection(HOST, port, timeout=timeout)
     try:
         headers = {"Authorization": f"Bearer {token}"}
-        connection.request("GET", "/v1/models", headers=headers)
+        connection.request("GET", path, headers=headers)
 
         response = connection.getresponse()
         if response.status != 200:
-            raise ValueError(
-                f"Local proxy returned HTTP {response.status} for /v1/models."
-            )
+            raise ValueError(f"Local proxy returned HTTP {response.status} for {path}.")
 
-        document = json.load(response)
-        models = document.get("data") if isinstance(document, dict) else None
-        if not isinstance(models, list) or not all(
-            isinstance(model, dict) and isinstance(model.get("id"), str)
-            for model in models
-        ):
-            raise ValueError("Local proxy returned an invalid /v1/models catalog.")
-
-        return {model["id"] for model in models}
+        return json.load(response)
     finally:
         connection.close()
 
@@ -404,6 +409,13 @@ def check(
     token = proxy_key(existing_key or PROXY_KEY)
     check_models(port, token, expected)
     print(f"Local proxy is ready: {', '.join(sorted(expected))}")
+
+
+def status(port: int, existing_key: Path | None = None) -> None:
+    """Print the running proxy's per-deployment admission state as JSON."""
+    token = proxy_key(existing_key or PROXY_KEY)
+    document = _get_json(port, token, STATUS_PATH, timeout=10)
+    print(json.dumps(document, indent=2))
 
 
 # --- Launching an isolated Copilot session ------------------------------------
@@ -630,6 +642,9 @@ def _parser() -> argparse.ArgumentParser:
     probe = commands.add_parser(
         "check", help="read /v1/models without running inference"
     )
+    report = commands.add_parser(
+        "status", help="show each deployment's rate-limit budget and queue"
+    )
 
     managed = commands.add_parser(
         "launch",
@@ -654,13 +669,13 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--credentials", type=Path, help="use this file instead of auto-discovery"
         )
-    for command in (serve, probe):
+    for command in (serve, probe, report):
         command.add_argument(
             "--existing-proxy-key",
             type=Path,
             help="reuse a session's local proxy key file; never create or replace it",
         )
-    for command in (setup, serve, probe):
+    for command in (setup, serve, probe, report):
         command.add_argument(
             "--port", type=int, default=4000, help="loopback port (default: 4000)"
         )
@@ -692,6 +707,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "configure":
             configure(args.providers_file, args.port, args.credentials)
+        elif args.command == "status":
+            status(args.port, args.existing_proxy_key)
         else:
             check(args.port, args.existing_proxy_key, args.credentials)
     except (OSError, ValueError, HTTPException, yaml.YAMLError) as error:

@@ -1,6 +1,2 @@
-* text=auto
-*.py text eol=lf
-*.yaml text eol=lf
-*.lock text eol=lf
-# Vendored skills keep their published bytes on every platform.
-.agents/skills/** -text
+# Vendored files stay byte for byte as published upstream.
+/.agents/vendor/** -text

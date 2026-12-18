@@ -1,43 +1,47 @@
-# Vendored agent skills
+# Project skills
 
-Third-party skills that apply to this project only. Coding agents that read
-`.agents/skills/` pick them up here and not in other projects.
+Skills are procedures an agent loads when a task calls for them, in the open
+Agent Skills format: a folder with a `SKILL.md` whose `name` and `description`
+decide when it is used. Rules that apply to every change belong in
+[`AGENTS.md`](../../AGENTS.md), which all three agents used here read.
 
-Do not edit them by hand. To update one, replace its folder with the upstream
-copy and update this file.
+| Agent | Reads skills from |
+| --- | --- |
+| GitHub Copilot CLI | `.agents/skills/` |
+| OpenAI Codex CLI | `.agents/skills/` |
+| Claude Code | `.claude/skills/` only |
 
-## microsoft-foundry
+Checked on 2026-12-18 with Copilot CLI 1.0.128 (`copilot skill list`), Codex CLI
+0.177.3 and Claude Code 2.1.352. For Claude Code, each skill has a short entry
+in `.claude/skills/` that repeats its `name` and `description` and points here.
+A symbolic link would need developer mode on Windows, and Git checks links out
+as plain text files without it.
 
-- Source: <https://github.com/microsoft/azure-skills>, under
-  `.github/plugins/azure-skills/skills/microsoft-foundry`
-- Version: 1.2.40 (from its `SKILL.md`), installed 2026-12-13
-- License: MIT (Massachusetts Institute of Technology license), reproduced below
+To add or change a skill, edit it here, give the Claude Code entry the same
+frontmatter, and run `uv run test tests.test_agent_skills`, which fails when
+they differ.
 
-The skill tells agents to run its `scripts/check-and-setup-dependencies` script
-first. That script requires the Azure Developer CLI (command-line interface) and
-installs its `microsoft.foundry` and `azure.ai.evaluations` extensions if they
-are missing.
+- [failure-path-reviewer](failure-path-reviewer/SKILL.md): read-only review of
+  interrupted, cancelled, or repeated operations.
+- [verify-proxy-contract](verify-proxy-contract/SKILL.md): offline evidence for
+  changes to the LiteLLM adapter and proxy accounting.
 
-```text
-MIT License
+## The reviewer role
 
-Copyright 2025 (c) Microsoft Corporation.
+One role exists: `failure-path-reviewer`, an independent reviewer that
+follows the skill of the same name in a fresh context. Implementation roles
+would only repeat [`AGENTS.md`](../../AGENTS.md). Each agent has its own file
+format, and only two of them can take away the tools to edit:
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+| Agent | File | Read-only by |
+| --- | --- | --- |
+| Claude Code | `.claude/agents/failure-path-reviewer.md` | its tools: `Read`, `Grep`, `Glob` |
+| Copilot CLI | `.github/agents/failure-path-reviewer.agent.md` | its tools: `read`, `search` |
+| Codex | `.codex/agents/failure-path-reviewer.toml` | its instructions only |
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Without a shell it cannot run `git diff`, so pass it the diff or the commit
+range. The three files share their name, description and instructions, which
+`tests/test_agent_skills.py` checks.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE
-```
+The vendored `microsoft-foundry` skill is kept in
+[`.agents/vendor/`](../vendor/README.md), where no agent loads it on its own.

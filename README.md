@@ -122,22 +122,123 @@ the key that an already-open session's provider reads, without creating or
 replacing it. `check` accepts the same option. Do **not** rerun `configure` or
 replace the key while that session is open.
 
-### How 429 retries work
+### How rate limiting works
 
-With `uv run proxy start` or `uv run proxy launch`, the
-[proxy](scripts/foundry_backoff.py) keeps the original inference request open
-when LiteLLM's local TPM/RPM check or Azure temporarily throttles it. Local
-minute counters are retried after the next UTC minute boundary. For Azure
-throttles the proxy honors `Retry-After` and `retry-after-ms` (the longer
-hint wins), or waits 31 seconds without a valid hint. Requests for the same
-deployment share the cooldown; other deployments can keep serving requests.
+With `uv run proxy start` or `uv run proxy launch`, an
+[admission controller](scripts/foundry_admission.py) decides when each
+Responses or Chat Completions request may be sent to Azure. Each deployment has
+its own budget, queue and counters, so one full queue never holds up another.
+[docs/admission-control.md](docs/admission-control.md) records the design, the
+facts it relies on, and its limitations.
 
-The proxy retries only before a response stream starts and won't wait past
-a three-minute retry window or keep retrying a disconnected client. If the
-wait would exceed that window, it returns HTTP 429 with retry headers. Waiting
-cannot make a request larger than the deployment can accept fit its limit.
-LiteLLM's router retries for other errors are unchanged. Launching an exported
-config directly with the stock `litellm` command does not install this behavior.
+- **Budget.** The TPM and RPM limits in the deployment snapshot, lowered by any
+  local cap, are the starting estimate. Usage is counted in sliding windows of
+  a minute plus a second, so capacity returns about 61 seconds after it was
+  used rather than at a UTC minute boundary. The proxy counts input from the
+  request and output from the response; Azure documents which tokens count, not
+  when, so that timing is a model. Requests are also paced over
+  1 and 10 seconds (RPM/60 and RPM/6, at least one), because Azure evaluates
+  RPM over windows of that length.
+- **Estimate.** Before admission the proxy estimates the request's tokens from
+  its whole body: instructions, conversation history, tool definitions and
+  schemas, tool calls and outputs, images at a fixed cost and inline files at
+  a rough rate. Text is counted with the `o200k_base` tokenizer that LiteLLM
+  bundles, which works offline; the count is calibrated per deployment from
+  the usage Azure reports for plain text requests, because the deployed
+  models' own tokenizer is not published. A request that continues an earlier
+  response with `previous_response_id` is charged that response's remembered
+  context as well, less its instructions. Large requests are counted in worker
+  threads, which is part of their waiting time.
+  By default, output is reserved as a high percentile of recently observed
+  outputs (4,096 tokens until there are enough), not as `max_output_tokens`,
+  because Azure counts the tokens actually generated.
+- **Reservation.** Admission reserves the estimate atomically, so concurrent
+  requests cannot all claim the same capacity. When the response completes, the
+  reservation is replaced by Azure's reported usage. A response without usage, a
+  stream whose client disconnects, and a request that times out or meets a
+  server error keep the whole reservation, because Azure may have used it. Like
+  any other usage it stops counting after 61 seconds, although `proxy status`
+  lists the reservation as active until the request ends, or for 30 minutes if
+  nothing ever reports its end.
+- **Azure's headers.** The `x-ratelimit-*` headers of a response adjust the
+  budget before any capacity it frees is given to a waiting request. Usage that
+  Azure counted beyond what this proxy sent, such as traffic from other
+  clients, is checked against Azure's own limit, so a local cap is not reduced
+  by it. It is assumed to continue until Azure's reset time, or for a minute,
+  unless a newer response says otherwise. A reported limit below the configured
+  one is treated as a temporary reduction for two minutes unless Azure confirms
+  or restores it. Without a configured limit, the highest one Azure has
+  reported takes its place. An older response never overrides a newer one.
+- **Queue.** A request that does not fit waits in its deployment's queue (64
+  requests by default) for up to three minutes, including any retries. The queue
+  shares capacity between conversations by fair queueing, identified by the
+  request's `prompt_cache_key`, and keeps arrival order within a conversation.
+  Requests without a key count as one conversation. Priority grows with waiting
+  time, so later requests cannot keep overtaking a large one; how long it waits
+  still depends on what was queued before it. A request that does not fit yet is
+  not passed by smaller ones that would probably delay it, also when running
+  requests are about to free capacity for it. A client that disconnects leaves
+  the queue at once, and a request whose time is up is never sent.
+
+| Situation | Response |
+| --- | --- |
+| The request fits now, or within the wait limit | Sent to Azure unchanged |
+| No capacity within the wait limit, or the queue is full | HTTP 429 `queue_timeout` or `queue_full`, with `Retry-After` and `retry-after-ms` |
+| A cooldown after an Azure 429 outlasts the wait limit | HTTP 429 `deployment_cooling_down`, at once, with the same headers |
+| Azure refused the request and it cannot be retried in time | Azure's own 429, with a retry time that also covers the proxy's queue |
+| The text alone exceeds the deployment's whole configured TPM | HTTP 413 `request_exceeds_tpm_budget`, at once |
+| The text alone exceeds the model's context window | HTTP 400 `context_length_exceeded`, at once |
+
+The code is in the JSON body's `error.code`, where OpenAI-compatible clients
+look for it. How Copilot reacts to each code has not been verified.
+
+The two immediate refusals count only text the model certainly reads in this
+request: instructions, messages, and tool calls with their results, less a 10%
+tolerance for tokenizer differences. Images, files, tool schemas, reasoning,
+search results, citations and the context behind `previous_response_id` are
+reserved for but never cause a refusal, and neither does text when no tokenizer
+is available. That makes a wrong refusal unlikely, not impossible, because Azure
+publishes neither its tokenizer nor how it assembles a request. The refusals
+include diagnostics (estimated input and the part relied on, output reservation,
+admission cost, effective TPM, context limit and reason), and never contain
+request text. The proxy never shortens a conversation. The context limit comes
+from LiteLLM's model map or from `context_tokens` in the policy file. A request
+with `truncation: "auto"` is not refused for its size, because Azure then
+shortens it instead.
+
+**Azure 429s.** A 429 from Azure is classified as TPM, RPM, temporarily
+reduced limit, backend capacity, or other. The proxy honors `Retry-After` and
+`retry-after-ms` (the longer hint wins, plus up to one second of jitter).
+Without a hint it backs off exponentially with jitter, from one or two seconds
+up to a minute; 429s from one burst count as one step. The cooldown is shared
+by the deployment's requests, and the retried request keeps the priority it had
+earned by waiting. The proxy retries only before a
+response stream starts, and LiteLLM's router does not retry 429s itself.
+Launching an exported config with the stock `litellm` command does not install
+any of this behavior.
+
+**Diagnostics.** While the proxy runs, `uv run proxy status` prints each
+deployment's configured and effective limits, local and Azure-reported
+remaining capacity, queue depth and wait times, active reservations, estimator
+accuracy, and counters such as 429 kinds, cancellations and continuations. It
+accepts the same `--port` and `--existing-proxy-key` options as `check`. Local
+usage covers `window_seconds` (61), and `retries` counts attempts actually sent
+again. The proxy logs refusals and Azure 429s as JSON on stderr. Set
+`FOUNDRY_ADMISSION_LOG_LEVEL` before starting it to log more: `INFO` adds
+requests that had to queue and their admission, `DEBUG` also those admitted at
+once and every settlement. Logs and diagnostics contain counts and codes only,
+never prompts or keys.
+
+**Settings.** The optional `foundry_admission` section in
+[`litellm.policy.yaml`](litellm.policy.yaml) changes the wait limit, queue size,
+output reservation policy (`observed`, `maximum` or `none`), safety margin,
+short RPM windows, and per-deployment context limits. The proxy validates it at
+startup. `max_wait_seconds: 0` sends what fits at once and refuses the rest;
+large requests are then estimated from their size instead of being counted.
+
+**One process.** The accounting lives in the proxy process, which refuses to
+start with more than one worker. Two proxies that share a deployment see each other only
+through Azure's headers, as external traffic.
 
 **Azure API versions:** the pinned adapter sends
 `/openai/v1/responses?api-version=preview` for this catalog.
@@ -169,11 +270,12 @@ API versions on the assumption that a different version guarantees one.
   command that reads only the local key, not the Azure key. Keep the checkout
   somewhere only trusted users can write. If you move it, remove the old
   `litellm` provider entries and rerun `configure` so the key path is correct.
-- [`litellm.policy.yaml`](litellm.policy.yaml) contains retry settings and
-  optional local caps, not a model list. The proxy generates its own LiteLLM
-  configuration from the [Azure deployment snapshot](#sync-deployments-from-azure).
-  Use the same `--credentials FILE` on `start`, `configure`, and `check` when
-  overriding the upstream so they use the same catalog.
+- [`litellm.policy.yaml`](litellm.policy.yaml) contains router, retry and
+  admission settings and optional local caps, not a model list. The proxy
+  generates its own LiteLLM configuration from the [Azure deployment
+  snapshot](#sync-deployments-from-azure). Use the same `--credentials FILE` on
+  `start`, `configure`, and `check` when overriding the upstream so they use the
+  same catalog.
 - LiteLLM does not drop unsupported request parameters. Responses API parameters
   such as reasoning effort are forwarded to Azure; if the deployment does not
   support one, Azure can reject the request. The generated Copilot CLI model

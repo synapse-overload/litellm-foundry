@@ -3,6 +3,8 @@
 /.local/
 .litellm/
 .copilot-local/
+# Copilot CLI state, when COPILOT_HOME points into the checkout
+/.copilot/
 .env
 .env.*
 !.env.example

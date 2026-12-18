@@ -1,14 +1,20 @@
 import asyncio
+from collections.abc import AsyncIterable
+from contextlib import contextmanager
 from datetime import UTC, datetime
-from email.utils import format_datetime
+import json
+import math
+from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from fastapi import HTTPException
 import httpx
 
 with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy import common_request_processing, proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -18,11 +24,23 @@ with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     from litellm.types.router import RouterRateLimitError
 
     from scripts import foundry_backoff as backoff
+    from scripts import foundry_budget, foundry_proxy_server
+    from scripts.foundry_admission import AdmissionSettings
+
+from tests.fakes import FakeClock, settle
+
+RATE_LIMIT_HEADERS = {
+    "x-ratelimit-limit-tokens": "100000",
+    "x-ratelimit-remaining-tokens": "90000",
+    "x-ratelimit-reset-tokens": "30",
+    "x-ratelimit-limit-requests": "600",
+    "x-ratelimit-remaining-requests": "590",
+}
 
 
-def throttle(headers=None):
+def throttle(headers=None, message="throttled"):
     return litellm.RateLimitError(
-        "throttled",
+        message,
         "azure",
         "astra",
         response=httpx.Response(
@@ -33,33 +51,1229 @@ def throttle(headers=None):
     )
 
 
-class BackoffTests(unittest.IsolatedAsyncioTestCase):
+def no_tokenizer():
+    return None
+
+
+class Completed:
+    """A non-streamed Responses result, as LiteLLM returns it."""
+
+    def __init__(self, response_id="resp_1", input_tokens=900, output_tokens=100):
+        self.id = response_id
+        self.usage = {"input_tokens": input_tokens, "output_tokens": output_tokens}
+        self._hidden_params = {
+            "additional_headers": {
+                f"llm_provider-{k}": v for k, v in RATE_LIMIT_HEADERS.items()
+            }
+        }
+
+
+class Stream:
+    """A stream wrapper: headers are known, usage is not."""
+
+    def __init__(self, headers=None):
+        self._hidden_params = {
+            "additional_headers": {
+                f"llm_provider-{k}": v
+                for k, v in (headers or RATE_LIMIT_HEADERS).items()
+            }
+        }
+
+    def __aiter__(self):
+        raise AssertionError("The proxy must not read the client's stream.")
+
+
+class BackoffTestCase(unittest.IsolatedAsyncioTestCase):
+    auto_clock = True
+
     def setUp(self):
-        self.handler = backoff.FoundryBackoff()
+        self.enterContext(patch.object(foundry_budget, "EXPIRY_GUARD_SECONDS", 0.0))
+        self.clock = FakeClock(auto=self.auto_clock)
+        # Byte estimates keep the arithmetic of these tests readable; the
+        # tokenizer has its own tests.
+        self.handler = backoff.FoundryBackoff(
+            self.clock, uniform=lambda: 0.0, jitter_ms=lambda: 0, tokenizer=no_tokenizer
+        )
         self.enterContext(patch.object(backoff, "handler", self.handler))
-        self.clock = self.enterContext(
-            patch.object(backoff, "monotonic", return_value=0)
-        )
-        self.enterContext(patch.object(backoff.random, "randint", return_value=0))
+        self.controller = self.handler.controller
 
-        async def advance(seconds):
-            self.clock.return_value += seconds
-
-        self.sleep = self.enterContext(
-            patch.object(backoff, "sleep", side_effect=advance)
+    def use_real_tokenizer(self):
+        """Refusals rely on counted text, so these tests need o200k_base."""
+        self.handler = backoff.FoundryBackoff(
+            self.clock,
+            uniform=lambda: 0.0,
+            jitter_ms=lambda: 0,
+            # A worker thread would race the simulated clock.
+            offload_text_bytes=math.inf,
         )
+        self.enterContext(patch.object(backoff, "handler", self.handler))
+        self.controller = self.handler.controller
+
+    def configure(self, model="astra", tpm=100_000, rpm=600, **settings):
+        return self.controller.deployment(
+            model, tpm=tpm, rpm=rpm, settings=AdmissionSettings(**settings)
+        )
+
+    async def callback(self, call_id, response):
+        await self.handler.async_log_success_event(
+            {"litellm_call_id": call_id}, response, None, None
+        )
+
+
+class RetryTests(BackoffTestCase):
+    async def test_azure_hint_delays_only_the_throttled_model(self):
+        self.clock.auto = False
+        azure = AsyncMock(
+            side_effect=[throttle({"retry-after-ms": "2500", "Retry-After": "2"}), "ok"]
+        )
+        other = AsyncMock(return_value="other")
+
+        first = asyncio.create_task(self.handler.run("astra", azure))
+        await settle()
+        self.assertEqual(await self.handler.run("sol", other), "other")
+        self.assertEqual(azure.await_count, 1)
+
+        second_call = AsyncMock(return_value="queued")
+        second = asyncio.create_task(self.handler.run("astra", second_call))
+        await settle()
+        second_call.assert_not_awaited()
+
+        await self.clock.advance(2.5)
+        self.assertEqual(await first, "ok")
+        self.assertEqual(await second, "queued")
+        self.assertEqual(self.clock.sleeps, [2.5])
+
+    async def test_wait_budget_keeps_last_error_and_retry_headers(self):
+        last = throttle({"retry-after-ms": "300000"})
+        azure = AsyncMock(side_effect=[throttle({"retry-after": "90"}), last])
+
+        with self.assertRaises(litellm.RateLimitError) as result:
+            await self.handler.run("astra", azure)
+
+        self.assertIs(result.exception, last)
+        self.assertEqual(self.clock.sleeps, [90])
+        await self.handler.async_post_call_failure_hook(
+            {"model": "astra"}, last, UserAPIKeyAuth()
+        )
+        assert last.headers is not None
+        self.assertEqual(last.headers["retry-after"], "300")
+        self.assertEqual(last.headers["retry-after-ms"], "300000")
+
+    async def test_headerless_429s_back_off_exponentially_then_reset(self):
+        azure = AsyncMock(side_effect=[throttle(), throttle(), throttle(), "ok"])
+
+        self.assertEqual(await self.handler.run("astra", azure), "ok")
+
+        self.assertEqual(self.clock.sleeps, [1.0, 2.0, 4.0])
+        deployment = self.controller.deployments["astra"]
+        self.assertEqual(deployment.hintless_429s, 0)
+        self.assertEqual(deployment.counters["upstream_429_other"], 3)
+
+    async def test_429_kinds_are_counted_and_inform_the_budget(self):
+        d = self.configure(tpm=100_000, rpm=600)
+        reduced = throttle(
+            {
+                "x-ratelimit-limit-tokens": "30000",
+                "x-ratelimit-remaining-tokens": "0",
+                "x-ratelimit-reset-tokens": "1",
+                "retry-after-ms": "1000",
+            },
+            "Requests have exceeded token rate limit.",
+        )
+        capacity = throttle({"retry-after": "1"}, "System is experiencing high demand.")
+        rpm = throttle({"retry-after": "1"}, "exceeded call rate limit")
+        azure = AsyncMock(side_effect=[reduced, capacity, rpm, Completed()])
+
+        await self.handler.run("astra", azure, data={"input": "hi"})
+
+        counters = d.counters
+        self.assertEqual(counters["upstream_429_reduced-limit"], 1)
+        self.assertEqual(counters["upstream_429_capacity"], 1)
+        self.assertEqual(counters["upstream_429_rpm"], 1)
+        self.assertEqual(counters["retries"], 3)
+        # A successful response reported the full limit again.
+        self.assertEqual(d.budget.effective_tpm(self.clock.now()), 100_000)
+        self.assertEqual(counters["reductions_detected"], 1)
+        self.assertEqual(counters["reductions_cleared"], 1)
+        # Rejected attempts keep their request slots and return their tokens.
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 4)
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1_000)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_a_429_sets_the_cooldown_before_waiters_can_start(self):
+        """Refunding the throttled attempt must not admit others into the 429."""
+        self.clock.auto = False
+        # Two reservations of about 60,000 tokens do not fit together.
+        self.configure(tpm=100_000, expected_output_tokens=60_000)
+        release = asyncio.Event()
+        attempts = []
+
+        async def first_call():
+            attempts.append(self.clock.now())
+            if len(attempts) == 1:
+                await release.wait()
+                raise throttle({"retry-after-ms": "5000"})
+            return Completed()
+
+        started = []
+
+        async def second_call():
+            started.append(self.clock.now())
+            return Completed("resp_2")
+
+        first = asyncio.create_task(
+            self.handler.run("astra", first_call, data={"input": "a"})
+        )
+        await settle()
+        second = asyncio.create_task(
+            self.handler.run("astra", second_call, data={"input": "b"})
+        )
+        await settle()
+        self.assertEqual(started, [])  # Both reservations do not fit together.
+
+        release.set()
+        await settle()
+        self.assertEqual(started, [])  # Still cooling down after the 429.
+
+        await self.clock.advance(5.0)
+        await first
+        await second
+        self.assertEqual(attempts, [1000.0, 1005.0])
+        self.assertEqual(started, [1005.0])
+
+    async def test_a_rejected_attempt_does_not_hide_other_clients(self):
+        """Azure did not count the refused request, so neither does the gap."""
+        self.clock.auto = False
+        d = self.configure(tpm=100_000)
+        others = throttle(
+            {
+                "x-ratelimit-limit-tokens": "100000",
+                "x-ratelimit-remaining-tokens": "60000",
+                "retry-after-ms": "1000",
+            }
+        )
+        task = asyncio.create_task(
+            self.handler.run(
+                "astra",
+                AsyncMock(side_effect=[others, "ok"]),
+                {"input": "x" * 30_000},  # 10,000 tokens of input
+            )
+        )
+        await settle()
+
+        # Azure refused our 10,000: all 40,000 counted belong to others.
+        assert d.budget.external_tokens is not None
+        self.assertEqual(d.budget.external_tokens.amount, 40_000)
+        await self.clock.advance(1.0)
+        await task
+
+    async def test_a_complete_response_settles_before_its_headers_apply(self):
+        """The headers are compared with Azure's usage, not the estimate."""
+        d = self.configure(tpm=100_000)
+        result = Completed("resp_1", input_tokens=900, output_tokens=100)
+        result._hidden_params = {
+            "additional_headers": {
+                "llm_provider-x-ratelimit-limit-tokens": "100000",
+                "llm_provider-x-ratelimit-remaining-tokens": "90000",
+            }
+        }
+
+        # Estimated at 1,000 tokens of input; Azure reports 900.
+        await self.handler.run(
+            "astra", AsyncMock(return_value=result), {"input": "x" * 3_000}
+        )
+
+        # Azure counted 10,000: our 900 and 9,100 of other clients'.
+        assert d.budget.external_tokens is not None
+        self.assertEqual(d.budget.external_tokens.amount, 9_100)
+
+    async def test_rate_limit_headers_the_router_made_up_are_ignored(self):
+        d = self.configure()
+        result = Completed()
+        # Only unprefixed copies: LiteLLM's router fills these from its own
+        # per-minute counter when Azure sent none.
+        result._hidden_params = {
+            "additional_headers": {
+                "x-ratelimit-limit-tokens": "100000",
+                "x-ratelimit-remaining-tokens": "0",
+            }
+        }
+
+        await self.handler.run("astra", AsyncMock(return_value=result))
+
+        self.assertIsNone(d.budget.last_headers)
+        self.assertIsNone(d.budget.external_tokens)
+
+    async def test_a_burst_of_hintless_429s_is_one_backoff_step(self):
+        self.clock.auto = False
+        d = self.configure()
+        release = asyncio.Event()
+
+        async def burst():
+            await release.wait()
+            raise throttle()
+
+        tasks = [
+            asyncio.create_task(self.handler.run("astra", burst)) for _ in range(6)
+        ]
+        await settle()
+        release.set()
+        await settle()
+
+        self.assertEqual(d.hintless_429s, 1)
+        self.assertEqual(d.budget.not_before - self.clock.now(), 1.0)
+        for task in tasks:
+            task.cancel()
+        await settle()
+
+    async def test_a_timeout_keeps_the_whole_reservation(self):
+        d = self.configure()
+        timeout = litellm.Timeout("slow", "astra", "azure")
+
+        with self.assertRaises(litellm.Timeout):
+            await self.handler.run(
+                "astra", AsyncMock(side_effect=timeout), {"input": "x" * 3_000}
+            )
+
+        # Azure may still be generating: input and output stay reserved.
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1_000 * 1.1 + 4_096)
+
+    async def test_an_azure_refusal_keeps_only_the_input(self):
+        d = self.configure()
+        refused = litellm.BadRequestError("bad", "astra", "azure")
+
+        with self.assertRaises(litellm.BadRequestError):
+            await self.handler.run(
+                "astra", AsyncMock(side_effect=refused), {"input": "x" * 3_000}
+            )
+
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1_100)
+
+    async def test_router_cooldown_is_not_shortened_and_never_reached_azure(self):
+        route = AsyncMock(
+            side_effect=[RouterRateLimitError("astra", 80.5, True, []), "ok"]
+        )
+        d = self.configure()
+
+        self.assertEqual(await self.handler.run("astra", route), "ok")
+
+        self.assertEqual(self.clock.sleeps, [80.5])
+        self.assertEqual(d.counters["upstream_429_local-limiter"], 1)
+        # Only the successful attempt counts against Azure's RPM.
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 1)
+
+    async def test_budget_errors_are_final_and_release_the_reservation(self):
+        d = self.configure()
+        budget = throttle()
+        budget.rate_limit_type = litellm.exceptions.RateLimitType.BUDGET
+
+        with self.assertRaises(litellm.RateLimitError):
+            await self.handler.run("astra", AsyncMock(side_effect=budget))
+
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 0)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_requests_too_large_for_the_tpm_budget_are_never_dispatched(self):
+        self.use_real_tokenizer()
+        self.configure(tpm=1_000)
+        azure = AsyncMock()
+
+        with self.assertRaises(backoff.AdmissionError) as caught:
+            await self.handler.run("astra", azure, data={"input": "x" * 60_000})
+
+        self.assertEqual(caught.exception.status_code, 413)
+        self.assertEqual(caught.exception.rejected.code, "request_exceeds_tpm_budget")
+        azure.assert_not_awaited()
+
+
+class SettlementTests(BackoffTestCase):
+    async def test_non_streamed_usage_settles_and_calibrates_immediately(self):
+        d = self.configure()
+        body = {"input": "x" * 3_000, "litellm_call_id": "call-1"}
+
+        result = await self.handler.run(
+            "astra", AsyncMock(return_value=Completed()), body
+        )
+
+        self.assertIsInstance(result, Completed)
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1_000)
+        self.assertEqual(self.controller.estimator.calibration("astra").samples, 1)
+        self.assertEqual(self.controller.by_call_id, {})
+        # LiteLLM's later success callback finds nothing left to settle.
+        await self.callback("call-1", Completed())
+        self.assertEqual(d.counters["settled_success"], 1)
+
+    async def test_streams_are_settled_by_the_callback_and_never_retried(self):
+        d = self.configure()
+        body = {"input": "hello", "litellm_call_id": "call-s"}
+        dispatch = AsyncMock(return_value=Stream())
+
+        stream = await self.handler.run("astra", dispatch, body)
+
+        self.assertIsInstance(stream, Stream)
+        reservation = self.controller.by_call_id["call-s"]
+        self.assertEqual(reservation.state, "streaming")
+        reserved = 2 + 4_096  # "hello" by its bytes with the margin, and output.
+        self.assertEqual(reservation.charge.tokens, reserved + 1)
+        self.assertEqual(d.budget.last_headers.remaining_tokens, 90_000)
+
+        # An error inside the started stream reaches only the failure callback.
+        await self.handler.async_log_failure_event(
+            {"litellm_call_id": "call-s"}, None, None, None
+        )
+        dispatch.assert_awaited_once()
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.counters["stream_failed"], 1)
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), reserved + 1)
+
+    async def test_stream_usage_and_continuation_context(self):
+        d = self.configure()
+        first = {"input": "start", "litellm_call_id": "call-1"}
+        await self.handler.run("astra", AsyncMock(return_value=Stream()), first)
+        await self.callback("call-1", Completed("resp_A", 120_000, 2_000))
+
+        estimate = self.controller.estimator.estimate(
+            "astra",
+            {"previous_response_id": "resp_A", "input": "next"},
+            d.settings.estimator(),
+        )
+        self.assertEqual(
+            (estimate.continuation, estimate.prior_context_tokens), ("known", 122_000)
+        )
+
+    async def test_client_cancellation_during_the_upstream_call_keeps_the_charge(self):
+        self.clock.auto = False
+        d = self.configure()
+        upstream_started = asyncio.Event()
+
+        async def slow_azure():
+            upstream_started.set()
+            await asyncio.Future()
+
+        task = asyncio.create_task(
+            self.handler.run(
+                "astra", slow_azure, {"input": "y" * 3_000, "litellm_call_id": "call-c"}
+            )
+        )
+        await upstream_started.wait()
+        charged = d.budget.tokens_used(self.clock.now())
+        task.cancel()
+        await settle()
+
+        self.assertTrue(task.cancelled())
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), charged)
+        self.assertEqual(self.controller.by_call_id["call-c"].state, "abandoned")
+
+        # Azure finished anyway, and LiteLLM logged its usage.
+        await self.callback("call-c", Completed("resp_c", 700, 50))
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 750)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_a_client_disconnect_mid_stream_keeps_the_reservation(self):
+        """LiteLLM logs a disconnected stream as a success with its own count."""
+        d = self.configure()
+        body = {"input": "hello", "litellm_call_id": "call-d"}
+        await self.handler.run("astra", AsyncMock(return_value=Stream()), body)
+        reserved = self.controller.by_call_id["call-d"].charge.tokens
+
+        disconnected = {
+            "litellm_call_id": "call-d",
+            "standard_logging_object": {
+                "error_information": {
+                    "error_class": "ClientDisconnected",
+                    "error_code": "499",
+                }
+            },
+        }
+        await self.handler.async_log_success_event(
+            disconnected, Completed("resp_d", 8, 1), None, None
+        )
+
+        # Azure may still be generating: the charge does not shrink to 9 tokens.
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), reserved)
+        self.assertEqual(d.counters["cancelled_during_stream"], 1)
+        self.assertEqual(self.controller.reservations, {})
+        # LiteLLM's partial count is not Azure's usage, so nothing is learned.
+        self.assertEqual(self.controller.estimator.calibration("astra").samples, 0)
+
+    async def test_chat_streams_without_azure_usage_teach_nothing(self):
+        d = self.configure()
+        body = {
+            "messages": [{"role": "user", "content": "hello " * 200}],
+            "litellm_call_id": "call-chat",
+        }
+        await self.handler.run("astra", AsyncMock(return_value=Stream()), body)
+
+        await self.handler.async_log_success_event(
+            {
+                "litellm_call_id": "call-chat",
+                "call_type": "acompletion",
+                "stream": True,
+            },
+            Completed("chatcmpl-1", 400, 60),
+            None,
+            None,
+        )
+
+        # The charge follows LiteLLM's count, but nothing is learned from it,
+        # although the body had text a calibration could have used.
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 460)
+        self.assertEqual(self.controller.estimator.calibration("astra").ratio, 1.0)
+        self.assertEqual(d.counters["settled_with_litellm_count"], 1)
+        self.assertEqual(self.controller.estimator.calibration("astra").samples, 0)
+
+    async def test_chat_streams_with_azure_usage_still_calibrate(self):
+        self.configure()
+        body = {
+            "messages": [{"role": "user", "content": "hello " * 200}],
+            "litellm_call_id": "call-chat",
+        }
+        await self.handler.run("astra", AsyncMock(return_value=Stream()), body)
+
+        await self.handler.async_log_success_event(
+            {
+                "litellm_call_id": "call-chat",
+                "call_type": "acompletion",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+            Completed("chatcmpl-1", 400, 60),
+            None,
+            None,
+        )
+
+        self.assertEqual(self.controller.estimator.calibration("astra").samples, 1)
+
+    async def test_continuations_match_through_litellm_encrypted_ids(self):
+        """The client and the logging callback see different encryptions."""
+        from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+        from litellm.responses.utils import ResponsesAPIRequestUtils
+
+        self.enterContext(patch.dict("os.environ", {"LITELLM_SALT_KEY": "sk-test"}))
+        managed = ResponsesAPIRequestUtils._build_responses_api_response_id(
+            "azure", "model-1", "resp_upstream"
+        )
+        encrypt = ResponsesIDSecurity()._response_id_encrypter(UserAPIKeyAuth(), None)
+        assert encrypt is not None
+        logged, sent = encrypt(managed), encrypt(managed)
+        self.assertNotEqual(logged, sent)
+
+        d = self.configure()
+        first = {"input": "start", "litellm_call_id": "call-1"}
+        await self.handler.run("astra", AsyncMock(return_value=Stream()), first)
+        await self.callback("call-1", Completed(logged, 50_000, 1_000))
+
+        estimate = self.controller.estimator.estimate(
+            "astra",
+            {"previous_response_id": sent, "input": "next"},
+            d.settings.estimator(),
+        )
+        self.assertEqual(estimate.continuation, "known")
+        self.assertEqual(estimate.prior_context_tokens, 51_000)
+        self.assertEqual(backoff.canonical_response_id(sent), "resp_upstream")
+        self.assertEqual(backoff.canonical_response_id("resp_plain"), "resp_plain")
+
+    async def test_continuations_are_counted(self):
+        d = self.configure()
+        await self.handler.run(
+            "astra",
+            AsyncMock(return_value=Completed()),
+            {"previous_response_id": "resp_never_seen", "input": "x"},
+        )
+        self.assertEqual(d.counters["continuation_unknown"], 1)
+
+    async def test_cancellation_while_waiting_for_a_retry_dispatches_nothing(self):
+        self.clock.auto = False
+        azure = AsyncMock(side_effect=throttle())
+        task = asyncio.create_task(self.handler.run("astra", azure))
+        await settle()
+
+        task.cancel()
+        await settle()
+
+        self.assertTrue(task.cancelled())
+        azure.assert_awaited_once()
+        self.assertEqual(self.controller.deployments["astra"].waiters, [])
+
+    async def test_other_errors_pass_through_without_leaking(self):
+        d = self.configure()
+        with self.assertRaisesRegex(ValueError, "not retryable"):
+            await self.handler.run(
+                "astra",
+                AsyncMock(side_effect=ValueError("not retryable")),
+                {"input": "x"},
+            )
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.counters["settled_failed"], 1)
+
+    async def test_either_disconnect_marker_is_enough(self):
+        for number, marker in enumerate(
+            ({"error_class": "ClientDisconnected"}, {"error_code": "499"})
+        ):
+            with self.subTest(marker=marker):
+                d = self.configure(f"model-{number}")
+                body = {"input": "hello", "litellm_call_id": "call"}
+                stream = AsyncMock(return_value=Stream())
+                await self.handler.run(d.name, stream, body)
+                reserved = d.budget.tokens_used(self.clock.now())
+
+                await self.handler.async_log_success_event(
+                    {
+                        "litellm_call_id": "call",
+                        "standard_logging_object": {"error_information": marker},
+                    },
+                    Completed("resp_d", 8, 1),
+                    None,
+                    None,
+                )
+                self.assertEqual(d.budget.tokens_used(self.clock.now()), reserved)
+                self.assertEqual(d.counters["cancelled_during_stream"], 1)
+
+    async def test_a_server_error_keeps_the_output_reservation(self):
+        for status in (500, 502, 503, 408):
+            with self.subTest(status=status):
+                d = self.configure(f"model-{status}")
+                error = litellm.APIError(status, "broken", "azure", "astra")
+                with self.assertRaises(litellm.APIError):
+                    await self.handler.run(
+                        d.name, AsyncMock(side_effect=error), {"input": "x" * 3_000}
+                    )
+                self.assertEqual(
+                    d.budget.tokens_used(self.clock.now()), 1_000 * 1.1 + 4_096
+                )
+
+
+class MissingUsageTests(BackoffTestCase):
+    """A complete response is complete whether or not it reports usage."""
+
+    async def result_of(self, d, usage, **fields):
+        result = SimpleNamespace(id="resp_1", usage=usage, **fields)
+        result._hidden_params = Completed()._hidden_params
+        body = {"input": "x" * 3_000, "litellm_call_id": "call"}
+        await self.handler.run(d.name, AsyncMock(return_value=result), body)
+        return d.budget.tokens_used(self.clock.now())
+
+    async def test_absent_usage_keeps_the_reservation_and_teaches_nothing(self):
+        d = self.configure()
+        for usage in (None, {}, {"input_tokens": 10**30, "output_tokens": 0}):
+            with self.subTest(usage=usage):
+                d.budget.charges.clear()
+                self.assertEqual(await self.result_of(d, usage), 1_100 + 4_096)
+        self.assertEqual(d.counters["settled_without_usage"], 3)
+        self.assertEqual(self.controller.reservations, {})
+        calibration = self.controller.estimator.calibration("astra")
+        learned = sum(len(outputs) for outputs in calibration.outputs.values())
+        self.assertEqual((calibration.samples, learned), (0, 0))
+        # The headers of the same response still count.
+        self.assertEqual(d.budget.last_headers.remaining_tokens, 90_000)
+
+    async def test_reported_zeros_are_usage_unless_litellm_made_them_up(self):
+        d = self.configure()
+        zeros = {"input_tokens": 0, "output_tokens": 0}
+        self.assertEqual(await self.result_of(d, zeros, object="response"), 0)
+        # An empty answer is ordinary usage.
+        usage = {"input_tokens": 900, "output_tokens": 0}
+        self.assertEqual(await self.result_of(d, usage, object="response"), 900)
+
+        # LiteLLM fills in zeros for a Chat Completion without usage.
+        chat = self.configure("chat")
+        usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        used = await self.result_of(chat, usage, object="chat.completion")
+        self.assertEqual(used, 1_100 + 4_096)
+
+    async def test_a_stream_reported_with_zeros_keeps_its_reservation(self):
+        d = self.configure()
+        body = {"input": "x" * 3_000, "litellm_call_id": "call"}
+        await self.handler.run("astra", AsyncMock(return_value=Stream()), body)
+        await self.callback("call", Completed("resp", 0, 0))
+
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1_100 + 4_096)
+        self.assertEqual(d.counters["settled_without_usage"], 1)
+
+
+class UntrustedMetadataTests(BackoffTestCase):
+    async def test_unreadable_numbers_do_not_lose_the_response_or_the_rest(self):
+        d = self.configure()
+        result = Completed()
+        result._hidden_params["additional_headers"].update(
+            {"llm_provider-x-ratelimit-limit-tokens": "9" * 4_400}
+        )
+
+        sent = await self.handler.run(
+            "astra", AsyncMock(return_value=result), {"input": "hi"}
+        )
+
+        self.assertIs(sent, result)
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1_000)
+        self.assertIsNone(d.budget.reported_tpm)
+        self.assertEqual(d.budget.last_headers.remaining_tokens, 90_000)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_an_unreadable_hint_on_a_429_still_backs_off_and_retries(self):
+        headers = {**RATE_LIMIT_HEADERS, "retry-after": "9" * 4_400}
+        azure = AsyncMock(side_effect=[throttle(headers), Completed()])
+        d = self.configure()
+
+        await self.handler.run("astra", azure, {"input": "hi"})
+
+        self.assertEqual(self.clock.sleeps, [1.0])  # The hint-less backoff.
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 2)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_broken_accounting_never_fails_an_answered_request(self):
+        d = self.configure()
+        estimator = self.controller.estimator
+        body = {"input": "x" * 3_000}
+        for result in (Completed(), Stream()):
+            with (
+                self.subTest(type(result).__name__),
+                patch.object(estimator, "reconcile", side_effect=RuntimeError),
+                patch.object(d, "observe", side_effect=RuntimeError),
+                self.assertLogs("foundry.admission", "ERROR"),
+            ):
+                sent = await self.handler.run(
+                    "astra", AsyncMock(return_value=result), body
+                )
+                self.assertIs(sent, result)
+        # The complete response is settled; the stream awaits its callback.
+        states = [r.state for r in self.controller.reservations.values()]
+        self.assertEqual(states, ["streaming"])
+
+
+class AttemptIdentityTests(BackoffTestCase):
+    """Callbacks belong to one attempt, whatever call id the client chose."""
+
+    auto_clock = False
+
+    def request(self, text="hi", call_id="chosen"):
+        """A request as the proxy builds it, with LiteLLM's logging object."""
+        logging_obj = SimpleNamespace(model_call_details={"litellm_call_id": call_id})
+        return {
+            "input": text,
+            "litellm_call_id": call_id,
+            "litellm_logging_obj": logging_obj,
+        }
+
+    async def finish(self, body, response, event="success"):
+        callback = getattr(self.handler, f"async_log_{event}_event")
+        details = body["litellm_logging_obj"].model_call_details
+        await callback(dict(details), response, None, None)
+
+    async def stream(self, model, body):
+        await self.handler.run(model, AsyncMock(return_value=Stream()), body)
+
+    def used(self, model):
+        deployment = self.controller.deployments[model]
+        return deployment.budget.tokens_used(self.clock.now())
+
+    async def test_concurrent_streams_with_one_call_id_settle_their_own(self):
+        usage = {"first": (25, 7), "second": (250, 7)}
+        for order in (("first", "second"), ("second", "first")):
+            for models in (["a", "b"], ["same", "same"]):
+                with self.subTest(order=order, models=models):
+                    self.controller.deployments.clear()
+                    for model in set(models):
+                        self.configure(model)
+                    bodies = {name: self.request() for name in usage}
+                    for name, model in zip(usage, models, strict=True):
+                        await self.stream(model, bodies[name])
+                    model_of = dict(zip(usage, models, strict=True))
+
+                    first, last = order
+                    await self.finish(bodies[first], Completed("r1", *usage[first]))
+                    self.assertEqual(len(self.controller.reservations), 1)
+                    if models[0] != models[1]:
+                        self.assertEqual(self.used(model_of[first]), sum(usage[first]))
+                    await self.finish(bodies[last], Completed("r2", *usage[last]))
+
+                    # Clean at once, not when the lease runs out.
+                    self.assertEqual(self.controller.reservations, {})
+                    self.assertEqual(self.controller.by_call_id, {})
+                    self.assertEqual(sum(self.used(m) for m in set(models)), 289)
+
+    async def test_repeated_and_foreign_callbacks_change_nothing(self):
+        self.configure()
+        live, done, refused = (self.request() for _ in range(3))
+        await self.stream("astra", live)
+        await self.stream("astra", done)
+        await self.finish(done, Completed("r", 25, 7))
+
+        before = self.used("astra")
+        await self.finish(done, Completed("r", 900, 900))
+        await self.finish(done, None, "failure")
+        # A request that was refused before it had a reservation.
+        self.configure("busy").cooldown(1_000_000)
+        with self.assertRaises(backoff.AdmissionError):
+            await self.handler.run("busy", AsyncMock(), refused)
+        await self.finish(refused, None, "failure")
+
+        self.assertEqual(self.used("astra"), before)
+        self.assertEqual(len(self.controller.reservations), 1)
+        await self.finish(live, Completed("r", 250, 7))
+        self.assertEqual(self.used("astra"), 289)
+
+    async def test_a_call_id_alone_never_settles_a_tagged_request(self):
+        """Another kind of request, such as an embedding, may reuse the id."""
+        self.configure()
+        body = self.request()
+        await self.stream("astra", body)
+        before = self.used("astra")
+
+        await self.callback("chosen", Completed("r", 1, 1))
+
+        self.assertEqual(self.used("astra"), before)
+        self.assertEqual(len(self.controller.reservations), 1)
+
+    async def test_without_a_tag_a_shared_call_id_settles_neither(self):
+        """Better an expiring lease than another request's usage."""
+        self.configure()
+        for _ in range(2):
+            body = {"input": "hi", "litellm_call_id": "chosen"}
+            await self.stream("astra", body)
+        await self.callback("chosen", Completed("r", 25, 7))
+        self.assertEqual(len(self.controller.reservations), 2)
+
+        # A missing callback ends with the lease.
+        await self.clock.advance(1_801)
+        self.controller.snapshot()
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_a_late_429_report_does_not_end_the_retry(self):
+        self.configure()
+        body = self.request()
+        refused = throttle({"retry-after-ms": "1000"})
+        azure = AsyncMock(side_effect=[refused, Stream()])
+        task = asyncio.create_task(self.handler.run("astra", azure, body))
+        await settle()
+        await self.clock.advance(1)
+        await task
+
+        details = body["litellm_logging_obj"].model_call_details
+        details["exception"] = refused
+        await self.finish(body, None, "failure")
+        self.assertEqual(len(self.controller.reservations), 1)
+
+        # The stream's own failure, even if it is another 429, does.
+        details["exception"] = throttle()
+        await self.finish(body, None, "failure")
+        self.assertEqual(self.controller.reservations, {})
+
+
+class RetryPriorityTests(BackoffTestCase):
+    """A retried request competes as the request it was, not as a new one."""
+
+    auto_clock = False
+
+    async def race(self, *delays):
+        """The order in which A, B and C are sent; Azure refuses A's first try.
+
+        Any two exceed the TPM together. B waits while A runs, so it becomes
+        the head of the queue and goes next; then A competes with C.
+        """
+        self.configure(tpm=100_000, expected_output_tokens=60_000)
+        order = []
+        refusals = [throttle({"retry-after-ms": "1000"})]
+
+        async def send(name, delay):
+            async def azure():
+                order.append(name)
+                await self.clock.sleep(5)
+                if name == "A" and refusals:
+                    raise refusals.pop()
+                return Completed()
+
+            if delay:
+                await self.clock.sleep(delay)
+            body = {"input": "hi", "prompt_cache_key": name}
+            await self.handler.run("astra", azure, body)
+
+        names = zip("ABC", delays, strict=True)
+        tasks = [asyncio.create_task(send(name, delay)) for name, delay in names]
+        await self.clock.advance(200)
+        await asyncio.gather(*tasks)
+        return "".join(order)
+
+    async def test_a_retry_keeps_the_age_it_had_earned(self):
+        self.assertEqual(await self.race(0, 1, 3), "ABAC")
+
+    async def test_a_retry_keeps_its_place_among_equals(self):
+        self.assertEqual(await self.race(0, 0, 0), "ABAC")
+
+
+class LimitDiscoveryTests(BackoffTestCase):
+    auto_clock = False
+
+    async def test_the_429_that_reveals_the_limit_reprices_its_own_retry(self):
+        self.configure(tpm=None, rpm=None, max_wait_seconds=10)
+        refused = throttle({"x-ratelimit-limit-tokens": "1000", "retry-after": "1"})
+        azure = AsyncMock(side_effect=[refused, Completed()])
+        task = asyncio.create_task(self.handler.run("astra", azure, {"input": "hello"}))
+        await settle()
+        waiter = self.controller.deployments["astra"].waiters[0]
+        # 4,098 tokens reserved at first; the whole window is 1,000.
+        self.assertEqual((waiter.cost, waiter.since), (1_000, 1000.0))
+        self.assertEqual(waiter.deadline, 1010.0)
+
+        await self.clock.advance(1)
+        await task
+        self.assertEqual(azure.await_count, 2)
+        self.assertEqual(self.controller.deployments["astra"].counters["retries"], 1)
+
+    async def test_a_retry_that_is_never_sent_is_not_counted(self):
+        d = self.configure(tpm=1_000, max_wait_seconds=3)
+        refused = throttle(
+            {
+                "x-ratelimit-limit-tokens": "1000",
+                "x-ratelimit-remaining-tokens": "0",
+                "x-ratelimit-reset-tokens": "60",
+                "retry-after": "1",
+            }
+        )
+        azure = AsyncMock(side_effect=refused)
+        task = asyncio.create_task(self.handler.run("astra", azure, {"input": "hi"}))
+        await self.clock.advance(3)
+
+        with self.assertRaises(litellm.RateLimitError) as caught:
+            await task
+        self.assertIs(caught.exception, refused)
+        azure.assert_awaited_once()
+        self.assertEqual(d.counters["retries"], 0)
+        self.assertEqual(d.counters["upstream_429_tpm"], 1)
+
+        # Azure said one second, but its window resets 57 seconds from now.
+        await self.handler.async_post_call_failure_hook(
+            {"model": "astra"}, refused, UserAPIKeyAuth()
+        )
+        assert refused.headers is not None
+        self.assertEqual(refused.headers["retry-after"], "57")
+
+
+class ZeroWaitTests(BackoffTestCase):
+    async def test_a_zero_wait_sends_what_fits_and_never_retries(self):
+        """Under a real clock every step takes a little time."""
+
+        class Ticking(FakeClock):
+            def now(self):
+                self.time += 0.000_1
+                return self.time
+
+        self.clock = Ticking(auto=True)
+        self.handler.controller.clock = self.clock
+        d = self.configure(tpm=10_000, max_wait_seconds=0)
+        azure = AsyncMock(return_value=Completed())
+        await self.handler.run("astra", azure, {"input": "hi"})
+        azure.assert_awaited_once()
+
+        refused = throttle({"retry-after-ms": "1000"})
+        azure = AsyncMock(side_effect=refused)
+        with self.assertRaises(litellm.RateLimitError):
+            await self.handler.run("astra", azure, {"input": "hi"})
+        azure.assert_awaited_once()
+
+        d.budget.not_before = -math.inf
+        d.budget.charge(9_000, self.clock.time, "-")
+        with self.assertRaises(backoff.AdmissionError) as caught:
+            await self.handler.run("astra", AsyncMock(), {"input": "hi"})
+        self.assertEqual(caught.exception.rejected.code, "queue_timeout")
+
+
+class TokenizerTests(unittest.IsolatedAsyncioTestCase):
+    """The bundled o200k_base vocabulary, through the proxy's own loader."""
+
+    def setUp(self):
+        count = backoff.load_o200k()
+        assert count is not None
+        self.count = count
+
+    async def test_repetitive_text_is_not_refused_for_its_bytes(self):
+        """400 KB of separator lines is about 10,000 tokens, not 135,000."""
+        handler = backoff.FoundryBackoff(
+            FakeClock(auto=True), offload_text_bytes=math.inf
+        )
+        handler.controller.deployment(
+            "astra", tpm=100_000, rpm=None, settings=AdmissionSettings()
+        )
+        log = ("=" * 80 + "\n") * 5_000
+        body = {
+            "input": [{"type": "function_call_output", "call_id": "c", "output": log}]
+        }
+
+        result = await handler.run("astra", AsyncMock(return_value="sent"), body)
+
+        self.assertEqual(result, "sent")
+        self.assertEqual(self.count(log), 10_000)
+
+    async def test_large_bodies_are_counted_in_a_worker_thread(self):
+        threads = []
+
+        def counter(text):
+            import threading
+
+            threads.append(threading.current_thread() is threading.main_thread())
+            return len(text) // 4
+
+        handler = backoff.FoundryBackoff(
+            FakeClock(auto=True), tokenizer=lambda: counter, offload_text_bytes=1_000
+        )
+        deployment = handler.controller.deployment(
+            "astra", tpm=None, rpm=None, settings=AdmissionSettings()
+        )
+        # Never early: only a large body starts the timer of its deadline.
+        handler.controller.clock = FakeClock()
+        small = await handler.measure({"input": "x" * 100}, deployment, 2_000.0)
+        large = await handler.measure({"input": "x" * 10_000}, deployment, 2_000.0)
+        schema = {"tools": [{"description": "x" * 10_000}]}
+        await handler.measure(schema, deployment, 2_000.0)
+
+        self.assertEqual((small.text_tokens, large.text_tokens), (25, 2_500))
+        self.assertEqual(threads, [True, False, False])
+
+    def test_joining_parts_can_save_tokens_or_cost_them(self):
+        """Why the refusal bound takes the smaller of two counts."""
+        self.assertEqual(self.count("a"), 1)
+        self.assertEqual(self.count("a" * 2_000), 250)
+        pair = "adda" + "forward"
+        self.assertEqual(self.count("adda") + self.count("forward"), 2)
+        self.assertGreater(self.count(pair * 500), 1_000)
+
+        for parts, smaller in (
+            (["a"] * 2_000, 250),
+            (["adda", "forward"] * 500, 1_000),
+        ):
+            content = [{"type": "input_text", "text": part} for part in parts]
+            body = {"input": [{"role": "user", "content": content}]}
+            estimate = backoff.TokenEstimator(counter=self.count).estimate(
+                "astra", body, AdmissionSettings().estimator()
+            )
+            self.assertEqual(estimate.input_lower_bound(), math.floor(smaller * 0.9))
+
+    def test_a_tokenizer_that_fails_to_load_falls_back_to_bytes(self):
+        with patch("tiktoken.get_encoding", side_effect=OSError("offline")):
+            self.assertIsNone(backoff.load_o200k())
+
+
+class RouteLimitTests(unittest.IsolatedAsyncioTestCase):
+    def test_limits_and_settings_come_from_the_generated_route(self):
+        entry = {
+            "model_name": "astra",
+            "litellm_params": {"model": "azure/astra", "tpm": 80_000, "rpm": 80},
+            "model_info": {
+                "base_model": "azure/gpt-unknown",
+                "foundry_admission": {"max_queue": 4, "context_tokens": 300_000},
+            },
+        }
+
+        class Registry:
+            def deployments(self, name):
+                return [entry] if name == "astra" else None
+
+        class Router:
+            def registry(self):
+                return Registry()
+
+        found = backoff.route_limits(Router(), "astra")
+        assert found is not None
+        tpm, rpm, settings = found
+        self.assertEqual((tpm, rpm), (80_000, 80))
+        self.assertEqual((settings.max_queue, settings.context_tokens), (4, 300_000))
+
+        self.assertIsNone(backoff.route_limits(Router(), "sol"))
+        self.assertIsNone(backoff.route_limits(None, "astra"))
+
+    async def test_unknown_routes_are_not_admitted_or_remembered(self):
+        handler = backoff.FoundryBackoff(FakeClock(auto=True))
+        lookups = []
+
+        class Registry:
+            def deployments(self, name):
+                lookups.append(name)
+                if len(lookups) == 1:
+                    raise RuntimeError("registry not ready")
+                return [{"litellm_params": {"tpm": 1_000}, "model_info": {}}]
+
+        class Router:
+            def registry(self):
+                return Registry()
+
+        # An unknown name or a failed lookup passes through untouched.
+        first = await handler.run("astra", AsyncMock(return_value="sent"), {}, Router())
+        self.assertEqual(first, "sent")
+        self.assertEqual(handler.controller.deployments, {})
+
+        # The next request looks again and finds the route.
+        await handler.run("astra", AsyncMock(return_value="sent"), {}, Router())
+        self.assertEqual(lookups, ["astra", "astra"])
+        self.assertEqual(
+            handler.controller.deployments["astra"].budget.configured_tpm, 1_000
+        )
+
+    def test_litellm_model_map_supplies_a_known_context_limit(self):
+        with patch.object(
+            litellm, "get_model_info", return_value={"max_input_tokens": 1234}
+        ):
+            self.assertEqual(backoff._litellm_context_limit("azure/gpt-4o"), 1234)
+        with patch.object(litellm, "get_model_info", side_effect=Exception("unknown")):
+            self.assertIsNone(backoff._litellm_context_limit("azure/unknown"))
+
+
+class ServerEntryPointTests(unittest.TestCase):
+    def test_the_proxy_always_runs_one_worker(self):
+        single = foundry_proxy_server.single_worker_arguments
+        self.assertEqual(single(["--port", "1"]), ["--port", "1", "--num_workers", "1"])
+        self.assertEqual(single(["--num_workers", "1"]), ["--num_workers", "1"])
+        self.assertEqual(single(["--num_workers=1"]), ["--num_workers=1"])
+        for arguments in (
+            ["--num_workers", "4"],
+            ["--num_workers=2"],
+            ["--num_workers"],
+        ):
+            with (
+                self.subTest(arguments=arguments),
+                self.assertRaisesRegex(ValueError, "must be 1"),
+            ):
+                single(arguments)
+
+    def test_no_way_of_writing_the_option_yields_two_workers(self):
+        """Checked against the pinned LiteLLM's own parser, without running it."""
+        from litellm.proxy.proxy_cli import run_server
+
+        def workers(arguments):
+            checked = foundry_proxy_server.single_worker_arguments(arguments)
+            foundry_proxy_server.check_single_worker(run_server, checked)
+            context = run_server.make_context("litellm", [*checked])
+            return context.params["num_workers"]
+
+        self.enterContext(patch.dict("os.environ", {"NUM_WORKERS": "3"}))
+        for arguments in (
+            [],
+            ["--num_workers=1"],
+            ["--num_workers", "1", "--num_workers=1"],
+            ["--port", "4001", "--", "x"],  # Nothing after "--" is an option.
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(workers(arguments), 1)
+
+        for arguments in (
+            ["--num_workers", "1", "--num_workers=2"],
+            ["--num_workers=2", "--num_workers", "1"],
+            ["--num_workers="],
+            ["--num_workers", "one"],
+            ["--num_workers", "-1"],
+            ["--num_workers"],
+        ):
+            with (
+                self.subTest(arguments=arguments),
+                self.assertRaisesRegex(ValueError, "must be 1"),
+            ):
+                workers(arguments)
+
+        # The second check stands on its own.
+        with self.assertRaisesRegex(ValueError, "2 workers"):
+            foundry_proxy_server.check_single_worker(run_server, ["--num_workers=2"])
+
+
+@contextmanager
+def proxy_app(handler, route):
+    """The real LiteLLM proxy app, with auth bypassed and our wrapper installed."""
+    app = proxy_server.app
+    with (
+        patch.dict(
+            app.dependency_overrides, {user_api_key_auth: lambda: UserAPIKeyAuth()}
+        ),
+        patch.object(litellm, "callbacks", [handler]),
+        patch.object(
+            common_request_processing, "route_request", backoff.with_backoff(route)
+        ),
+    ):
+        yield app
+
+
+class AzureAdapterContractTests(BackoffTestCase):
+    async def test_stream_headers_precede_usage_settlement_by_the_real_callback(self):
+        """Replace only the HTTP transport, not the adapter or logging callback."""
+        deployment = self.configure()
+        body = {"input": "hello", "litellm_call_id": "adapter-contract"}
+        # Without the router, use the base model: unknown aliases fake streaming.
+        model = "gpt-6.2-astra"
+
+        def azure(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/openai/v1/responses")
+            self.assertIs(json.loads(request.content)["stream"], True)
+            completed = {
+                "type": "response.completed",
+                "sequence_number": 1,
+                "response": {
+                    "id": "resp_fixture",
+                    "object": "response",
+                    "created_at": 1,
+                    "model": model,
+                    "status": "completed",
+                    "output": [],
+                    "usage": {
+                        "input_tokens": 1234,
+                        "output_tokens": 56,
+                        "total_tokens": 1290,
+                    },
+                },
+            }
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream", **RATE_LIMIT_HEADERS},
+                text=f"data: {json.dumps(completed)}\n\ndata: [DONE]\n\n",
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(azure)) as client:
+            self.enterContext(
+                patch.object(litellm, "_async_success_callback", [self.handler])
+            )
+
+            async def dispatch():
+                return await litellm.aresponses(
+                    model=f"azure/{model}",
+                    api_base="http://127.0.0.1/openai/v1",
+                    api_key="test-only",
+                    client=AsyncHTTPHandler(client=client),
+                    stream=True,
+                    **body,
+                )
+
+            stream = await self.handler.run("astra", dispatch, body)
+            self.assertEqual(deployment.snapshot()["azure"]["remaining_tokens"], 90_000)
+            self.assertIn(body["litellm_call_id"], self.controller.by_call_id)
+            assert isinstance(stream, AsyncIterable)
+            async for _ in stream:
+                pass
+
+            # LiteLLM dispatches success logging in a background task.
+            async with asyncio.timeout(5):
+                while body["litellm_call_id"] in self.controller.by_call_id:
+                    await asyncio.sleep(0.01)
+        self.assertEqual(deployment.counters["settled_success"], 1)
+        self.assertEqual(deployment.budget.tokens_used(self.clock.now()), 1290)
+
+
+class ProxyIntegrationTests(BackoffTestCase):
+    async def post(self, app, body):
+        async with (
+            asyncio.timeout(5),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            return await client.post("/v1/responses", json=body)
 
     async def test_responses_waits_for_local_tpm_reset_and_streams_same_request(self):
-        wall_time = 117.5
+        """LiteLLM's own limiter, if re-enabled, still waits for its UTC minute."""
+        self.clock = FakeClock(start=0, wall=117.5, auto=True)
+        self.handler = backoff.FoundryBackoff(
+            self.clock, uniform=lambda: 0.0, jitter_ms=lambda: 0
+        )
+        self.enterContext(patch.object(backoff, "handler", self.handler))
 
-        def now():
-            return wall_time + self.clock.return_value
-
-        self.enterContext(patch.object(backoff, "time", side_effect=now))
         usage: Any = AsyncMock()
-        usage.current.side_effect = lambda *_: 161337 if now() < 120 else 0
+        usage.current.side_effect = lambda *_: 161337 if self.clock.wall() < 120 else 0
         limiter = ModelRateLimitingCheck(
-            usage, clock=lambda: datetime.fromtimestamp(now(), UTC)
+            usage, clock=lambda: datetime.fromtimestamp(self.clock.wall(), UTC)
         )
         deployment = {
             "model_name": "astra",
@@ -78,111 +1292,113 @@ class BackoffTests(unittest.IsolatedAsyncioTestCase):
             return events()
 
         route = AsyncMock(side_effect=lambda *_: dispatch())
-        app = proxy_server.app
-        with (
-            patch.dict(
-                app.dependency_overrides, {user_api_key_auth: lambda: UserAPIKeyAuth()}
-            ),
-            patch.object(litellm, "callbacks", [self.handler]),
-            patch.object(
-                common_request_processing, "route_request", backoff.with_backoff(route)
-            ),
-        ):
-            async with (
-                asyncio.timeout(5),
-                httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url="http://test"
-                ) as client,
-            ):
-                response = await client.post(
-                    "/v1/responses",
-                    json={"model": "astra", "input": "test", "stream": True},
-                )
+        with proxy_app(self.handler, route) as app:
+            response = await self.post(
+                app, {"model": "astra", "input": "test", "stream": True}
+            )
 
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(
             response.headers["content-type"].startswith("text/event-stream")
         )
-        self.sleep.assert_awaited_once_with(2.5)
+        self.assertEqual(self.clock.sleeps, [2.5])
         upstream.assert_awaited_once()
         self.assertEqual(route.await_count, 2)
 
-    async def test_azure_hint_delays_only_the_throttled_model(self):
-        entered_wait = asyncio.Event()
-        reset = asyncio.Event()
+    async def test_oversized_request_gets_a_structured_413(self):
+        self.use_real_tokenizer()
+        self.configure(tpm=1_000)
+        route = AsyncMock()
+        text = "The proxy counts every token of a long conversation. " * 1_000
 
-        async def wait(seconds):
-            entered_wait.set()
-            await reset.wait()
-            self.clock.return_value = seconds
+        with proxy_app(self.handler, route) as app:
+            response = await self.post(app, {"model": "astra", "input": text})
 
-        self.sleep.side_effect = wait
-        azure = AsyncMock(
-            side_effect=[throttle({"retry-after-ms": "2500", "Retry-After": "2"}), "ok"]
+        self.assertEqual(response.status_code, 413, response.text)
+        error = response.json()["error"]
+        self.assertIn("1,000 TPM", error["message"])
+        self.assertEqual(error["code"], "request_exceeds_tpm_budget")
+        self.assertEqual(error["type"], "invalid_request_error")
+        # LiteLLM keeps the structured details beside the OpenAI-style fields.
+        details = error["provider_specific_fields"]
+        self.assertEqual(details["code"], "request_exceeds_tpm_budget")
+        self.assertEqual(details["diagnostics"]["effective_tpm"], 1_000)
+        diagnostics = details["diagnostics"]
+        self.assertEqual(diagnostics["input_tokens"], 10_001)  # o200k_base
+        self.assertEqual(diagnostics["input_lower_bound"], 9_000)
+        self.assertNotIn("conversation", response.text)  # No prompt contents.
+        route.assert_not_awaited()
+
+    async def test_queue_timeout_returns_retry_headers(self):
+        d = self.configure(tpm=1_000, max_wait_seconds=5)
+        d.budget.charge(1_000, self.clock.now(), "-")
+        route = AsyncMock()
+
+        with proxy_app(self.handler, route) as app:
+            response = await self.post(app, {"model": "astra", "input": "hi"})
+
+        self.assertEqual(response.status_code, 429, response.text)
+        self.assertEqual(response.headers["retry-after"], "55")
+        self.assertEqual(response.headers["retry-after-ms"], "55000")
+        error = response.json()["error"]
+        self.assertEqual(error["code"], "queue_timeout")
+        self.assertEqual(error["type"], "rate_limit_error")
+        self.assertEqual(
+            error["provider_specific_fields"]["diagnostics"]["effective_tpm"], 1_000
         )
-        other = AsyncMock(return_value="other")
-        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            first = tasks.create_task(self.handler.run("astra", azure))
-            await entered_wait.wait()
-            self.assertEqual(await self.handler.run("sol", other), "other")
-            self.assertEqual(azure.await_count, 1)
+        route.assert_not_awaited()
 
-            second_call = AsyncMock(return_value="queued")
-            second = tasks.create_task(self.handler.run("astra", second_call))
-            await asyncio.sleep(0)
-            second_call.assert_not_awaited()
-            reset.set()
+    async def test_context_overflow_has_the_code_openai_clients_look_for(self):
+        self.use_real_tokenizer()
+        self.configure(tpm=1_000_000, context_tokens=100)
+        route = AsyncMock()
 
-        self.assertEqual(first.result(), "ok")
-        self.assertEqual(second.result(), "queued")
-        self.assertTrue(all(call.args == (2.5,) for call in self.sleep.await_args_list))
+        with proxy_app(self.handler, route) as app:
+            for stream in (False, True):
+                body = {"model": "astra", "input": "word " * 500, "stream": stream}
+                response = await self.post(app, body)
+                self.assertEqual(response.status_code, 400, response.text)
+                error = response.json()["error"]
+                self.assertEqual(error["code"], "context_length_exceeded")
+                self.assertIn("does not shorten", error["message"])
+                self.assertNotIn("word word", response.text)
+        route.assert_not_awaited()
 
-    async def test_wait_budget_keeps_last_error_and_retry_headers(self):
-        last = throttle({"retry-after-ms": "300000"})
-        azure = AsyncMock(side_effect=[throttle({"retry-after": "90"}), last])
+    async def test_an_error_from_azure_keeps_litellm_s_own_envelope(self):
+        self.configure()
+        refused = litellm.BadRequestError("no such tool", "astra", "azure")
+        route = AsyncMock(side_effect=refused)
 
-        with self.assertRaises(litellm.RateLimitError) as result:
-            await self.handler.run("astra", azure)
+        with proxy_app(self.handler, route) as app:
+            response = await self.post(app, {"model": "astra", "input": "hi"})
 
-        self.assertIs(result.exception, last)
-        self.sleep.assert_awaited_once_with(90)
-        await self.handler.async_post_call_failure_hook(
-            {"model": "astra"}, last, UserAPIKeyAuth()
-        )
-        assert last.headers is not None
-        self.assertEqual(last.headers["retry-after"], "300")
-        self.assertEqual(last.headers["retry-after-ms"], "300000")
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"]["code"], "400")
 
-    async def test_cancellation_does_not_retry_and_other_errors_pass_through(self):
-        started = asyncio.Event()
+    async def test_status_endpoint_requires_the_proxy_key_and_reports_deployments(self):
+        self.configure()
+        app = proxy_server.app
+        routes_before = list(app.router.routes)
+        try:
+            foundry_proxy_server.install_status_route()
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                with patch.dict(
+                    app.dependency_overrides,
+                    {user_api_key_auth: lambda: UserAPIKeyAuth()},
+                ):
+                    allowed = await client.get(foundry_proxy_server.STATUS_PATH)
 
-        async def wait(_):
-            started.set()
-            await asyncio.Future()
+                def refuse():
+                    raise HTTPException(401, "no key")
 
-        self.sleep.side_effect = wait
-        azure = AsyncMock(side_effect=throttle())
-        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            task = tasks.create_task(self.handler.run("astra", azure))
-            await started.wait()
-            task.cancel()
+                with patch.dict(app.dependency_overrides, {user_api_key_auth: refuse}):
+                    refused = await client.get(foundry_proxy_server.STATUS_PATH)
+        finally:
+            app.router.routes[:] = routes_before
 
-        self.assertTrue(task.cancelled())
-        azure.assert_awaited_once()
-        self.sleep.assert_awaited_once_with(31)
-
-        with self.assertRaisesRegex(ValueError, "not retryable"):
-            await self.handler.run(
-                "sol", AsyncMock(side_effect=ValueError("not retryable"))
-            )
-
-    async def test_http_date_and_router_cooldown_are_not_shortened(self):
-        date = format_datetime(datetime.fromtimestamp(1101, tz=UTC), usegmt=True)
-        with patch.object(backoff, "time", return_value=1000.5):
-            self.assertEqual(backoff.retry_delay_ms({"Retry-After": date}), 100500)
-
-        route = AsyncMock(
-            side_effect=[RouterRateLimitError("astra", 80.5, True, []), "ok"]
-        )
-        self.assertEqual(await self.handler.run("astra", route), "ok")
-        self.sleep.assert_awaited_once_with(80.5)
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+        astra = allowed.json()["deployments"]["astra"]
+        self.assertEqual(astra["configured"], {"tpm": 100_000, "rpm": 600})
+        self.assertEqual(refused.status_code, 401)

@@ -4,12 +4,31 @@
 # foundry_sync:
 #   local_caps:
 #     my-deployment: {tpm: 80000, rpm: 80}
+#
+# Optional admission control settings; the values shown are the defaults.
+# See README.md ("How rate limiting works") and docs/admission-control.md.
+# foundry_admission:
+#   max_wait_seconds: 180          # from arrival to dispatch, counting and
+#                                  # retries included; 0: now or not at all
+#   max_queue: 64                  # waiting requests per deployment
+#   output_reservation: observed   # observed | maximum | none
+#   expected_output_tokens: 4096   # reserved until 5 outputs were observed
+#   input_safety_margin: 0.1       # added to the estimated input tokens
+#   image_tokens: 1536             # per image that is not low detail
+#   rpm_intervals_seconds: [1, 10] # short windows that pace request bursts;
+#                                  # []: only the per-minute limit
+#   reduction_hold_seconds: 120    # a reduced Azure limit expires after this
+#                                  # unless a newer response confirms it
+#   reservation_lease_seconds: 1800 # ends reservations whose usage never came
+#   deployments:                   # names ignore case, each may occur once
+#     my-deployment: {context_tokens: 400000}
 
 router_settings:
   enable_pre_call_checks: true
-  optional_pre_call_checks: [enforce_model_rate_limits]
   num_retries: 2
-  # The HTTP dispatch wrapper handles 429s, including local pre-call limits.
+  # The admission controller in scripts/foundry_backoff.py owns TPM/RPM limits
+  # and 429 retries. LiteLLM's enforce_model_rate_limits check is not used: it
+  # keys usage by UTC minute and would compete with the controller.
   retry_policy:
     RateLimitErrorRetries: 0
 
