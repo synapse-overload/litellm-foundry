@@ -75,7 +75,9 @@ Keep project-specific skills, agents and prompts in this repository, never
 in the home directory. Write skills in `.agents/skills/`, which Copilot CLI and
 Codex read; Claude Code finds each through an entry in `.claude/skills/` with
 the same name and description. `tests/test_agent_skills.py` checks that they
-agree. See `.agents/skills/README.md`.
+agree. The one role, a read-only `failure-path-reviewer`, has a file for each
+agent in `.claude/agents/`, `.github/agents/` and `.codex/agents/`. See
+`.agents/skills/README.md`.
 
 ## Never commit
 

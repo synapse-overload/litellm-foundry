@@ -26,5 +26,22 @@ they differ.
 - [verify-proxy-contract](verify-proxy-contract/SKILL.md): offline evidence for
   changes to the LiteLLM adapter and proxy accounting.
 
+## The reviewer role
+
+One role exists: `failure-path-reviewer`, an independent reviewer that
+follows the skill of the same name in a fresh context. Implementation roles
+would only repeat [`AGENTS.md`](../../AGENTS.md). Each agent has its own file
+format, and only two of them can take away the tools to edit:
+
+| Agent | File | Read-only by |
+| --- | --- | --- |
+| Claude Code | `.claude/agents/failure-path-reviewer.md` | its tools: `Read`, `Grep`, `Glob` |
+| Copilot CLI | `.github/agents/failure-path-reviewer.agent.md` | its tools: `read`, `search` |
+| Codex | `.codex/agents/failure-path-reviewer.toml` | its instructions only |
+
+Without a shell it cannot run `git diff`, so pass it the diff or the commit
+range. The three files share their name, description and instructions, which
+`tests/test_agent_skills.py` checks.
+
 The vendored `microsoft-foundry` skill is kept in
 [`.agents/vendor/`](../vendor/README.md), where no agent loads it on its own.

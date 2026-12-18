@@ -7,6 +7,7 @@ description, which decide when an agent uses it, so the two must not drift.
 
 from pathlib import Path
 import re
+import tomllib
 import unittest
 
 import yaml
@@ -68,6 +69,34 @@ class AgentSkillTests(unittest.TestCase):
         for name in skills(SHARED):
             with self.subTest(name):
                 self.assertIn(name, index)
+
+    def test_the_reviewer_role_is_the_same_for_every_agent(self):
+        roles = {
+            "claude": frontmatter(ROOT / ".claude/agents/failure-path-reviewer.md"),
+            "copilot": frontmatter(
+                ROOT / ".github/agents/failure-path-reviewer.agent.md"
+            ),
+            "codex": tomllib.loads(
+                (ROOT / ".codex/agents/failure-path-reviewer.toml").read_text("utf-8")
+            ),
+        }
+        for agent, role in roles.items():
+            with self.subTest(agent):
+                self.assertEqual(role["name"], "failure-path-reviewer")
+                self.assertEqual(role["description"], roles["claude"]["description"])
+        # Where an agent's tools can be limited, they allow no edits and no shell.
+        self.assertEqual(roles["claude"]["tools"], "Read, Grep, Glob")
+        self.assertEqual(roles["copilot"]["tools"], ["read", "search"])
+
+        skill = ".agents/skills/failure-path-reviewer/SKILL.md"
+        self.assertTrue((ROOT / skill).is_file())
+        bodies = [
+            (ROOT / ".claude/agents/failure-path-reviewer.md").read_text("utf-8"),
+            (ROOT / ".github/agents/failure-path-reviewer.agent.md").read_text("utf-8"),
+            str(roles["codex"]["developer_instructions"]),
+        ]
+        for body in bodies:
+            self.assertIn(skill, body)
 
 
 if __name__ == "__main__":
