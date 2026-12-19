@@ -1,6 +1,6 @@
 version = 1
 revision = 5
-requires-python = ">=3.15.3, <3.16"
+requires-python = ">=3.15.2, <3.16"
 
 [options]
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
@@ -589,7 +589,7 @@ wheels = [
 
 [[package]]
 name = "foundry-local-proxy"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "." }
 dependencies = [
     { name = "litellm", extra = ["proxy"] },
