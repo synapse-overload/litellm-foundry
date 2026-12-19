@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import uuid
 
 if TYPE_CHECKING or __package__:
+    from . import telemetry
     from .foundry_budget import Assumption, Charge, DeploymentBudget, Forecast
     from .foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
     from .foundry_ratelimit import RateLimitHeaders, retry_headers
@@ -27,6 +28,7 @@ else:
     from foundry_budget import Assumption, Charge, DeploymentBudget, Forecast
     from foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
     from foundry_ratelimit import RateLimitHeaders, retry_headers
+    import telemetry
 
 
 log = logging.getLogger("foundry.admission")
@@ -288,6 +290,7 @@ class Reservation:
     earlier_errors: tuple[BaseException, ...] = ()
     # Tells who counted a stream's usage, once it has ended; None if unknown.
     usage_origin: Callable[[], UsageOrigin] | None = None
+    trace: telemetry.Trace | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -353,6 +356,7 @@ class Deployment:
             reduction_hold=settings.reduction_hold_seconds,
         )
 
+        self.sampler = telemetry.Sampler()
         self.waiters: list[_Waiter] = []
         self.preparations: list[Preparation] = []
         self._head: _Waiter | None = None
@@ -535,6 +539,8 @@ class Deployment:
         if not waiter.future.done():
             if self.occupancy() > self.settings.max_queue:
                 self._remove(waiter)
+                if telemetry.writer.enabled():
+                    self.sampler.sample(self)
                 raise self.queue_full(estimate, cost)
             waiter.queued = True
             self.counters["queued"] += 1
@@ -687,6 +693,8 @@ class Deployment:
                 self._refuse_expired(waiter, forecast)
 
         self._arm_timer(now, forecast)
+        if telemetry.writer.enabled():
+            self.sampler.sample(self)
 
     def _take(self, waiters: list[_Waiter]) -> list[_Waiter]:
         for waiter in waiters:
@@ -920,6 +928,14 @@ class Deployment:
             reasoning_tokens=reasoning_tokens,
             learn=from_azure,
         )
+        if reservation.trace:
+            reservation.trace.finish(
+                "success",
+                "azure" if from_azure else "litellm",
+                actual_input=input_tokens,
+                actual_output=output_tokens,
+                reasoning_tokens=reasoning_tokens,
+            )
         self.counters["settled_success"] += 1
         if not from_azure:
             self.counters["settled_with_litellm_count"] += 1
@@ -973,6 +989,8 @@ class Deployment:
         """
         if reservation.state == "settled":
             return
+        if reservation.trace:
+            reservation.trace.finish("missing_usage")
         self.counters["settled_without_usage"] += 1
         self._finish(reservation, headers)
 
@@ -990,6 +1008,8 @@ class Deployment:
         if reported is not None:
             charge = reservation.charge
             charge.tokens = max(charge.tokens, sum(reported))
+        if reservation.trace:
+            reservation.trace.finish("interrupted")
         self.counters["cancelled_during_stream"] += 1
         event(logging.INFO, "cancelled_during_stream", deployment=self.name)
         self._finish(reservation)
@@ -1269,6 +1289,8 @@ class AdmissionController:
             r for r in self.reservations.values() if r.lease_until <= now
         ]:
             deployment = reservation.deployment
+            if reservation.trace:
+                reservation.trace.finish("expired")
             deployment.count("lease_expired")
             event(logging.INFO, "lease_expired", deployment=deployment.name)
             reservation.state = "settled"

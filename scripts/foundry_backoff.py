@@ -16,6 +16,8 @@ from collections.abc import (
     Mapping,
     MutableMapping,
 )
+from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 import logging
@@ -34,6 +36,7 @@ from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.openai_error_payload import openai_error_type_for_status
 from litellm.types.router import RouterRateLimitError
 
+from scripts import telemetry
 from scripts.foundry_admission import (
     AdmissionController,
     AdmissionRejected,
@@ -83,6 +86,8 @@ _LOCAL_LIMITER_METHOD = "MODEL_RATE_LIMIT_CHECK"
 # Where LiteLLM's callbacks find the attempt they belong to. LiteLLM passes a
 # request's ``model_call_details`` to them, and never sends it to the provider.
 TOKEN_KEY = "foundry_admission_token"
+# Converted Chat may consume the first delta before dispatch returns a stream.
+_DISPATCHING: ContextVar[str | None] = ContextVar("dispatching", default=None)
 
 # When a refused retry could start, kept on the Azure error the client gets.
 _LOCAL_DELAY = "foundry_retry_after_ms"
@@ -192,6 +197,10 @@ class FoundryBackoff(CustomLogger):
 
         if deployment.settings.max_wait_seconds > 0:
             work = partial(measure_body, body, counter)
+            if telemetry.writer.enabled():
+                work = partial(
+                    telemetry.measure_worker, work, self.clock.now, self.clock.now()
+                )
             try:
                 return await self.counting.measure(deployment, deadline, work)
             except AdmissionRejected:
@@ -254,6 +263,36 @@ class FoundryBackoff(CustomLogger):
             event(logging.WARNING, "unadmitted", reason="no single route")
             return await dispatch()
 
+        trace = (
+            telemetry.Trace(deployment, body.get("stream") is True)
+            if telemetry.writer.enabled()
+            else None
+        )
+        try:
+            return await self._attempts(
+                model, deployment, body, details, dispatch, trace
+            )
+        except BaseException as error:
+            if trace:
+                if isinstance(error, AdmissionError):
+                    trace.finish("refused", reason=error.rejected.code)
+                elif isinstance(error, asyncio.CancelledError):
+                    trace.finish("cancelled")
+                elif isinstance(error, (RateLimitError, RouterRateLimitError)):
+                    trace.finish("throttled")
+                else:
+                    trace.finish("failed")
+            raise
+
+    async def _attempts(
+        self,
+        model: str,
+        deployment: Deployment,
+        body: Mapping[str, object],
+        details: MutableMapping[str, object] | None,
+        dispatch: Callable[[], Awaitable[object]],
+        trace: telemetry.Trace | None,
+    ) -> object:
         # The wait starts now: measuring a large body is part of it.
         started = self.clock.now()
         arrival = self.controller.next_arrival()
@@ -261,9 +300,13 @@ class FoundryBackoff(CustomLogger):
         deadline = started + wait
         try:
             measure = await self.measure(body, deployment, deadline)
+            if trace:
+                trace.measured(measure)
             estimate = self.controller.estimator.estimate(
                 model, body, deployment.settings.estimator(), measure
             )
+            if trace:
+                trace.estimated(estimate)
             if estimate.continuation != "none":
                 # Shows whether clients chain requests with previous_response_id.
                 deployment.count(f"continuation_{estimate.continuation}")
@@ -277,18 +320,19 @@ class FoundryBackoff(CustomLogger):
 
         while True:
             try:
-                reservation = await deployment.admit(
-                    estimate,
-                    # Azure's headers may have revealed or restored a limit.
-                    deployment.reservation_cost(estimate),
-                    flow=flow,
-                    arrival=arrival,
-                    # A zero wait means "now or not at all" for the first
-                    # attempt, and no second one.
-                    deadline=None if wait == 0 and not errors else deadline,
-                    call_id=call_id if isinstance(call_id, str) else None,
-                    since=started,
-                )
+                with trace.waiting() if trace else nullcontext():
+                    reservation = await deployment.admit(
+                        estimate,
+                        # Azure's headers may have revealed or restored a limit.
+                        deployment.reservation_cost(estimate),
+                        flow=flow,
+                        arrival=arrival,
+                        # A zero wait means "now or not at all" for the first
+                        # attempt, and no second one.
+                        deadline=None if wait == 0 and not errors else deadline,
+                        call_id=call_id if isinstance(call_id, str) else None,
+                        since=started,
+                    )
             except AdmissionRejected as rejected:
                 if not errors:
                     raise AdmissionError(rejected) from None
@@ -299,11 +343,21 @@ class FoundryBackoff(CustomLogger):
 
             if errors:
                 deployment.count("retries")
+            if trace:
+                reservation.trace = trace
+                trace.dispatch(reservation)
             reservation.earlier_errors = tuple(errors)
             reservation.tagged = _tag(details, reservation.token)
             reservation.state = "dispatched"
             try:
-                result = await dispatch()
+                if trace:
+                    context = _DISPATCHING.set(reservation.token)
+                    try:
+                        result = await dispatch()
+                    finally:
+                        _DISPATCHING.reset(context)
+                else:
+                    result = await dispatch()
             except (RateLimitError, RouterRateLimitError) as error:
                 if _is_final(error):
                     deployment.release_unsent(reservation)
@@ -365,6 +419,16 @@ class FoundryBackoff(CustomLogger):
                 step = deployment.hintless_backoff_step(self.clock.now())
                 delay = backoff_delay_ms(step, self.uniform)
 
+        if reservation.trace:
+            reservation.trace.emit(
+                "throttled",
+                kind=str(kind),
+                azure=reached_azure,
+                retry_in_ms=delay,
+                hinted_ms=headers.retry_after_ms,
+                azure_remaining=headers.remaining_tokens,
+                queue_depth=len(deployment.waiters),
+            )
         deployment.cooldown(delay)
         if reached_azure:
             # Azure counts rejected requests against RPM, not their tokens.
@@ -417,9 +481,18 @@ class FoundryBackoff(CustomLogger):
             own_details = _callback_details(getattr(result, "logging_obj", None))
             reservation.tagged |= _tag(own_details, reservation.token)
             reservation.usage_origin = _usage_origin(result)
+            if reservation.trace:
+                for layer in _stream_layers(result):
+                    request = getattr(layer, "request_data", None)
+                    if isinstance(request, MutableMapping) and isinstance(
+                        mark := request.get(_ESTIMATE_KEY), _EstimateMark
+                    ):
+                        mark.token = reservation.token
 
         deployment.reset_backoff()
         headers = self._read_headers(upstream_headers(result))
+        if reservation.trace:
+            reservation.trace.observed(headers, streaming)
         if streaming:
             deployment.observe(headers, reservation)
             return
@@ -433,6 +506,8 @@ class FoundryBackoff(CustomLogger):
             deployment.settle_without_usage(reservation, headers)
             return
 
+        if reservation.trace:
+            reservation.trace.cached(usage_source)
         response_id = getattr(result, "id", None)
         deployment.settle_success(
             reservation,
@@ -443,6 +518,24 @@ class FoundryBackoff(CustomLogger):
         )
 
     # --- LiteLLM callbacks ----------------------------------------------------
+
+    async def async_post_call_streaming_deployment_hook(
+        self,
+        request_data: Mapping[str, object],
+        response_chunk: object,
+        call_type: object,
+    ) -> None:
+        if not telemetry.writer.enabled():
+            return
+        mark = request_data.get(_ESTIMATE_KEY)
+        token = (
+            mark.token
+            if isinstance(mark, _EstimateMark)
+            else request_data.get(TOKEN_KEY)
+        )
+        reservation = self.controller.find(token or _DISPATCHING.get(), None)
+        if reservation and reservation.trace:
+            reservation.trace.content(response_chunk)
 
     async def async_log_success_event(
         self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any
@@ -470,6 +563,8 @@ class FoundryBackoff(CustomLogger):
             deployment.settle_without_usage(reservation)
             return
 
+        if reservation.trace:
+            reservation.trace.cached(usage_source)
         response_id = (
             response_obj.get("id")
             if isinstance(response_obj, Mapping)
@@ -492,6 +587,8 @@ class FoundryBackoff(CustomLogger):
             return
         if any(kwargs.get("exception") is e for e in reservation.earlier_errors):
             return  # A late report of a 429 that was handled before this attempt.
+        if reservation.trace:
+            reservation.trace.finish("failed")
         reservation.deployment.count("stream_failed")
         reservation.deployment.settle_without_usage(reservation)
 
@@ -590,6 +687,7 @@ class _EstimateMark:
     """Set when LiteLLM estimated the usage of one Responses stream itself."""
 
     estimated: bool = False
+    token: str | None = None
 
 
 _ESTIMATE_KEY = "foundry_usage_estimate"
@@ -882,7 +980,10 @@ handler = FoundryBackoff()
 
 async def admission_status() -> dict[str, Any]:
     """Per-deployment limits, usage, queue state and counters."""
-    return handler.controller.snapshot()
+    snapshot = handler.controller.snapshot()
+    if telemetry.writer.enabled():
+        snapshot["telemetry"] = {"dropped": telemetry.writer.dropped()}
+    return snapshot
 
 
 type Route = Callable[..., Coroutine[Any, Any, Awaitable[object]]]

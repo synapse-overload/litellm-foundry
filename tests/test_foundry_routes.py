@@ -209,6 +209,41 @@ class GeneratedRouteTests(unittest.IsolatedAsyncioTestCase):
         deployment = self.controller.deployments[name]
         return deployment.budget.tokens_used(self.handler.clock.now())
 
+    async def test_telemetry_times_content_without_logging_chunks_or_call_ids(self):
+        writer = backoff.telemetry.writer
+        self.enterContext(patch.object(litellm, "callbacks", [self.handler]))
+        self.enterContext(patch.object(writer, "enabled", return_value=True))
+        recorded = self.enterContext(patch.object(writer, "emit"))
+        for name, chat, mode in (
+            ("direct", False, "responses"),
+            ("converted", True, "responses"),
+            ("native", True, "chat"),
+        ):
+            base = {"base_model": "azure/gpt-4o"} if mode == "chat" else {}
+            self.route(name, mode=mode, **base)
+            stream = await self.open(name, chat=chat)
+            await self.read(stream)
+            await self.active(0)
+        rows = [
+            c.kwargs
+            for c in recorded.call_args_list
+            if c.args == ("request_completed",)
+        ]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len({r["request_id"] for r in rows}), 3)
+        for row in rows:
+            self.assertEqual(
+                (row["source"], row["actual_input"], row["actual_output"]),
+                ("azure", 25, 7),
+            )
+            if row["deployment"] == "native":
+                # This adapter invokes the deployment hook for the stop chunk only.
+                self.assertIsNone(row["first_content_ms"])
+            else:
+                self.assertIsNotNone(row["first_content_ms"], row["deployment"])
+        self.assertNotIn("chosen-by-the-client", str(recorded.call_args_list))
+        self.assertNotIn("hello", str(recorded.call_args_list))
+
     async def test_every_route_reports_azure_s_own_limits(self):
         """20,000 TPM instead of 100,000: a reduction this proxy must notice."""
         for label, chat, mode in (

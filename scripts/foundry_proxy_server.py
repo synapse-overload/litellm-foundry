@@ -127,7 +127,13 @@ def main() -> None:
     streaming_iterator._estimate_usage_safely = with_estimate_mark(
         streaming_iterator._estimate_usage_safely
     )
-    run_server()
+    from scripts import telemetry_writer
+
+    telemetry_writer.start()
+    try:
+        run_server()
+    finally:
+        telemetry_writer.stop()
 
 
 if __name__ == "__main__":
