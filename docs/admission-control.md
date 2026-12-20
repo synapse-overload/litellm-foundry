@@ -491,6 +491,17 @@ left. Cancelled waiters leave the queue at once.
 
 ### Retries
 
+Only rate-limit exceptions from dispatch go through `foundry_response`.
+Its handlers choose an action without waiting, retrying or changing a
+reservation. Budget and iteration limits are final even if the error also
+carries a local limiter marker. Router cooldowns and minute limits come next:
+these attempts never reached Azure, so both charges are released. Remaining
+rate-limit errors are treated as upstream throttles.
+
+The loop in `foundry_backoff` owns dispatch, cooldown, settlement and rethrow.
+Cancellation and ordinary errors bypass the registry. Complete responses are
+settled immediately; once a stream is handed off, its callbacks own settlement.
+
 Upstream 429s are classified as TPM, RPM, reduced limit, backend capacity, or
 other. A server hint sets the shared cooldown; without a hint, the cooldown is
 an exponential backoff with jitter (1 to 60 seconds) driven by consecutive
