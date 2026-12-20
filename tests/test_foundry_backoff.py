@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterable
+import contextlib
 from contextlib import contextmanager
 from datetime import UTC, datetime
 import json
@@ -9,12 +10,15 @@ from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import AsyncMock, patch
+import uuid
 
 from fastapi import HTTPException
 import httpx
+from openai import AsyncAzureOpenAI
 
 with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     import litellm
+    from litellm.constants import REDACTED_BY_LITELLM
     from litellm.litellm_core_utils.exception_mapping_utils import (
         PROVIDER_ORIGIN_STATUS_ATTRIBUTE,
     )
@@ -2444,3 +2448,753 @@ class ProxyIntegrationTests(BackoffTestCase):
         astra = allowed.json()["deployments"]["astra"]
         self.assertEqual(astra["configured"], {"tpm": 100_000, "rpm": 600})
         self.assertEqual(refused.status_code, 401)
+
+
+def finished(*, status="completed", output=None):
+    """A Responses result that has ended, with what its output holds."""
+    result: Any = Completed()
+    result.status = status
+    result.output = (
+        [{"type": "message", "content": [{"type": "output_text", "text": "hi"}]}]
+        if output is None
+        else output
+    )
+    return result
+
+
+class NativeChatStream(Stream):
+    """A native Chat stream wrapper: it keeps what it relayed, for itself."""
+
+    def __init__(self, text="", *, disqualifying=False):
+        super().__init__()
+        self.response_uptil_now = text
+        self.sent_first_chunk = bool(text)
+        self._emitted_disqualifying_content = disqualifying
+
+
+class ResponsesStream(Stream):
+    """A Responses stream, whose every chunk reaches the streaming hook."""
+
+    def __init__(self):
+        super().__init__()
+        self.completed_response = None
+        self.request_data = {}
+
+
+def chat_chunk(delta, finish=None):
+    chunk = {
+        "id": "chatcmpl-fixture",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-6.2-astra",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }
+    return f"data: {json.dumps(chunk)}\n\n"
+
+
+def results(deployment):
+    return {
+        key: count
+        for key, count in deployment.counters.items()
+        if key.startswith(("outcome_", "failure_", "failed_after"))
+    }
+
+
+def disconnected(call_id):
+    return {
+        "litellm_call_id": call_id,
+        "standard_logging_object": {
+            "error_information": {"error_class": "ClientDisconnected"}
+        },
+    }
+
+
+class OutcomeRecordingTests(BackoffTestCase):
+    """One result for each logical request, whoever reports it and when."""
+
+    async def stream(self, call_id="call-1", dispatch=None):
+        body = {"input": "hello", "litellm_call_id": call_id}
+        await self.handler.run(
+            "astra", dispatch or AsyncMock(return_value=Stream()), body
+        )
+        return self.controller.by_call_id[call_id]
+
+    async def test_repeated_and_late_reports_count_one_result(self):
+        d = self.configure()
+        early = throttle()
+        reservation = await self.stream(
+            dispatch=AsyncMock(side_effect=[early, Stream()])
+        )
+        self.assertEqual(results(d), {})
+
+        # The first attempt's failure arrives late; it is not this attempt's.
+        late = {"litellm_call_id": "call-1", "exception": early}
+        await self.handler.async_log_failure_event(late, None, None, None)
+        self.assertEqual(results(d), {})
+
+        await self.callback("call-1", finished())
+        await self.callback("call-1", finished(status="incomplete"))
+        await self.handler.async_log_failure_event(
+            {"litellm_call_id": "call-1", "exception": RuntimeError("words")},
+            None,
+            None,
+            None,
+        )
+        self.assertEqual(results(d), {"outcome_completed": 1})
+        self.assertEqual(reservation.state, "settled")
+        self.assertEqual(d.counters["admitted"], 2)
+
+    async def test_a_cancelled_request_keeps_its_result_when_usage_arrives(self):
+        self.clock.auto = False
+        d = self.configure()
+        started = asyncio.Event()
+
+        async def slow_azure():
+            started.set()
+            await asyncio.Future()
+
+        task = asyncio.create_task(
+            self.handler.run(
+                "astra", slow_azure, {"input": "y", "litellm_call_id": "c"}
+            )
+        )
+        await started.wait()
+        task.cancel()
+        await settle()
+        self.assertEqual(results(d), {"outcome_cancelled": 1})
+
+        await self.callback("c", finished())
+        self.assertEqual(results(d), {"outcome_cancelled": 1})
+        self.assertEqual(
+            d.counters["settled_success"] + d.counters["settled_without_usage"], 1
+        )
+
+    async def test_a_disconnect_is_a_result_and_not_a_failure(self):
+        for reporter in ("success", "failure"):
+            with self.subTest(reporter):
+                d = self.configure(f"model-{reporter}")
+                body = {"input": "hello", "litellm_call_id": reporter}
+                await self.handler.run(d.name, AsyncMock(return_value=Stream()), body)
+                kwargs = disconnected(reporter)
+                if reporter == "success":
+                    await self.handler.async_log_success_event(
+                        kwargs, finished(), None, None
+                    )
+                else:
+                    await self.handler.async_log_failure_event(
+                        {**kwargs, "exception": RuntimeError("words")}, None, None, None
+                    )
+                self.assertEqual(results(d), {"outcome_disconnected": 1})
+
+    async def test_failures_inside_a_stream_are_classified_without_the_message(self):
+        d = self.configure()
+        await self.stream()
+        error = litellm.APIError(
+            500, "SECRET-WORDS", "azure", "astra", body={"code": "server_error"}
+        )
+        await self.handler.async_log_failure_event(
+            {"litellm_call_id": "call-1", "exception": error}, None, None, None
+        )
+        self.assertEqual(results(d), {"outcome_failed": 1, "failure_server": 1})
+        self.assertNotIn("SECRET", str(dict(d.counters)))
+
+    async def test_the_hook_keeps_only_kinds_and_works_with_telemetry_off(self):
+        d = self.configure()
+        reservation = await self.stream()
+        details = {backoff.TOKEN_KEY: reservation.token}
+        chunk = self.handler.async_post_call_streaming_deployment_hook
+        self.assertFalse(backoff.telemetry.writer.enabled())
+
+        for event in (
+            {"type": "response.created"},
+            {"type": "response.output_text.delta", "delta": "private-text"},
+            {"type": "response.refusal.delta", "delta": "private-refusal"},
+        ):
+            await chunk(details, event, None)
+        self.assertEqual(reservation.seen, backoff.Seen.TEXT | backoff.Seen.REFUSAL)
+        # Flags, not text: nothing of the chunks is in the attempt.
+        self.assertNotIn("private", repr(reservation))
+
+        # A contradiction is unknown; a final nothing after output is not empty.
+        await self.callback("call-1", finished(output=[]))
+        self.assertEqual(results(d), {"outcome_unknown": 1})
+
+    async def test_an_empty_result_needs_a_definitive_nothing(self):
+        for label, result, expected in (
+            ("nothing", finished(output=[]), "outcome_empty"),
+            ("no output list", Completed(), "outcome_unknown"),
+        ):
+            with self.subTest(label):
+                d = self.configure(f"model-{label}")
+                result_ = await self.handler.run(
+                    d.name, AsyncMock(return_value=result), {"input": "hello"}
+                )
+                self.assertIs(result_, result)
+                self.assertEqual(results(d), {expected: 1})
+
+    async def test_an_error_that_ends_the_request_is_counted_with_its_class(self):
+        d = self.configure()
+        error = litellm.BadRequestError(
+            "SECRET-WORDS", "astra", "azure", body={"code": "content_filter"}
+        )
+        with self.assertRaises(litellm.BadRequestError):
+            await self.handler.run(
+                "astra", AsyncMock(side_effect=error), {"input": "x"}
+            )
+        self.assertEqual(results(d), {"outcome_failed": 1, "failure_blocked_prompt": 1})
+
+    async def test_a_local_refusal_is_not_an_upstream_result(self):
+        self.use_real_tokenizer()
+        d = self.configure(tpm=1_000_000, context_tokens=100)
+        with self.assertRaises(backoff.AdmissionError):
+            await self.handler.run(
+                "astra", AsyncMock(return_value=finished()), {"input": "word " * 500}
+            )
+        self.assertEqual(results(d), {})
+
+    async def test_a_failing_observation_never_fails_or_unsettles_a_request(self):
+        sent = finished()
+        for label, target in (
+            ("the classifier", patch.object(backoff, "classify_result")),
+            ("the counter", None),
+        ):
+            with self.subTest(label):
+                d = self.configure(f"model-{label}")
+                with contextlib.ExitStack() as stack:
+                    if target is not None:
+                        stack.enter_context(target).side_effect = RuntimeError("bug")
+                    else:
+                        stack.enter_context(
+                            patch.object(d, "count", side_effect=RuntimeError("bug"))
+                        )
+                    logs = stack.enter_context(
+                        self.assertLogs("foundry.admission", "ERROR")
+                    )
+                    result = await self.handler.run(
+                        d.name, AsyncMock(return_value=sent), {"input": "hello"}
+                    )
+                self.assertIs(result, sent)
+                self.assertIn("outcome_failed", "\n".join(logs.output))
+                # The settlement that follows is unaffected.
+                self.assertEqual(self.controller.reservations, {})
+                self.assertEqual(d.counters["settled_success"], 1)
+
+    # --- Native Chat, where the hook sees the final chunk only -----------------
+
+    async def native_chat(self, d, chunks, *, drop):
+        """A real LiteLLM native Chat stream over a fixture Azure."""
+
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for chunk in chunks:
+                    yield chunk.encode()
+                if drop:
+                    raise httpx.ReadError("dropped")
+                yield b"data: [DONE]\n\n"
+
+        def azure(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=Body()
+            )
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(azure))
+        self.addAsyncCleanup(http.aclose)
+        options: dict[str, Any] = {
+            "api_key": "test-only",
+            "azure_endpoint": "http://127.0.0.1",
+            "api_version": "2024-10-21",
+            "http_client": http,
+            "max_retries": 0,
+        }
+        client = AsyncAzureOpenAI(**options)
+        # LiteLLM copies its callbacks into global lists once; use this test's.
+        for name in ("callbacks", "_async_success_callback", "_async_failure_callback"):
+            self.enterContext(patch.object(litellm, name, [self.handler]))
+        call_id = f"native-{uuid.uuid4().hex}"
+        body = {
+            "messages": [{"role": "user", "content": "hello"}],
+            "litellm_call_id": call_id,
+            "stream": True,
+        }
+
+        async def dispatch():
+            return await litellm.acompletion(
+                model="azure/gpt-6.2-astra", client=client, **body
+            )
+
+        stream = await self.handler.run(d.name, dispatch, body)
+        reservation = self.controller.by_call_id[call_id]
+        assert isinstance(stream, AsyncIterable)
+        try:
+            async for _ in stream:
+                pass
+        except Exception as error:
+            return reservation, error
+        finally:
+            async with asyncio.timeout(5):
+                while call_id in self.controller.by_call_id:
+                    await asyncio.sleep(0.01)
+        return reservation, None
+
+    async def test_a_native_chat_stream_that_fails_after_text_is_partial_output(self):
+        d = self.configure()
+        chunks = [
+            chat_chunk({"role": "assistant", "content": ""}),
+            chat_chunk({"content": "private-words"}),
+        ]
+        reservation, error = await self.native_chat(d, chunks, drop=True)
+
+        self.assertIsNotNone(error)
+        # LiteLLM reports a native Chat chunk to the hook only at the end, so the
+        # per-chunk flags know nothing; the wrapper's own record does.
+        self.assertEqual(reservation.seen, backoff.Seen.NONE)
+        self.assertFalse(reservation.relay_complete)
+        self.assertEqual(
+            results(d),
+            {"outcome_failed": 1, "failure_connection": 1, "failed_after_output": 1},
+        )
+
+    async def test_a_native_chat_stream_that_fails_before_text_is_not_partial(self):
+        d = self.configure()
+        chunks = [chat_chunk({"role": "assistant", "content": ""})]
+        _, error = await self.native_chat(d, chunks, drop=True)
+        self.assertIsNotNone(error)
+        self.assertEqual(results(d), {"outcome_failed": 1, "failure_connection": 1})
+
+    async def test_a_native_chat_stream_is_read_from_the_wrapper_only_when_asked(self):
+        d = self.configure()
+        box = [NativeChatStream()]
+        stream = box[0]
+
+        async def dispatch():
+            return box[0]
+
+        await self.handler.run("astra", dispatch, {"litellm_call_id": "c"})
+        reservation = self.controller.by_call_id["c"]
+        self.assertEqual(reservation.relayed(), backoff.Seen.NONE)
+        stream.response_uptil_now = "private-words"
+        stream._emitted_disqualifying_content = True
+        self.assertEqual(reservation.relayed(), backoff.Seen.TEXT | backoff.Seen.OTHER)
+        # Held weakly: a stream whose end is never reported is not kept alive.
+        del stream
+        box.clear()
+        self.assertEqual(reservation.relayed(), backoff.Seen.NONE)
+        self.assertNotIn("private", repr(reservation))
+        self.assertEqual(results(d), {})
+
+    # --- A filter that ends a response after it started --------------------------
+
+    async def test_a_filter_after_relayed_output_is_a_filtered_completion(self):
+        blocked = litellm.BadRequestError(
+            "SECRET-WORDS", "astra", "azure", body={"code": "content_filter"}
+        )
+        for label, stream, expected in (
+            ("responses text", ResponsesStream(), backoff.Seen.TEXT),
+            ("native chat text", NativeChatStream("private-words"), backoff.Seen.NONE),
+        ):
+            with self.subTest(label):
+                d = self.configure(f"model-{label}")
+                call_id = f"filter-{label}"
+                await self.handler.run(
+                    d.name,
+                    AsyncMock(return_value=stream),
+                    {"litellm_call_id": call_id},
+                )
+                reservation = self.controller.by_call_id[call_id]
+                if expected:
+                    reservation.seen = expected
+                await self.handler.async_log_failure_event(
+                    {"litellm_call_id": call_id, "exception": blocked}, None, None, None
+                )
+                self.assertEqual(
+                    results(d), {"outcome_filtered": 1, "failed_after_output": 1}
+                )
+
+    async def test_a_filter_before_any_output_is_a_blocked_prompt(self):
+        d = self.configure()
+        await self.stream()
+        blocked = litellm.BadRequestError(
+            "SECRET-WORDS", "astra", "azure", body={"code": "content_filter"}
+        )
+        await self.handler.async_log_failure_event(
+            {"litellm_call_id": "call-1", "exception": blocked}, None, None, None
+        )
+        self.assertEqual(results(d), {"outcome_failed": 1, "failure_blocked_prompt": 1})
+
+    async def test_a_filter_after_the_first_delta_was_consumed_in_dispatch(self):
+        """Converted Chat reads its first delta before dispatch returns."""
+        d = self.configure()
+        blocked = litellm.BadRequestError(
+            "SECRET-WORDS", "astra", "azure", body={"code": "content_filter"}
+        )
+
+        async def dispatch():
+            delta = {"choices": [{"delta": {"content": "private-words"}}]}
+            await self.handler.async_post_call_streaming_deployment_hook(
+                {}, delta, None
+            )
+            raise blocked
+
+        with self.assertRaises(litellm.BadRequestError):
+            await self.handler.run("astra", dispatch, {"litellm_call_id": "c"})
+        self.assertEqual(results(d), {"outcome_filtered": 1, "failed_after_output": 1})
+
+        # Without output the same error is the prompt's rejection.
+        d = self.configure("model-bare")
+        with self.assertRaises(litellm.BadRequestError):
+            await self.handler.run(
+                d.name, AsyncMock(side_effect=blocked), {"litellm_call_id": "d"}
+            )
+        self.assertEqual(results(d), {"outcome_failed": 1, "failure_blocked_prompt": 1})
+
+    async def test_output_of_an_attempt_that_was_retried_is_not_the_requests(self):
+        d = self.configure()
+        blocked = litellm.BadRequestError(
+            "words", "astra", "azure", body={"code": "content_filter"}
+        )
+        attempts = 0
+
+        async def dispatch():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                delta = {"choices": [{"delta": {"content": "private-words"}}]}
+                await self.handler.async_post_call_streaming_deployment_hook(
+                    {}, delta, None
+                )
+                raise throttle({"retry-after-ms": "1000"})
+            raise blocked
+
+        with self.assertRaises(litellm.BadRequestError):
+            await self.handler.run("astra", dispatch, {"litellm_call_id": "c"})
+        self.assertEqual(attempts, 2)
+        self.assertEqual(results(d), {"outcome_failed": 1, "failure_blocked_prompt": 1})
+
+    # --- Server-run tools -----------------------------------------------------
+
+    async def test_a_server_run_tool_beside_text_is_a_completed_response(self):
+        search = {"type": "web_search_call"}
+        message = {"type": "message", "content": [{"type": "output_text", "text": "x"}]}
+
+        # Batch.
+        d = self.configure("model-batch")
+        await self.handler.run(
+            d.name,
+            AsyncMock(return_value=finished(output=[search, message])),
+            {"input": "hello"},
+        )
+        self.assertEqual(results(d), {"outcome_completed": 1})
+
+        # Streamed: the events, then the final object.
+        d = self.configure("model-stream")
+        await self.handler.run(
+            d.name,
+            AsyncMock(return_value=ResponsesStream()),
+            {"input": "hello", "litellm_call_id": "web"},
+        )
+        reservation = self.controller.by_call_id["web"]
+        details = {backoff.TOKEN_KEY: reservation.token}
+        hook = self.handler.async_post_call_streaming_deployment_hook
+        for event in (
+            {"type": "response.output_item.added", "item": search},
+            {"type": "response.output_item.done", "item": search},
+            {"type": "response.output_text.delta", "delta": "words"},
+        ):
+            await hook(details, event, None)
+        self.assertEqual(reservation.seen, backoff.Seen.TEXT | backoff.Seen.OTHER)
+        await self.callback("web", finished(output=[search, message]))
+        self.assertEqual(results(d), {"outcome_completed": 1})
+
+    # --- What failed, and who said so ----------------------------------------------
+
+    async def test_failures_are_split_between_the_provider_and_litellm(self):
+        provider = litellm.InternalServerError("words", "azure", "astra")
+        setattr(provider, PROVIDER_ORIGIN_STATUS_ATTRIBUTE, 500)
+        wrapped_429 = litellm.exceptions.MidStreamFallbackError(
+            "words", "astra", "azure", original_exception=throttle()
+        )
+        for label, error, expected in (
+            ("provider 500", provider, {"failure_server": 1}),
+            (
+                "litellm connection",
+                litellm.APIConnectionError(
+                    message="words", llm_provider="azure", model="astra"
+                ),
+                {"failure_adapter": 1},
+            ),
+            (
+                "conversion",
+                litellm.InternalServerError("words", "azure", "astra"),
+                {"failure_adapter": 1},
+            ),
+            ("mid-stream 429", wrapped_429, {"failure_throttled": 1}),
+        ):
+            with self.subTest(label):
+                d = self.configure(f"model-{label}")
+                call_id = f"c-{label}"
+                await self.handler.run(
+                    d.name,
+                    AsyncMock(return_value=Stream()),
+                    {"litellm_call_id": call_id},
+                )
+                await self.handler.async_log_failure_event(
+                    {"litellm_call_id": call_id, "exception": error}, None, None, None
+                )
+                self.assertEqual(results(d), {"outcome_failed": 1, **expected})
+
+    # --- Streams that nothing ever ends -----------------------------------------
+
+    async def test_a_stream_whose_end_is_never_reported_is_unknown_at_expiry(self):
+        self.clock.auto = False
+        d = self.configure()
+        await self.stream()
+        self.assertEqual(results(d), {})
+
+        await self.clock.advance(1_801)
+        self.controller.snapshot()
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.counters["lease_expired"], 1)
+        self.assertEqual(results(d), {"outcome_unknown": 1})
+
+        # Nothing more is counted by a late report, or a second snapshot.
+        await self.callback("call-1", finished())
+        self.controller.snapshot()
+        self.assertEqual(results(d), {"outcome_unknown": 1})
+
+    async def test_expiry_keeps_a_result_the_request_already_has(self):
+        self.clock.auto = False
+        d = self.configure()
+        started = asyncio.Event()
+
+        async def slow_azure():
+            started.set()
+            await asyncio.Future()
+
+        task = asyncio.create_task(
+            self.handler.run(
+                "astra", slow_azure, {"input": "y", "litellm_call_id": "c"}
+            )
+        )
+        await started.wait()
+        task.cancel()
+        await settle()
+        self.assertEqual(results(d), {"outcome_cancelled": 1})
+
+        await self.clock.advance(1_801)
+        self.controller.snapshot()
+        self.assertEqual(d.counters["lease_expired"], 1)
+        self.assertEqual(results(d), {"outcome_cancelled": 1})
+
+    async def test_a_failing_expiry_observer_never_keeps_a_lease_alive(self):
+        self.clock.auto = False
+        d = self.configure()
+        await self.stream()
+
+        def broken(reservation):
+            raise ZeroDivisionError
+
+        self.controller.on_expire = broken
+        await self.clock.advance(1_801)
+        self.controller.snapshot()
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.counters["lease_expired"], 1)
+
+    # --- Observation that breaks, and attempts that overlap --------------------------
+
+    async def test_a_raising_thunk_or_trace_leaves_settlement_alone(self):
+        d = self.configure()
+        # The thunk that reads the verdict raises.
+        with (
+            patch.object(backoff, "_error_verdict", side_effect=RuntimeError("bug")),
+            self.assertLogs("foundry.admission", "ERROR") as logs,
+            self.assertRaises(litellm.BadRequestError),
+        ):
+            await self.handler.run(
+                "astra",
+                AsyncMock(side_effect=litellm.BadRequestError("w", "astra", "azure")),
+                {"input": "x"},
+            )
+        self.assertIn("outcome_failed", "\n".join(logs.output))
+        self.assertEqual(results(d), {})
+        self.assertEqual(self.controller.reservations, {})
+
+        # The trace that carries the verdict raises.
+        writer = backoff.telemetry.writer
+        self.enterContext(patch.object(writer, "enabled", return_value=True))
+        self.enterContext(patch.object(writer, "emit"))
+        self.enterContext(
+            patch.object(
+                backoff.telemetry.Trace, "result", side_effect=RuntimeError("x")
+            )
+        )
+        d = self.configure("model-trace")
+        sent = finished()
+        with self.assertLogs("foundry.admission", "ERROR") as logs:
+            result = await self.handler.run(
+                d.name, AsyncMock(return_value=sent), {"input": "hello"}
+            )
+        self.assertIs(result, sent)
+        self.assertIn("outcome_failed", "\n".join(logs.output))
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.counters["settled_success"], 1)
+
+    async def test_the_dispatching_mark_is_reset_after_a_cancelled_dispatch(self):
+        self.configure()
+        seen = []
+
+        async def cancelled():
+            seen.append(backoff._DISPATCHING.get())
+            raise asyncio.CancelledError
+
+        self.assertIsNone(backoff._DISPATCHING.get())
+        with self.assertRaises(asyncio.CancelledError):
+            await self.handler.run("astra", cancelled, {"input": "x"})
+        self.assertIsNone(backoff._DISPATCHING.get())
+        # During dispatch it named the attempt, which the hook relies on.
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0], str)
+
+        # And after a failure or a handed-back stream.
+        for outcome in (RuntimeError("bug"), Stream()):
+            dispatch = AsyncMock(
+                **{
+                    "side_effect"
+                    if isinstance(outcome, Exception)
+                    else "return_value": outcome
+                }
+            )
+            with contextlib.suppress(RuntimeError):
+                await self.handler.run("astra", dispatch, {"input": "x"})
+            self.assertIsNone(backoff._DISPATCHING.get())
+
+    async def test_a_late_failure_of_an_earlier_attempt_is_told_by_more_than_identity(
+        self,
+    ):
+        self.clock.auto = False
+        d = self.configure()
+        details = {"litellm_call_id": "late"}
+        body = {
+            "input": "hello",
+            "litellm_call_id": "late",
+            "litellm_logging_obj": SimpleNamespace(model_call_details=details),
+        }
+        refused = throttle({"retry-after-ms": "1000"})
+        attempts = 0
+
+        async def dispatch():
+            nonlocal attempts
+            attempts += 1
+            # LiteLLM stamps every attempt as it sends it.
+            details[backoff.ATTEMPT_MARKER_KEY] = f"marker-{attempts}"
+            if attempts == 1:
+                raise refused
+            return Stream()
+
+        task = asyncio.create_task(self.handler.run("astra", dispatch, body))
+        await settle()
+        await self.clock.advance(1)
+        await task
+        (reservation,) = self.controller.reservations.values()
+        self.assertEqual(reservation.earlier_markers, ("marker-1",))
+
+        def report(exception, marker=None):
+            return self.handler.async_log_failure_event(
+                {
+                    **details,
+                    "exception": exception,
+                    backoff.ATTEMPT_MARKER_KEY: marker
+                    or details[backoff.ATTEMPT_MARKER_KEY],
+                },
+                None,
+                None,
+                None,
+            )
+
+        # An error wrapped around the one that was handled, or mapped from it.
+        wrapper = RuntimeError("another object")
+        wrapper.__cause__ = refused
+        await report(wrapper)
+        inner = RuntimeError("the one it came from")
+        refused.__cause__ = inner
+        await report(inner)
+        # A different object, but stamped as the earlier attempt's own.
+        await report(RuntimeError("unrelated object"), marker="marker-1")
+        self.assertEqual(reservation.state, "streaming")
+        self.assertEqual(len(self.controller.reservations), 1)
+        self.assertEqual(results(d), {})
+        self.assertEqual(d.counters["stream_failed"], 0)
+
+        # The stream's own failure, stamped as its own, still ends it.
+        await report(RuntimeError("the stream's own"))
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.counters["stream_failed"], 1)
+        self.assertEqual(results(d), {"outcome_failed": 1, "failure_other": 1})
+
+    # --- Redacted results ------------------------------------------------------
+
+    async def test_a_redacted_result_is_never_called_empty_or_completed_by_its_text(
+        self,
+    ):
+        redacted = REDACTED_BY_LITELLM
+        text = finished(
+            output=[
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": redacted}],
+                }
+            ]
+        )
+        for label, relayed, exact, expected in (
+            ("no evidence", backoff.Seen.NONE, False, "outcome_unknown"),
+            ("exact nothing", backoff.Seen.NONE, True, "outcome_empty"),
+            ("text relayed", backoff.Seen.TEXT, True, "outcome_completed"),
+            ("text relayed natively", backoff.Seen.TEXT, False, "outcome_completed"),
+        ):
+            with self.subTest(label):
+                d = self.configure(f"model-{label}")
+                call_id = f"r-{label}"
+                await self.handler.run(
+                    d.name,
+                    AsyncMock(return_value=Stream()),
+                    {"input": "hello", "litellm_call_id": call_id},
+                )
+                reservation = self.controller.by_call_id[call_id]
+                reservation.seen = relayed
+                reservation.relay_complete = exact
+                with patch.object(litellm, "turn_off_message_logging", True):
+                    await self.callback(call_id, text)
+                self.assertEqual(results(d), {expected: 1})
+
+    async def test_redaction_in_the_real_success_callback_leaves_structure_only(self):
+        """The shipped policy: LiteLLM hands the callback a redacted copy."""
+        seen_results = []
+        classify = backoff.classify_result
+
+        def spy(result, *context):
+            seen_results.append(result)
+            return classify(result, *context)
+
+        self.enterContext(patch.object(backoff, "classify_result", spy))
+        words = chat_chunk({"role": "assistant", "content": "private-words"})
+        empty = chat_chunk({"role": "assistant", "content": ""})
+        stop = chat_chunk({}, "stop")
+        for label, redacted, chunks, expected in (
+            ("plain text", False, [words, stop], {"outcome_completed": 1}),
+            ("plain empty", False, [empty, stop], {"outcome_empty": 1}),
+            ("redacted text", True, [words, stop], {"outcome_completed": 1}),
+            # Empty and text look alike once redacted, and a native Chat stream
+            # cannot prove nothing was relayed: undecided, never "empty".
+            ("redacted empty", True, [empty, stop], {"outcome_unknown": 1}),
+        ):
+            with self.subTest(label):
+                seen_results.clear()
+                d = self.configure(f"model-{label}")
+                with patch.object(litellm, "turn_off_message_logging", redacted):
+                    await self.native_chat(d, chunks, drop=False)
+                self.assertEqual(results(d), expected)
+                (final,) = seen_results
+                content = final.choices[0].message.content
+                if redacted:
+                    self.assertEqual(content, REDACTED_BY_LITELLM)
+                else:
+                    self.assertNotEqual(content, REDACTED_BY_LITELLM)

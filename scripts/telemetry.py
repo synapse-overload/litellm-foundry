@@ -135,6 +135,18 @@ class Trace:
                     self.fields["cached_input"] = count
                     return
 
+    def result(self, outcome: str, failure: str | None, partial: bool) -> None:
+        """The semantic result, which ``finish`` carries beside the settlement.
+
+        Only bounded labels: it is not how usage was counted (``source``) or how
+        the reservation ended (``outcome``).
+        """
+        self.fields["result"] = outcome
+        if failure is not None:
+            self.fields["failure"] = failure
+        if partial:
+            self.fields["partial_output"] = True
+
     def finish(self, outcome: str, source: str = "unknown", **counts: object) -> None:
         if self.done:
             return

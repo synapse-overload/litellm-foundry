@@ -337,6 +337,53 @@ documents both `retry-after-ms` and `Retry-After`. This setup uses
 GlobalStandard, so it handles either header or neither rather than switching
 API versions on the assumption that a different version guarantees one.
 
+### Response outcomes
+
+Besides how a request was charged, the proxy names what the response was. This
+is observation only: it never changes what a client receives, retries anything or
+alters a charge. The counters are in `proxy status` for every deployment whether
+or not telemetry is on, and with telemetry on each completed request also gets
+`result`, `failure` and `partial_output` fields.
+
+- **`result`** (counter `outcome_<result>`): `completed`, `empty`, `truncated`
+  (a token limit), `filtered` (a content filter), `refused`, `tool_call`,
+  `incomplete_other`, `failed`, `disconnected` (the client left, which is not a
+  failure), `cancelled` and `unknown`. Empty means a definitive ending with
+  nothing usable; text, a refusal, a tool call and other valid output all count.
+  Anything that cannot be read is `unknown`, never `empty`.
+- **`failure`** (counter `failure_<class>`, only with `failed`): `blocked_prompt`,
+  `unsupported_tools`, `validation`, `auth`, `not_found`, `conflict`,
+  `too_large`, `throttled`, `timeout`, `connection`, `server` (the provider's
+  own 5xx), `adapter` (a 5xx LiteLLM raised itself, with no provider answer) or
+  `other`. It is taken from the provider's codes and the HTTP status, never from
+  the message. A mid-stream failure is classified by the error LiteLLM wrapped.
+- **`failed_after_output`** counts failures after text, a refusal or a tool call
+  had already been relayed, so partial output may be all a client has. A content
+  filter that ends a response after output is `filtered`, not `blocked_prompt`,
+  and counts here too. For a native Chat stream the signal is the text LiteLLM's
+  wrapper relayed or a tool call, audio, image or reasoning delta; a stream that
+  fails after only a refusal delta is not counted. Responses and converted Chat
+  are covered completely.
+- A stream no callback ever ends (a client leaving before the first chunk is one)
+  is `unknown` when its lease expires.
+- One result per request. A request retried after a 429 reports its last attempt,
+  and late or repeated reports from LiteLLM do not add another.
+- Correlation identifiers from the provider are not recorded: nothing here is an
+  approved private channel for them. Prompts, responses and error messages are
+  never recorded either.
+- `proxy stats` and `proxy report` add a `Results` line. Records from earlier
+  versions have no result and are left out of it.
+
+Known limits: a converted Chat reply to a refusal is empty without the refusal
+text (reported `empty`, though the same refusal streamed is `refused`). With
+message logging off (the shipped policy) LiteLLM replaces the text of the final
+object by a constant, so the proxy never judges text there: it decides from the
+ending and from what was relayed, and a native Chat stream with nothing relayed
+is `unknown` rather than `empty`. A server-run tool (`web_search_call` and the
+like) is output, not a `tool_call`. See
+[Response outcomes](docs/admission-control.md#response-outcomes) for how each
+label is derived and what the evidence was.
+
 ### Credentials and configuration
 
 - The proxy accepts `start --credentials FILE` for an explicit credentials

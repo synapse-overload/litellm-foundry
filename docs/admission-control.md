@@ -35,6 +35,10 @@ another request.
   dispatch, while native Chat exposes only a stop chunk to this hook. Missing
   observations stay blank. Speed divides reported output (including reasoning)
   by first-to-last content time when distinct; it is not visible typing speed.
+- `result`, `failure` and `partial_output` on a completed request name what the
+  response was, a different fact from `outcome` (how the reservation ended) and
+  `source` (who counted the usage). See [Response outcomes](#response-outcomes).
+  Older records lack them and are left out of that count, never read as unknown.
 - `proxy replay` compares recorded costs against an alternate input margin and
   output reserve multiplier. It uses successful single-attempt Azure records with
   configured limits, grouped by run, deployment and limits. Select `--run` or
@@ -748,6 +752,164 @@ not start without it.
 An error that never reached Azure cannot be told apart reliably from one that
 did, so it is charged like a timeout. That overstates usage for one window,
 which is the safe direction.
+
+### Response outcomes
+
+Observation only: the proxy names what each response was and changes nothing in
+it. A response is never replayed, buffered, rewritten or kept, a retry decision
+never reads these labels, and the charge is whatever settlement says. The
+labels are counted per deployment whether or not telemetry is on (`outcome_*`,
+`failure_*` and `failed_after_output` in the status route's counters) and, with
+telemetry on, written as `result`, `failure` and `partial_output` beside the
+settlement's own `outcome` and `source`. Each logical request has one
+`Observation`, which every attempt and every late or repeated callback shares:
+only the first verdict recorded counts, so a request retried after a 429 reports
+its final attempt only, and a cancelled request keeps `cancelled` when its usage
+arrives later.
+
+| Label | Derived from |
+| --- | --- |
+| `completed` | A normal ending (`status: completed`, finish reason `stop`) with usable output |
+| `tool_call` | An item that asks the client to act (`function_call`, `custom_tool_call`, `local_shell_call`, `computer_call`, `apply_patch_call`, `mcp_approval_request`, a `tool_search_call` with `execution: client`, a `shell_call` outside a hosted container) or Chat `tool_calls` (a tool outranks text). Tools the server ran (`web_search_call`, `file_search_call`, `code_interpreter_call`, `image_generation_call`, `mcp_call`, `mcp_list_tools` and every `*_output` item) are output, not requests: with text they are `completed`, alone they are `completed` as well |
+| `refused` | A `refusal` content part, a Chat `refusal` or, for a converted stream, `response.refusal.delta` events seen on the way |
+| `truncated` | `incomplete_details.reason` or Chat `finish_reason` of `max_output_tokens`, `max_tokens` or `length` |
+| `filtered` | the reason `content_filter`, or a content-filter error that arrives after output was relayed (the filter cut the completion short; it counts as `failed_after_output` too) |
+| `incomplete_other` | `status: incomplete` for any other or no reason |
+| `empty` | A definitive normal ending whose every choice holds nothing usable; reasoning alone and whitespace alone count as nothing |
+| `failed` | A result with `status: failed`, an exception raised by dispatch, or the failure callback of a started stream |
+| `disconnected` | LiteLLM's `ClientDisconnected` marker; not a failure |
+| `cancelled` | The client cancelled before a response existed, or the Responses status `cancelled` |
+| `unknown` | Anything else: a missing or unfinished result, an unlisted finish reason, no choices, a contradiction, a stream whose lease expired with no report, a redacted result that nothing relayed can decide |
+
+`unknown` is never `empty`. A converted stream that ended with no output after
+output events were relayed is a contradiction, so it is `unknown` as well.
+
+A content-filter error is `blocked_prompt` only before any output: raised by
+dispatch, or reported for a stream, with nothing relayed. After output (also the
+first delta of a converted Chat stream, which LiteLLM reads inside dispatch) the
+model had started, so the verdict is `filtered` with `failed_after_output`. A
+stream's handover alone is no proof of output: LiteLLM may open the provider's
+stream on first read and deliver a prompt rejection through it.
+
+A stream that no callback ever ends gets `unknown` when its lease expires
+(`lease_expired`), through the same once-only path, so a request that already has
+a result keeps it. LiteLLM reports nothing when the client leaves before the
+first chunk: the proxy's `_ClientDisconnectedBeforeFirstChunk` path
+(`proxy/common_request_processing.py:1547`, `:4959`) only closes the stream
+(`aclose`, which logs nothing, `streaming_handler.py:815`), and the cancelled
+fetch raises `CancelledError`, which the stream wrapper does not catch as an
+error. Such a request is `unknown` after its lease, not `disconnected`.
+
+Failures carry one class, taken from fields in this order: a stable code
+(`code`, `type`, Azure's `innererror.code`, all lowercased and only if they look
+like codes), then LiteLLM's exception class and the HTTP status, then the
+causes behind the error (a timeout or a dropped connection from the HTTP
+client). A mid-stream failure arrives wrapped in LiteLLM's
+`MidStreamFallbackError`; the error it keeps as `original_exception` is what is
+classified, so a mid-stream 429 is `throttled` and a dropped connection is
+`connection`. The message is never read, because its wording changes and may hold the
+prompt. The order of the rules is their registration order in
+`scripts/foundry_response.py`:
+
+| Class | Fields |
+| --- | --- |
+| `blocked_prompt` | `content_filter`, `ResponsibleAIPolicyViolation`, `content_policy_violation`, `ContentPolicyViolationError` |
+| `too_large` | `context_length_exceeded`, `string_above_max_length`, HTTP 413, `ContextWindowExceededError` |
+| `unsupported_tools` | HTTP 400 or 422 whose `param` begins with `tools`, `tool_choice`, `functions`, `function_call` or `parallel_tool_calls` |
+| `validation` | any other 400 or 422, `invalid_request_error`, `invalid_value` and similar codes |
+| `auth` | 401, 403, `AuthenticationError`, `PermissionDeniedError`, `AccessDenied` |
+| `not_found` | 404, `DeploymentNotFound`, `NotFoundError` |
+| `conflict` | 409 |
+| `throttled` | 429, `RateLimitError`, `RouterRateLimitError`, `rate_limit_exceeded` |
+| `timeout` | 408, 504, `Timeout`, an HTTP client timeout in the causes |
+| `connection` | a dropped or refused connection in the causes |
+| `server` | the provider's own 5xx (LiteLLM keeps it as `litellm_provider_origin_status`, which it does not set for a status it made up) or `server_error` and similar codes |
+| `adapter` | a 5xx class or status that LiteLLM raised itself with no provider answer behind it: a connection it could not set up, a conversion that broke, a mid-stream wrapper with nothing behind it, and, on native Chat, an error event inside a 200 stream (LiteLLM keeps neither its code nor a provider status) |
+| `other` | everything else, such as Azure's plain `BadRequest` for an unsupported tool |
+
+Where the evidence comes from, in the pinned LiteLLM 1.113.3:
+
+- A streamed Responses result reaches `async_log_success_event` as a
+  `ResponsesAPIResponse` (`responses/streaming_iterator.py:664`), with `status`,
+  `incomplete_details.reason`, `error` and typed `output` items. `response.failed`
+  and `error` never arrive as events: LiteLLM raises them, and the failure
+  callback's `exception` carries the mapped class, status and `body`
+  (`streaming_iterator.py:345`, `:840`). The two cannot be told apart there, so
+  both are `failed`.
+- A converted or native Chat result is a `ModelResponse` with `choices[].finish_reason`
+  and a message holding `content`, `tool_calls`, `function_call` and, for native
+  Chat only, `refusal`.
+- The streaming deployment hook sees every Responses event, including those under
+  a converted stream, and the converted Chat chunks. A native Chat stream reaches
+  it for the final chunk only (`litellm_core_utils/streaming_handler.py:2890`), so
+  a missing flag is never proof of silence. The hook keeps four flags per attempt
+  (text, refusal, tool, other) and nothing of what they came from. For native
+  Chat the wrapper's own bookkeeping is read instead, by reference and only when
+  a callback needs it: `response_uptil_now` (whether the text it relayed is
+  non-empty; no copy) and `_emitted_disqualifying_content` (whether a delta
+  carried a tool call, reasoning, audio, images or annotations, reported as
+  `other`), `streaming_handler.py:3159`. Through the router the stream is a
+  wrapper around the one that reads (`router_rust/invoke/streaming.py:947`,
+  `_source_stream`), so each layer is asked. They are held weakly, and are also
+  read when the final chunk reaches the hook, because the wrapper may be gone by
+  the time the success callback runs. Nothing is walked or kept, and a refusal
+  delta is not among them, so a native Chat stream that fails
+  after only a refusal is not counted as `failed_after_output`. It runs with
+  telemetry off, replacing nothing: the proxy does not implement
+  `async_post_call_streaming_hook`, which would put every stream on LiteLLM's
+  slow path.
+- With `turn_off_message_logging` on, as the generated policy has it, the final
+  object a success callback receives is redacted in the proxy path: LiteLLM
+  deep-copies it and puts one constant (`redacted-by-litellm`) in every message
+  field that is not `None`, in Responses `output_text` and refusal text, and in
+  tool arguments, and drops audio and images
+  (`litellm_core_utils/litellm_logging.py:5415`,
+  `litellm_core_utils/redact_messages.py:1020`). Structure survives: item and
+  part types, `finish_reason`, `status`, the tool-call list. Text does not, so
+  an empty string and real text are alike. Whether it applies is read with
+  LiteLLM's own `should_redact_message_logging` and, as a second check, from the
+  constant itself. When it applies, the verdict never reads text: the ending
+  comes from `finish_reason` or `status`, tool calls from structure, and what
+  the response held from what was relayed (the hook's flags, complete for
+  Responses and converted Chat, and the native wrapper's record). A
+  `refusal` field that is present counts as a refusal (Chat leaves it null
+  otherwise). Nothing relayed is `empty` only where the hook saw every chunk;
+  for native Chat it is `unknown`, because audio and images are dropped and the
+  empty string cannot be told from text. Text relayed is `completed` either way. A test runs a real native Chat stream
+  with redaction on and off.
+- A late failure report for an attempt already handled can carry the current
+  token, because LiteLLM gives every callback of a request the same details and
+  the proxy retags them per attempt. It is recognised by the error (the object
+  dispatch raised, or one wrapped around it or mapped from it, through
+  `__cause__` and `original_exception`) and by LiteLLM's own attempt marker
+  (`current_attempt_api_call_start_time`, `litellm_logging.py:2270`), recorded
+  for each attempt the controller retried. A stream's own failure callback copies
+  the details when it is raised (`attempt_scoped_copy`, `litellm_logging.py:3415`)
+  and carries its own marker. Pre-stream failures are logged inside the awaited
+  `@client` wrapper before the error reaches the controller (`utils.py:3057`), so
+  a late one needs LiteLLM to log again from a router path; the guard is there for
+  that, and a report it wrongly drops would only leave the lease to end it.
+
+Limits that follow from the evidence, all observed with loopback tests and none
+changed by the proxy:
+
+- A converted non-streamed refusal reaches Chat Completions as a message with
+  empty content and no refusal text, so it reports `empty`: that is what the
+  client received. The stream of the same refusal reports `refused`.
+- A converted non-streamed Responses result with no output, or with status
+  `failed`, becomes LiteLLM's HTTP 500 (`completion_extras/
+  litellm_responses_transformation/transformation.py:1946`), reported as
+  `failed` with class `server`, not `empty`.
+- A refusal beside text is `refused`, text beside a tool call is `tool_call`.
+- Provider correlation identifiers (`apim-request-id`, `x-request-id`,
+  `x-ms-request-id`) are deliberately not recorded anywhere. There is no approved
+  private diagnostic channel for them; the telemetry files are not one. Provider
+  headers still reach the client as LiteLLM forwards them.
+
+No client-visible correction was made. The two known losses above happen inside
+LiteLLM's conversion before any callback runs; repairing them would mean
+replacing a private function of the pinned release, which is more than a minimal
+change.
 
 ### Process model
 

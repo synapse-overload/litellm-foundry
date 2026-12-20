@@ -9,6 +9,7 @@ the scheduler deterministically. See docs/admission-control.md.
 import asyncio
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, fields, replace
 import hashlib
 import heapq
@@ -23,10 +24,12 @@ if TYPE_CHECKING or __package__:
     from . import telemetry
     from .foundry_budget import Assumption, Charge, DeploymentBudget, Forecast
     from .foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
+    from .foundry_outcomes import Observation, Seen
     from .foundry_ratelimit import RateLimitHeaders, retry_headers
 else:
     from foundry_budget import Assumption, Charge, DeploymentBudget, Forecast
     from foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
+    from foundry_outcomes import Observation, Seen
     from foundry_ratelimit import RateLimitHeaders, retry_headers
     import telemetry
 
@@ -296,6 +299,26 @@ class Reservation:
     # Tells who counted a stream's usage, once it has ended; None if unknown.
     usage_origin: Callable[[], UsageOrigin] | None = None
     trace: telemetry.Trace | None = None
+    # What this attempt relayed, by kind and never by content, and the one
+    # result of the logical request it belongs to (shared by its attempts).
+    seen: Seen = Seen.NONE
+    observation: Observation | None = None
+    # Whether ``seen`` is complete: LiteLLM reports every chunk of this stream to
+    # the hook. A native Chat stream reports only its final chunk.
+    relay_complete: bool = False
+    # Reads what the stream's own wrapper kept about what it relayed, when
+    # asked; None if there is no such wrapper.
+    progress: Callable[[], Seen] | None = None
+    # LiteLLM's marker of each earlier attempt, to tell a late report of it.
+    earlier_markers: tuple[object, ...] = ()
+
+    def relayed(self) -> Seen:
+        """The kinds of output relayed so far, as far as anything can tell."""
+        seen = self.seen
+        if self.progress is not None:
+            with suppress(Exception):  # Observation never costs a request.
+                seen |= self.progress()
+        return seen
 
 
 @dataclass(slots=True, eq=False)
@@ -1223,6 +1246,8 @@ class AdmissionController:
     by_call_id: dict[str, Reservation] = field(default_factory=dict)
     # Requests no deployment owns, such as a refused list of models.
     counters: Counter[str] = field(default_factory=Counter)
+    # Told of each reservation whose lease ends without a report, before it ends.
+    on_expire: Callable[[Reservation], None] | None = None
     _arrivals: int = 0
     _leases_checked: float = -math.inf
 
@@ -1300,6 +1325,9 @@ class AdmissionController:
             r for r in self.reservations.values() if r.lease_until <= now
         ]:
             deployment = reservation.deployment
+            if self.on_expire is not None:
+                with suppress(Exception):  # Nothing may stop a lease from ending.
+                    self.on_expire(reservation)
             if reservation.trace:
                 reservation.trace.finish("expired")
             deployment.count("lease_expired")
