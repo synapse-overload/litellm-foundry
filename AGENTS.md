@@ -21,6 +21,7 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `scripts/foundry_azure.py` | the only place that runs Azure CLI |
 | `scripts/foundry_deployments.py`, `scripts/foundry_capacity.py` | deployment snapshot and capacity preflight |
 | `scripts/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
+| `scripts/foundry_redirects.py` | keeps Azure credentials from following a redirect to another origin (wraps httpx; fails at startup if httpx changed) |
 | `scripts/foundry_backoff.py` | LiteLLM integration of admission: dispatch, retries, callbacks |
 | `scripts/foundry_response.py` | typed decisions on dispatch failures: what may be resent (429, a proven pre-stream 503) and what never is |
 | `scripts/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |

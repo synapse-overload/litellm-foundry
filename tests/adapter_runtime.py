@@ -116,7 +116,7 @@ async def probe(root, measure):
     from litellm.responses import streaming_iterator
 
     from scripts import foundry_backoff as backoff
-    from scripts import foundry_proxy_server, proxy
+    from scripts import foundry_proxy_server, foundry_redirects, proxy
     from scripts.foundry_deployments import effective_config, save_snapshot
     from tests.test_foundry_routes import LoopbackAzure, rate_limits
 
@@ -158,6 +158,7 @@ async def probe(root, measure):
             AZURE_API_KEY="test-only",
         )
         foundry_proxy_server.configure_logging()
+        foundry_redirects.install()
         backoff.handler.token_counter()
         foundry_proxy_server.install_status_route()
         common_request_processing.route_request = backoff.with_backoff(

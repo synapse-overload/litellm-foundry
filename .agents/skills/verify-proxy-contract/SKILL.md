@@ -20,6 +20,7 @@ evidence at the boundary where that assumption could break:
 | A cancellation, retry, refusal, late header or callback changes local state correctly | The matching case in `tests.test_foundry_backoff`, `tests.test_foundry_admission` or `tests.test_foundry_budget`, with the fake clock |
 | A scheduling change keeps its invariants and its throughput | `uv run --locked test tests.test_admission_stress tests.test_admission_simulation` |
 | Large bodies are counted off the event loop, within the queue's limits | `uv run --locked test tests.test_foundry_counting` |
+| A redirect to another origin never carries `api-key`, `Authorization`, `x-api-key` or `Ocp-Apim-Subscription-Key`, and a same-origin one still does | `uv run --locked test tests.test_foundry_redirects` |
 
 For a pin change, follow the [integration contract](../../../docs/litellm-contract.md#upgrade-gate).
 Run `uv run --offline --locked python -m tests.adapter_probe BASELINE` on the old
@@ -36,6 +37,10 @@ LiteLLM internals the proxy depends on. A changelog will not announce changes
 to them:
 
 - `common_request_processing.route_request`, which the server entry point wraps.
+- httpx's `BaseClient._redirect_headers` (private; `foundry_redirects` wraps it
+  so a cross-origin redirect drops Azure's key), `_build_redirect_request`
+  calling it, and LiteLLM's `follow_redirects=True` default. `install()` and
+  `tests.test_foundry_redirects` must pass after every httpx or LiteLLM bump.
 - `responses.streaming_iterator._estimate_usage_safely` and the `request_data`
   it receives; the entry point wraps it to mark usage LiteLLM estimated.
 - The stream attributes `_source_stream`, `completion_stream` and

@@ -50,6 +50,7 @@ class LoopbackAzure:
         self.gates: dict[str, threading.Event] = {}
         self.bodies: list[dict[str, Any]] = []
         self.targets: list[str] = []  # The deployment each send was addressed to.
+        self.header_names: list[frozenset[str]] = []  # Lowercase, never values.
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -76,6 +77,7 @@ class LoopbackAzure:
 
     def answer(self, http: BaseHTTPRequestHandler, body: dict[str, Any]) -> None:
         self.bodies.append(body)
+        self.header_names.append(frozenset(key.lower() for key in http.headers))
         name = http.path.partition("/deployments/")[2].partition("/")[0]
         name = name or body["model"]
         self.targets.append(name)

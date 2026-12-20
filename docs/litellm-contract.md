@@ -140,6 +140,24 @@ still reproduced in [route tests](../tests/test_foundry_routes.py) as the
    processing, so only its target runs the inference. Documented as a limit; the
    probe keeps reporting the two bodies. Monkeypatching LiteLLM would trade this
    for a worse risk.
+
+   *Credentials on a redirect (controlled):* the same follow-redirects default
+   also meant that a 3xx `Location` on **another origin** received the request's
+   headers. httpx removes only `Authorization` there, so Azure's `api-key`
+   (generated routes read `AZURE_API_KEY`) would have been sent to that host.
+   Following redirects cannot be turned off (no setting, and replacing the client
+   would change transport selection and pooling), so
+   [`foundry_redirects`](../scripts/foundry_redirects.py) wraps the one httpx
+   method that computes a redirect's headers, `BaseClient._redirect_headers`, and
+   on any change of scheme, host or port also drops `api-key`, `Authorization`
+   (also on an http to https upgrade, which httpx exempts), `x-api-key` and
+   `Ocp-Apim-Subscription-Key`, case-insensitively. A same-origin redirect is
+   unchanged. The entry point installs it before serving and exits if httpx's
+   method is missing, has another signature, is overridden by a client class, or
+   a probe redirect still carries a key. The method is private; the pin is the
+   reason that is acceptable, and the checks are the upgrade gate. Native Chat
+   goes through the OpenAI client, whose bearer token httpx already removed;
+   the wrapper covers it as well, since that client is an httpx client.
 6. **Local concurrency can resemble an Azure throttle.** With one explicit
    router slot, zero controller wait and a Chat stream held before its terminal
    usage, a competing call was admitted but returned 429 before the adapter.
@@ -182,9 +200,10 @@ Azure charge for an unsent local refusal, and correct accounting for late usage.
 Separate proven connection failures from ambiguous delivery. If a mechanism
 cannot be controlled, keep that path ineligible. The controls above satisfy this
 for the router's retries, stream replay and request-selected fallbacks, and the
-only 503 resend needs positive evidence. The redirect and the two connection
+only 503 resend needs positive evidence. A same-origin redirect and the two connection
 recoveries remain uncontrolled, with the reasons given in finding 5, and a pin
-change must re-check them. The probes document what the former policy did
+change must re-check them. A redirect to another origin never carries a
+credential header (finding 5, `tests.test_foundry_redirects`). The probes document what the former policy did
 without asserting that a defect must remain.
 
 ## Coverage matrix
@@ -198,6 +217,7 @@ three columns of the trace to compare are admissions, adapter calls and sends.
 | --- | --- |
 | Configuration | **Verified:** [runtime](../tests/adapter_runtime.py) loads the generated file with the real proxy loader, synthetic key and temporary home. See precedence below. The exact Rust build is unverified. |
 | Lifecycle | **Verified:** startup → authenticated streaming request → one received body → one successful settlement → fallback control → lifespan exit → event-loop shutdown. Not a live server restart test. |
+| Redirect credentials | **Verified:** [tests](../tests/test_foundry_redirects.py) send a 307 from one loopback origin to a second port on all three routes through the real adapter. The second server received no credential header name (names only are compared, never values); the unguarded control shows the pinned httpx would have sent `api-key`; a same-origin 307 still carried it. Unit tests cover case, port, scheme and http to https. Startup and `adapter_runtime` call `foundry_redirects.install()`, which raises if httpx changed. Other redirect behavior is unchanged. |
 | Retry and fallback | **Verified:** [probe](../tests/adapter_probe.py) rows with `former_router_policy` true reproduce the router's own retries; with it false, each of `deployment`, `group`, `client`, `override` and every status row sends once per admission, except `unavailable` (three admissions) and `throttle`. A route or group setting is overridden by the controller's request budget of zero; startup rejects configured fallbacks. `redirect` still crossed the transport boundary twice. [Runtime](../tests/adapter_runtime.py) loads the generated file and checks the effective budgets, no fallbacks and no send to a second target. See findings 1–5. |
 | Timeouts | **Verified:** [deadline tests](../tests/test_adapter_transport.py) saw 408 after one stalled send with `total_timeout`, but 400 and no admission for that option on a stream. An idle read after content failed inside a 200 stream, without replay. |
 | Pooling | **Verified:** injected connect, write, read and pool timeouts and remote protocol errors did not resend in the direct Responses control. A single-slot httpx pool timed out while held, reused a released socket and replaced it after orderly server close. Not a measurement of aiohttp under provider load. |
@@ -327,6 +347,14 @@ raw event order manually: the comparison excludes package versions and the
 interleaving of independent trace events, but includes callback sequences,
 sends after boundaries, usage, charge, status and hint handling. No drift is
 not a safety certification. Never commit private reports.
+
+The redirect guard wraps a private httpx method, so every httpx upgrade must
+also pass `uv run --offline --locked test tests.test_foundry_redirects` and
+`foundry_redirects.install()` (the unit tests refuse a changed or missing method
+and a client class that bypasses it). Check by reading `httpx/_client.py` that
+`_build_redirect_request` still calls `_redirect_headers` and that no other
+code path builds a redirect request. LiteLLM's `follow_redirects` default and
+the aiohttp transport's `allow_redirects=False` should be rechecked the same way.
 
 Run `uv run --offline --locked python -m tests.adapter_runtime` separately for
 both pins. Compare effective settings, callback names, fallback targets versus

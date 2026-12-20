@@ -132,7 +132,8 @@ its own budget, queue and counters, so one full queue never holds up another.
 facts it relies on, and its limitations. For these routes the controller is the
 only owner of retries: LiteLLM's own retries, stream replay and request-chosen
 fallbacks are switched off, so an admission is one send to Azure, except for
-transport-level resends such as a redirect. See the
+transport-level resends such as a redirect (which never carries your key to
+another origin). See the
 [integration contract and upgrade checks](docs/litellm-contract.md).
 
 - **Budget.** The TPM and RPM limits in the deployment snapshot, lowered by any
@@ -240,6 +241,9 @@ router-settings overrides, and the proxy refuses to start if the policy
 configures fallbacks or retries of its own. A same-origin redirect and
 connection recovery in LiteLLM's HTTP layer cannot be switched off and still
 resend [without a new admission](docs/litellm-contract.md#what-the-trace-disproved).
+A redirect to another origin is followed without any credential header
+(`api-key`, `Authorization`, `x-api-key`, `Ocp-Apim-Subscription-Key`), and the
+proxy refuses to start if the installed httpx no longer allows that guard.
 Launching an exported config with the stock `litellm` command does not install
 any of this behavior.
 
@@ -344,6 +348,9 @@ API versions on the assumption that a different version guarantees one.
   and upstream key together in a private `foundry.json`. Older JSON files with just
   `endpoint` and `api_key` still work. After switching accounts or refreshing a key,
   restart the proxy. An explicit credentials file or environment override is not rewritten.
+- The upstream key is sent only to the endpoint's own origin: the proxy removes
+  `api-key`, `Authorization`, `x-api-key` and `Ocp-Apim-Subscription-Key` from a
+  request that an HTTP redirect would send to another scheme, host or port.
 - On first start the proxy generates a **separate local** `.secrets/proxy.key`.
   It reuses that key on restart. Copilot's provider configuration contains a
   command that reads only the local key, not the Azure key. Keep the checkout

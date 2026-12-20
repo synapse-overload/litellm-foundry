@@ -108,6 +108,7 @@ def main() -> None:
     from litellm.proxy.proxy_cli import run_server
     from litellm.responses import streaming_iterator
 
+    from scripts import foundry_redirects
     from scripts.foundry_backoff import handler, with_backoff, with_estimate_mark
 
     try:
@@ -116,6 +117,12 @@ def main() -> None:
         sys.exit(f"Error: {error}")
 
     configure_logging()
+    # Azure's api-key must never follow a redirect to another origin. This
+    # raises if httpx changed, so an upgrade cannot silently lose the guard.
+    try:
+        foundry_redirects.install()
+    except RuntimeError as error:
+        sys.exit(f"Error: {error}")
     # Load the tokenizer now rather than inside the first request.
     handler.token_counter()
     install_status_route()

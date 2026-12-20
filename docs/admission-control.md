@@ -557,6 +557,7 @@ counted. The pinned LiteLLM has these resend layers, and each is controlled
 | Comma-separated `model` on Chat | `route_request` sends an `acompletion` whose model contains a comma to every listed deployment (`abatch_completion`, `abatch_completion_fastest_response`) around the wrapper's admission | Refused with 400 `unsupported_model_list` before anything is sent; counted as `rejected_unsupported_model_list` in the status' top-level `counters` |
 | OpenAI client | `max_retries` | The router's own default is 0; the request key is removed |
 | Same-origin redirect (307) | The HTTP client follows redirects; there is no per-route switch | **Not controlled.** A redirect answers instead of processing the request, so the second send is its first accepted one, but it can cost an extra request against RPM |
+| Redirect to another origin | The same client would resend the request, and httpx drops only `Authorization`, so Azure's `api-key` would follow | **Credentials controlled, resend not.** `foundry_redirects` removes every credential header when the origin changes ([contract](litellm-contract.md#what-the-trace-disproved), finding 5); the redirect still costs a request on the target and is not admitted |
 | aiohttp "Session is closed" resend | Raised before any bytes are written | **Not controlled**, and not a duplicate |
 | Owned client's connection failure | A connect error, before the request is written, makes a fresh client | **Not controlled**, and not a duplicate |
 
@@ -801,7 +802,9 @@ sixfold.
 - A same-origin redirect (307) and the HTTP client's recovery from a connection
   failure resend without a separate admission. Neither can be switched off per
   route; neither creates a second accepted inference request, but a redirect
-  can cost an extra request against RPM. The router's own retries and
+  can cost an extra request against RPM. A redirect to another origin is
+  resent without any credential header, so it fails there instead of leaking a
+  key. The router's own retries and
   fallbacks no longer exist for these routes. Conversely, a Chat concurrency
   refusal inside the router can consume a local request slot and trigger
   Azure-style backoff without an upstream send.
