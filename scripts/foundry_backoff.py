@@ -26,7 +26,6 @@ import random
 from typing import TYPE_CHECKING, Any
 
 from litellm import RateLimitError
-from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
@@ -70,6 +69,7 @@ from scripts.foundry_ratelimit import (
     retry_delay_ms,
     retry_headers,
 )
+from scripts.foundry_response import Failure, FailureAction, decide_failure
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
@@ -78,10 +78,6 @@ if TYPE_CHECKING:
 # Random extra wait after a server hint, so that clients do not all retry at
 # the same moment.
 MAXIMUM_JITTER_MS = 1000
-
-# LiteLLM's own pre-call limiter keys usage by UTC minute; its errors carry this
-# pseudo method. The policy no longer enables it, but it can be re-enabled.
-_LOCAL_LIMITER_METHOD = "MODEL_RATE_LIMIT_CHECK"
 
 # Where LiteLLM's callbacks find the attempt they belong to. LiteLLM passes a
 # request's ``model_call_details`` to them, and never sends it to the provider.
@@ -316,7 +312,7 @@ class FoundryBackoff(CustomLogger):
 
         flow = flow_key(body)
         call_id = body.get("litellm_call_id")
-        errors: list[RateLimitError | RouterRateLimitError] = []
+        errors: list[Failure] = []
 
         while True:
             try:
@@ -359,11 +355,12 @@ class FoundryBackoff(CustomLogger):
                 else:
                     result = await dispatch()
             except (RateLimitError, RouterRateLimitError) as error:
-                if _is_final(error):
+                action = decide_failure(error)
+                if action is FailureAction.RERAISE:
                     deployment.release_unsent(reservation)
                     raise
                 errors.append(error)
-                self._throttled(deployment, reservation, error)
+                self._throttled(deployment, reservation, error, action)
                 continue
             except asyncio.CancelledError:
                 deployment.abandon(reservation)
@@ -389,7 +386,8 @@ class FoundryBackoff(CustomLogger):
         self,
         deployment: Deployment,
         reservation: Reservation,
-        error: RateLimitError | RouterRateLimitError,
+        error: Failure,
+        action: FailureAction,
     ) -> None:
         """Record a 429, set the shared cooldown, then settle the reservation.
 
@@ -398,14 +396,21 @@ class FoundryBackoff(CustomLogger):
         """
         raw = _error_headers(error)
         headers = self._read_headers(raw)
-        message = str(getattr(error, "message", "") or error)
-        reached_azure = not _never_reached_azure(error)
+        reached_azure = action is FailureAction.RETRY_AZURE
 
         if not reached_azure:
             kind = ThrottleKind.LOCAL_LIMITER
-            delay = self._local_delay_ms(error, raw)
+            if action is FailureAction.RETRY_ROUTER:
+                assert isinstance(error, RouterRateLimitError)
+                hint = retry_delay_ms(raw, self.clock.wall())
+                delay = max(1000, hint, math.ceil(error.cooldown_time * 1000))
+            else:
+                # LiteLLM keys usage by UTC minute despite advertising 60s.
+                wall = self.clock.wall()
+                delay = math.ceil((60 - wall % 60) * 1000) + self.jitter_ms()
         else:
             budget = deployment.budget
+            message = str(getattr(error, "message", "") or error)
             kind = classify_throttle(
                 message,
                 headers,
@@ -448,18 +453,6 @@ class FoundryBackoff(CustomLogger):
             azure_remaining_requests=headers.remaining_requests,
             azure_limit_tokens=headers.limit_tokens,
         )
-
-    def _local_delay_ms(
-        self, error: RateLimitError | RouterRateLimitError, raw: Mapping[str, str]
-    ) -> int:
-        """Delay for a 429 that LiteLLM raised before calling Azure."""
-        if isinstance(error, RouterRateLimitError):
-            delay = max(retry_delay_ms(raw, self.clock.wall()), 0)
-            return max(1000, delay, math.ceil(error.cooldown_time * 1000))
-
-        # LiteLLM's local limiter advertises 60s but keys usage by UTC minute.
-        wall = self.clock.wall()
-        return math.ceil((60 - wall % 60) * 1000) + self.jitter_ms()
 
     def _read_headers(self, raw: Mapping[str, str]) -> RateLimitHeaders:
         """Parse upstream headers; nothing they contain may fail the request."""
@@ -545,11 +538,7 @@ class FoundryBackoff(CustomLogger):
         if reservation is None:
             return
 
-        usage_source = (
-            response_obj.get("usage")
-            if isinstance(response_obj, Mapping)
-            else getattr(response_obj, "usage", None)
-        )
+        usage_source = _field(response_obj, "usage")
         usage = usage_tokens(usage_source)
         deployment = reservation.deployment
         if _client_disconnected(kwargs):
@@ -565,11 +554,7 @@ class FoundryBackoff(CustomLogger):
 
         if reservation.trace:
             reservation.trace.cached(usage_source)
-        response_id = (
-            response_obj.get("id")
-            if isinstance(response_obj, Mapping)
-            else getattr(response_obj, "id", None)
-        )
+        response_id = _field(response_obj, "id")
         deployment.settle_success(
             reservation,
             *usage,
@@ -851,23 +836,6 @@ def canonical_response_id(response_id: str) -> str:
     except Exception:  # Not a LiteLLM-encoded id.
         return response_id
     return decoded if isinstance(decoded, str) and decoded else response_id
-
-
-def _is_final(error: RateLimitError | RouterRateLimitError) -> bool:
-    """LiteLLM budget and iteration limits are not solved by waiting."""
-    return isinstance(error, RateLimitError) and error.rate_limit_type in (
-        RateLimitType.BUDGET,
-        RateLimitType.MAX_ITERATIONS,
-    )
-
-
-def _never_reached_azure(error: RateLimitError | RouterRateLimitError) -> bool:
-    """Whether LiteLLM refused the request itself, before calling Azure."""
-    if isinstance(error, RouterRateLimitError):
-        return True
-    request = getattr(error, "request", None)
-    method = getattr(request, "method", "")
-    return isinstance(method, str) and method.upper() == _LOCAL_LIMITER_METHOD
 
 
 def _error_headers(error: object) -> dict[str, str]:

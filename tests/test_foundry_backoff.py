@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 import json
 import math
+from traceback import walk_tb
 from types import SimpleNamespace
 from typing import Any
 import unittest
@@ -362,16 +363,41 @@ class RetryTests(BackoffTestCase):
         # Only the successful attempt counts against Azure's RPM.
         self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 1)
 
-    async def test_budget_errors_are_final_and_release_the_reservation(self):
+    async def test_method_only_limiter_refunds_and_waits_for_the_next_minute(self):
         d = self.configure()
-        budget = throttle()
-        budget.rate_limit_type = litellm.exceptions.RateLimitType.BUDGET
+        await self.clock.advance(45)
+        error = throttle({"Retry-After": "60"})
+        error.request.method = "model_rate_limit_check"
+        route = AsyncMock(side_effect=[error, "ok"])
 
-        with self.assertRaises(litellm.RateLimitError):
-            await self.handler.run("astra", AsyncMock(side_effect=budget))
+        self.assertEqual(await self.handler.run("astra", route), "ok")
+        self.assertEqual(self.clock.sleeps, [15])
+        self.assertEqual(d.counters["upstream_429_local-limiter"], 1)
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 1)
 
-        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 0)
-        self.assertEqual(self.controller.reservations, {})
+    async def test_final_limits_take_precedence_over_the_local_limiter_method(self):
+        d = self.configure()
+        limits = litellm.exceptions.RateLimitType
+        marker = "MODEL_RATE_LIMIT_CHECK"
+        for kind, method in (
+            (limits.BUDGET, "POST"),
+            (limits.BUDGET, marker),
+            (limits.MAX_ITERATIONS, marker),
+        ):
+            with self.subTest(kind=kind, method=method):
+                error = throttle()
+                error.rate_limit_type = kind
+                error.request.method = method
+                route = AsyncMock(side_effect=[error, "unexpected retry"])
+
+                with self.assertRaises(litellm.RateLimitError) as caught:
+                    await self.handler.run("astra", route)
+
+                self.assertIs(caught.exception, error)
+                route.assert_awaited_once()
+                self.assertEqual(self.clock.sleeps, [])
+                self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 0)
+                self.assertEqual(self.controller.reservations, {})
 
     async def test_requests_too_large_for_the_tpm_budget_are_never_dispatched(self):
         self.use_real_tokenizer()
@@ -658,12 +684,22 @@ class SettlementTests(BackoffTestCase):
 
     async def test_other_errors_pass_through_without_leaking(self):
         d = self.configure()
-        with self.assertRaisesRegex(ValueError, "not retryable"):
-            await self.handler.run(
-                "astra",
-                AsyncMock(side_effect=ValueError("not retryable")),
-                {"input": "x"},
-            )
+        error = ValueError("not retryable")
+
+        async def dispatch():
+            raise error
+
+        try:
+            await self.handler.run("astra", dispatch, {"input": "x"})
+        except ValueError as caught:
+            self.assertIs(caught, error)
+            frames = [frame.f_code for frame, _ in walk_tb(caught.__traceback__)]
+            self.assertIs(frames[-1], dispatch.__code__)
+            self.assertEqual(len(frames), len(set(frames)))
+        else:
+            self.fail("Expected the dispatch error to propagate")
+
+        self.assertEqual(self.clock.sleeps, [])
         self.assertEqual(self.controller.reservations, {})
         self.assertEqual(d.counters["settled_failed"], 1)
 
