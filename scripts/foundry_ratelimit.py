@@ -11,7 +11,22 @@ from enum import StrEnum
 import math
 import re
 
-RETRY_HEADER_NAMES = ("retry-after", "retry-after-ms")
+# Every header that carries a retry delay, mapped to the milliseconds one unit
+# of its value is worth. Azure documents ``retry-after-ms`` in milliseconds and
+# the standard ``retry-after`` counts seconds. Azure's client libraries also read
+# ``x-ms-retry-after-ms`` as milliseconds; Azure OpenAI does not document it.
+_RETRY_UNIT_MS = {
+    "retry-after": 1000,
+    "retry-after-ms": 1,
+    "x-ms-retry-after-ms": 1,
+}
+
+# LiteLLM copies every upstream header under this prefix.
+_PROVIDER_PREFIX = "llm_provider-"
+
+# Joins the values of a retry header that was seen twice under one name, such as
+# a header and its prefixed copy. No number or HTTP date contains it.
+_HINT_SEPARATOR = "|"
 
 # Azure's documented token and request windows are one minute long, so a reset
 # further away than that is treated as a misreading rather than trusted.
@@ -71,22 +86,44 @@ class ThrottleKind(StrEnum):
     OTHER = "other"
 
 
-def normalize_headers(raw: object) -> dict[str, str]:
+def header_name(key: str) -> str:
+    """A header's name in lower case, without any ``llm_provider-`` prefix."""
+    name = key.lower()
+    while name.startswith(_PROVIDER_PREFIX):
+        name = name.removeprefix(_PROVIDER_PREFIX)
+    return name
+
+
+def is_retry_header(key: object) -> bool:
+    """Whether a header carries a retry delay, in any case and with any prefix."""
+    return isinstance(key, str) and header_name(key) in _RETRY_UNIT_MS
+
+
+def normalize_headers(*sources: object) -> dict[str, str]:
     """Lowercase header names and drop LiteLLM's ``llm_provider-`` prefix.
 
-    LiteLLM stores upstream headers twice, once with that prefix, so both forms
-    end up under the same name.
+    LiteLLM stores upstream headers twice, once with that prefix, and an error
+    can carry them in more than one mapping, so several copies end up under the
+    same name. The first value wins, except for retry hints: differing values
+    are all kept, so that ``retry_delay_ms`` can still pick the longest valid
+    one whichever copy or source it came from.
     """
-    items = getattr(raw, "items", None)
-    if not callable(items):
-        return {}
-
     headers: dict[str, str] = {}
-    for key, value in items():
-        if not isinstance(key, str) or not isinstance(value, str | int | float):
+    for raw in sources:
+        items = getattr(raw, "items", None)
+        if not callable(items):
             continue
-        name = key.lower().removeprefix("llm_provider-")
-        headers.setdefault(name, str(value).strip())
+
+        for key, value in items():
+            if not isinstance(key, str) or not isinstance(value, str | int | float):
+                continue
+            name = header_name(key)
+            text = str(value).strip()
+            if name in _RETRY_UNIT_MS and name in headers:
+                if text not in headers[name].split(_HINT_SEPARATOR):
+                    headers[name] += _HINT_SEPARATOR + text
+                continue
+            headers.setdefault(name, text)
     return headers
 
 
@@ -144,13 +181,19 @@ def parse_duration(value: str | None) -> float | None:
 
 
 def retry_delay_ms(headers: Mapping[str, str], wall_now: float) -> int:
-    """Return the longest valid retry hint in milliseconds, or zero if none."""
+    """Return the longest valid retry hint in milliseconds, or zero if none.
+
+    Header names may have any case and a ``llm_provider-`` prefix. A hint that
+    cannot be read counts as none, so it never hides another one or the 429.
+    """
     delay = 0
 
     for key, value in headers.items():
-        name = key.lower().removeprefix("llm_provider-")
-        if name in RETRY_HEADER_NAMES:
-            delay = max(delay, _hint_ms(name, value.strip(), wall_now))
+        if not is_retry_header(key) or not isinstance(value, str):
+            continue
+        name = header_name(key)
+        for candidate in value.split(_HINT_SEPARATOR):
+            delay = max(delay, _hint_ms(name, candidate.strip(), wall_now))
 
     return delay
 
@@ -158,14 +201,13 @@ def retry_delay_ms(headers: Mapping[str, str], wall_now: float) -> int:
 def _hint_ms(name: str, value: str, wall_now: float) -> int:
     """Convert one retry header to milliseconds; 0 when it cannot be used."""
     if value.isascii() and value.isdecimal():
-        # retry-after counts seconds, retry-after-ms counts milliseconds.
-        hint = (_decimal(value) or 0) * (1000 if name == "retry-after" else 1)
+        hint = (_decimal(value) or 0) * _RETRY_UNIT_MS[name]
         return hint if hint <= MAXIMUM_HINT_MS else 0
 
     if name != "retry-after":
         return 0
 
-    # retry-after may also be an HTTP date.
+    # Only retry-after may also be an HTTP date.
     try:
         date = parsedate_to_datetime(value)
         if date.tzinfo is None:

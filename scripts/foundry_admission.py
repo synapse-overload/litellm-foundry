@@ -80,6 +80,7 @@ class AdmissionSettings:
     """Policy for one deployment, from ``foundry_admission`` in the policy file."""
 
     max_wait_seconds: float = 180.0
+    max_retries: int = 5  # redispatches after the first send; 0: never replay
     max_queue: int = 64
     output_reservation: Literal["observed", "maximum", "none"] = "observed"
     expected_output_tokens: int = 4096
@@ -141,6 +142,10 @@ def _setting(key: str, value: object) -> object:
     match key:
         case "max_wait_seconds":
             return number(0, 3600)
+        case "max_retries":
+            # Every retry waits at least a second, and the wait limit ends a
+            # request long before this many.
+            return integer(0, 100)
         case "max_queue":
             return integer(1, 10_000)
         case "output_reservation":

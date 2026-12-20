@@ -211,12 +211,20 @@ shortens it instead.
 
 **Azure 429s.** A 429 from Azure is classified as TPM, RPM, temporarily
 reduced limit, backend capacity, or other. The proxy honors `Retry-After` and
-`retry-after-ms` (the longer hint wins, plus up to one second of jitter).
-Without a hint it backs off exponentially with jitter, from one or two seconds
-up to a minute; 429s from one burst count as one step. The cooldown is shared
-by the deployment's requests, and the retried request keeps the priority it had
-earned by waiting. The controller stops retrying when dispatch returns. The
-shipped router policy disables its own rate-limit retries, but that does not
+`retry-after-ms`, and Azure's `x-ms-retry-after-ms`, which counts milliseconds
+(the longest valid hint wins, plus up to one second of jitter). A hint that
+cannot be read is ignored. Without a hint it backs off exponentially with
+jitter, from one or two seconds up to a minute; 429s from one burst count as one
+step. The cooldown is shared by the deployment's requests, and the retried
+request keeps the priority it had earned by waiting.
+
+A request is sent again at most `max_retries` times (five by default, so six
+sends in all), counting refusals that never reached Azure too, and never beyond
+the wait limit. When it runs out of retries, the client gets Azure's last error
+at once, after the cooldown was set and the attempt settled; `Retry-After` and
+`retry-after-ms` are the only retry hints it carries. The controller stops
+retrying when dispatch returns. The shipped router policy disables its own
+rate-limit retries, but that does not
 prevent [other resends](docs/litellm-contract.md#what-the-trace-disproved),
 including recovery before the first generated content and request-selected fallbacks.
 Launching an exported config with the stock `litellm` command does not install
@@ -228,8 +236,11 @@ remaining capacity, queue depth and wait times, active reservations, estimator
 accuracy, and counters such as 429 kinds, cancellations and continuations. It
 accepts the same `--port` and `--existing-proxy-key` options as `check`. Local
 usage covers `window_seconds` (61), and `retries` counts controller redispatches,
-not every send to Azure. A local Chat slot refusal can also appear as an upstream
-429. The proxy logs refusals and 429s as JSON on stderr. Set
+not every send to Azure: `retries_azure` follow an Azure 429 and `retries_unsent`
+follow a refusal that never left the proxy, which cost Azure nothing.
+`retries_exhausted` counts requests that used up `max_retries`. A local Chat
+slot refusal can also appear as an upstream 429. The proxy logs refusals and
+429s as JSON on stderr. Set
 `FOUNDRY_ADMISSION_LOG_LEVEL` before starting it to log more: `INFO` adds
 requests that had to queue and their admission, `DEBUG` also those admitted at
 once and every settlement. Logs and diagnostics contain counts and codes only,
@@ -277,9 +288,10 @@ Low usage with an empty queue is not a missed opportunity. See the
 before changing policy.
 
 **Settings.** The optional `foundry_admission` section in
-[`litellm.policy.yaml`](litellm.policy.yaml) changes the wait limit, queue size,
-output reservation policy (`observed`, `maximum` or `none`), safety margin,
-short RPM windows, and per-deployment context limits. The proxy validates it at
+[`litellm.policy.yaml`](litellm.policy.yaml) changes the wait limit, the retries
+after a 429 (`max_retries`, 0 to 100, default 5), queue size, output reservation
+policy (`observed`, `maximum` or `none`), safety margin, short RPM windows, and
+per-deployment context limits. The proxy validates it at
 startup. `max_wait_seconds: 0` sends what fits at once and refuses the rest;
 large requests are then estimated from their size instead of being counted.
 

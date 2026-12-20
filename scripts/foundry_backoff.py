@@ -59,11 +59,11 @@ from scripts.foundry_estimate import (
     usage_tokens,
 )
 from scripts.foundry_ratelimit import (
-    RETRY_HEADER_NAMES,
     RateLimitHeaders,
     ThrottleKind,
     backoff_delay_ms,
     classify_throttle,
+    is_retry_header,
     normalize_headers,
     parse_rate_limit_headers,
     retry_delay_ms,
@@ -313,6 +313,11 @@ class FoundryBackoff(CustomLogger):
         flow = flow_key(body)
         call_id = body.get("litellm_call_id")
         errors: list[Failure] = []
+        # One count for the whole request, whatever the errors were: the first
+        # send is not a retry, and a change of error type never starts it over.
+        retries = 0
+        max_retries = deployment.settings.max_retries
+        last_reached_azure = False
 
         while True:
             try:
@@ -338,7 +343,12 @@ class FoundryBackoff(CustomLogger):
                 raise errors[-1] from None
 
             if errors:
+                # Counted here, where the request is actually sent again.
+                retries += 1
                 deployment.count("retries")
+                deployment.count(
+                    "retries_azure" if last_reached_azure else "retries_unsent"
+                )
             if trace:
                 reservation.trace = trace
                 trace.dispatch(reservation)
@@ -361,6 +371,20 @@ class FoundryBackoff(CustomLogger):
                     raise
                 errors.append(error)
                 self._throttled(deployment, reservation, error, action)
+                last_reached_azure = action is FailureAction.RETRY_AZURE
+                if retries >= max_retries:
+                    # The cooldown is set and the attempt settled; the client
+                    # gets this error, with the time the failure hook computes
+                    # from that cooldown. No more sleeping or admission.
+                    deployment.count("retries_exhausted")
+                    event(
+                        logging.WARNING,
+                        "retries_exhausted",
+                        deployment=deployment.name,
+                        retries=retries,
+                        azure=last_reached_azure,
+                    )
+                    raise
                 continue
             except asyncio.CancelledError:
                 deployment.abandon(reservation)
@@ -612,8 +636,12 @@ class FoundryBackoff(CustomLogger):
         deployment = (
             self.controller.deployments.get(model) if isinstance(model, str) else None
         )
-        if deployment is not None:
-            delay = math.ceil((deployment.budget.not_before - self.clock.now()) * 1000)
+        # A deployment that was never cooled down has no finite end to wait for.
+        not_before = (
+            deployment.budget.not_before if deployment is not None else -math.inf
+        )
+        if math.isfinite(not_before):
+            delay = math.ceil((not_before - self.clock.now()) * 1000)
         delay = max(delay, getattr(error, _LOCAL_DELAY, None) or 0)
         if delay <= 0:
             hint = retry_delay_ms(_error_headers(error), self.clock.wall())
@@ -623,11 +651,10 @@ class FoundryBackoff(CustomLogger):
         if isinstance(error, RouterRateLimitError):
             error.cooldown_time = delay / 1000
 
-        # Replace any retry headers, whatever their case, with ours.
+        # Replace every retry header with ours, whatever its case or prefix: a
+        # copy of Azure's own hint would contradict the delay computed here.
         error.headers = {
-            name: value
-            for name, value in headers.items()
-            if name.lower() not in RETRY_HEADER_NAMES
+            name: value for name, value in headers.items() if not is_retry_header(name)
         }
         error.headers.update(retry_headers(delay))
 
@@ -844,10 +871,8 @@ def _error_headers(error: object) -> dict[str, str]:
     raw = getattr(response, "headers", None) or getattr(
         error, "litellm_response_headers", None
     )
-    combined = normalize_headers(raw)
-    for name, value in normalize_headers(getattr(error, "headers", None)).items():
-        combined.setdefault(name, value)
-    return combined
+    # Normalized together, so that a longer retry hint in either source survives.
+    return normalize_headers(raw, getattr(error, "headers", None))
 
 
 def _forwardable_headers(error: object) -> dict[str, str]:
