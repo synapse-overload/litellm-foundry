@@ -403,6 +403,44 @@ class SettlementTests(BackoffTestCase):
         await self.callback("call-1", Completed())
         self.assertEqual(d.counters["settled_success"], 1)
 
+    async def test_trace_measures_only_content_and_concurrent_queue_pressure(self):
+        self.clock.auto = False
+        writer = backoff.telemetry.writer
+        self.enterContext(patch.object(writer, "enabled", return_value=True))
+        events = self.enterContext(patch.object(writer, "emit"))
+        self.configure(tpm=6000)
+        await self.handler.run(
+            "astra",
+            AsyncMock(return_value=Stream({"other": "ignored"})),
+            {"litellm_call_id": "stream", "stream": True},
+        )
+        details = {backoff.TOKEN_KEY: self.controller.by_call_id["stream"].token}
+        chunk = self.handler.async_post_call_streaming_deployment_hook
+        await chunk(details, {"type": "response.created"}, None)
+        await self.clock.advance(1)
+        delta = {"type": "response.output_text.delta", "delta": "private-text"}
+        await chunk(details, delta, None)
+        second = asyncio.create_task(
+            self.handler.run("astra", AsyncMock(return_value=Completed()))
+        )
+        await settle()
+        await self.clock.advance(2)
+        await chunk(details, delta, None)
+        second.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await second
+        await self.clock.advance(1)
+        await self.callback("stream", Completed())
+        rows = [
+            c.kwargs for c in events.call_args_list if c.args == ("request_completed",)
+        ]
+        self.assertEqual([r["outcome"] for r in rows], ["cancelled", "success"])
+        self.assertEqual(rows[0]["attempt"], 0)
+        self.assertEqual(rows[1]["queued_overlap_s"], 2)
+        self.assertEqual(rows[1]["first_content_ms"], 1000)
+        self.assertEqual(rows[1]["generation_ms"], 2000)
+        self.assertNotIn("private-text", str(events.call_args_list))
+
     async def test_streams_are_settled_by_the_callback_and_never_retried(self):
         d = self.configure()
         body = {"input": "hello", "litellm_call_id": "call-s"}
@@ -581,6 +619,29 @@ class SettlementTests(BackoffTestCase):
             {"previous_response_id": "resp_never_seen", "input": "x"},
         )
         self.assertEqual(d.counters["continuation_unknown"], 1)
+
+    async def test_trace_counts_retries_once_and_excludes_upstream_messages(self):
+        writer = backoff.telemetry.writer
+        self.enterContext(patch.object(writer, "enabled", return_value=True))
+        events = self.enterContext(patch.object(writer, "emit"))
+        azure = AsyncMock(
+            side_effect=[
+                throttle({"retry-after-ms": "2000"}, "private message"),
+                Completed(),
+            ]
+        )
+        await self.handler.run("astra", azure)
+        calls = events.call_args_list
+        completed = [c.kwargs for c in calls if c.args == ("request_completed",)]
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0]["attempt"], 2)
+        self.assertGreaterEqual(completed[0]["retry_wait_ms"], 2000)
+        self.assertEqual(
+            {c.kwargs["request_id"] for c in calls if "request_id" in c.kwargs},
+            {completed[0]["request_id"]},
+        )
+        self.assertIn("cooldown", [c.kwargs.get("blocker") for c in calls])
+        self.assertNotIn("private message", str(calls))
 
     async def test_cancellation_while_waiting_for_a_retry_dispatches_nothing(self):
         self.clock.auto = False

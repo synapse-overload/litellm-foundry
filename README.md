@@ -229,6 +229,47 @@ requests that had to queue and their admission, `DEBUG` also those admitted at
 once and every settlement. Logs and diagnostics contain counts and codes only,
 never prompts or keys.
 
+### Local performance telemetry
+
+Telemetry is off by default. To record a run, set the variable in the shell
+that starts the proxy (also works with `proxy launch`):
+
+```powershell
+$env:FOUNDRY_TELEMETRY = '1'
+uv run proxy start
+```
+
+Use another terminal to read local data, without credentials or Azure calls:
+
+```powershell
+uv run proxy watch --by-deployment --last 15m
+uv run proxy stats --last 24h --by-deployment --compare-runs
+uv run proxy report --last 7d --by-deployment --compare-runs
+uv run proxy replay --margin 0.10 --output-scale 0.5
+```
+
+`watch` refreshes every five seconds until interrupted. `report` writes a
+standalone filterable page to `.local/telemetry/report.html` (override with
+`--output`). All four commands accept `--directory` for a separate recording.
+Each run is one proxy process, not necessarily one development session. Only
+admitted routes through that process are instrumented, not direct Azure calls.
+
+Each private run directory holds versioned JSONL (JavaScript Object Notation
+Lines) segments rotated at 8 MiB (mebibytes). Records include deployment names,
+random correlation identifiers, numeric observations and categorical outcomes,
+not prompts, response text, client identifiers, keys or raw headers. Keep these
+files private. While enabled, cleanup runs at startup and daily; segments older
+than 14 days expire (`FOUNDRY_TELEMETRY_DAYS` accepts 1–365). Exported reports
+are not pruned. A full queue or disk error drops events rather than blocking
+requests; check `proxy status` for `telemetry.dropped`. Forced shutdown may lose
+pending events. Remove the setting with `Remove-Item Env:FOUNDRY_TELEMETRY`
+before starting the next proxy to stop recording.
+
+Start with **queued utilization**, the blocking reason and reservation pressure.
+Low usage with an empty queue is not a missed opportunity. See the
+[measurement and replay limits](docs/admission-control.md#interpreting-telemetry)
+before changing policy.
+
 **Settings.** The optional `foundry_admission` section in
 [`litellm.policy.yaml`](litellm.policy.yaml) changes the wait limit, queue size,
 output reservation policy (`observed`, `maximum` or `none`), safety margin,

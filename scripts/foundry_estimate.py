@@ -147,6 +147,8 @@ class BodyMeasure:
     uncertain: list[str] = field(default_factory=list, repr=False)
     # How much more may be measured before ``BodyTooLarge``, in bytes.
     allowance: float = math.inf
+    worker_wait_ms: float | None = field(default=None, compare=False)
+    worker_count_ms: float | None = field(default=None, compare=False)
 
     @property
     def tokenized(self) -> bool:

@@ -4,6 +4,46 @@ This note records the audit of the proxy's original rate-limit handling and the
 design that replaced it. The README describes the behaviour from a user's point
 of view; this file explains why it is built the way it is.
 
+## Interpreting telemetry
+
+[Local recording](../README.md#local-performance-telemetry) observes the existing
+scheduler; it never changes the budget. Schema version 1 uses a process `run_id`,
+a random `request_id` and a one-based dispatch `attempt` (zero before dispatch).
+Retries share one completion. `admission_wait` and `budget_snapshot` are deployment
+observations, not per-request events. The blocker describes the **cheapest** waiter;
+`protection` means that it fits the budget but remained queued. Fairness deliberately
+limits backfill. Local token headroom alone ignores cooldowns, request limits,
+external usage, and stale observations. Neither measure proves Azure would accept
+another request.
+
+- The report reconstructs rolling TPM (tokens per minute) from Azure-reported
+  usage only. It assigns input to dispatch and output to settlement. This is not
+  Azure's counter. In-progress, lost, interrupted and estimated usage can leave
+  gaps; completed streams can revise earlier input totals. The local 61-second
+  series includes reservations. Cached input and reasoning are subsets, not extra
+  tokens. Peak and budget series are separate per run and deployment.
+- Snapshots follow scheduler passes and repeat every five seconds while busy.
+  Queued utilization weights known usage divided by effective capacity by time
+  until the next sample, capped at five seconds. Percentiles are sample-based.
+  Excess reservation is positive reserved cost minus actual usage times seconds
+  with concurrent queued demand, excluding requests outliving the charge window.
+  Token-seconds measure pressure, not recoverable tokens.
+- Durations use a monotonic clock. Counting includes worker wait; retry wait is
+  part of queue time. The stream header time is dispatch to stream return, not
+  wire latency. First content is measured from wrapper entry to a text or tool
+  delta. LiteLLM 1.113.3 loopback tests show converted Chat can read ahead during
+  dispatch, while native Chat exposes only a stop chunk to this hook. Missing
+  observations stay blank. Speed divides reported output (including reasoning)
+  by first-to-last content time when distinct; it is not visible typing speed.
+- `proxy replay` compares recorded costs against an alternate input margin and
+  output reserve multiplier. It uses successful single-attempt Azure records with
+  configured limits, grouped by run, deployment and limits. Select `--run` or
+  `--deployment` to narrow it. Both scenarios use the real guarded budget with
+  default short windows, fixed arrivals and service times, one ordered queue,
+  no deadlines, fairness, retries, external traffic or temporary reductions.
+  Settlements over budget are a risk signal, not predicted rejections. Compare
+  representative live runs before changing policy.
+
 ## Audit of the original implementation
 
 The proxy combined two independent mechanisms.

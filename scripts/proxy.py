@@ -630,6 +630,13 @@ def _parser() -> argparse.ArgumentParser:
         epilog="With no arguments, start the proxy on the default port.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    if TYPE_CHECKING or __package__:
+        from . import telemetry_replay, telemetry_report
+    else:
+        import telemetry_replay
+        import telemetry_report
+    telemetry_report.register(commands)
+    telemetry_replay.register(commands)
 
     setup = commands.add_parser(
         "configure", help="add models without changing login or defaults"
@@ -696,10 +703,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv or ["start"])
 
     lowest_port = 0 if args.command == "launch" else 1
-    if not lowest_port <= args.port <= 65535:
+    if hasattr(args, "port") and not lowest_port <= args.port <= 65535:
         parser.error("port must be between 1 and 65535 (0 selects a port for launch)")
 
     try:
+        if hasattr(args, "func"):
+            return int(args.func(args))
         if args.command == "start":
             return start(args.port, args.credentials, args.existing_proxy_key)
         if args.command == "launch":
