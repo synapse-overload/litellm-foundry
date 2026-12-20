@@ -79,12 +79,10 @@ The bottlenecks that followed from this were:
 Several properties of the original design were sound and are kept: the wrapper
 waits inside the request before any stream byte is sent, LiteLLM's
 `cancel_on_disconnect` cancels that wait when the client goes away, the router
-does not retry 429s (`RateLimitErrorRetries: 0`), and a single-deployment model
-group is cooled down by LiteLLM's router only when every request in a minute
-failed and there were at least `SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD`
-(1,000) of them [Verified, `router_utils/cooldown_handlers.py` of the pinned
-LiteLLM; other failures follow other rules there], which this workload does not
-reach. If it ever happens, the router's
+did not retry the tested upstream 429s (`RateLimitErrorRetries: 0`). For a
+single deployment the router's default failure-ratio rule requires at least
+1,000 failures and no successes for a 429 cooldown. Other statuses differ:
+one 401 can cool the deployment immediately (see the [integration contract](litellm-contract.md)). The router's
 `RouterRateLimitError` is treated as a refusal that never reached Azure and its
 cooldown is honored.
 
@@ -162,9 +160,8 @@ cooldown is honored.
   decode with `decrypted_response_id` and
   `decode_previous_response_id_to_original_previous_response_id` to the
   upstream Azure id, which is what continuations are matched on.
-- [Verified, `llms/custom_httpx/http_handler.py`] LiteLLM's HTTP handler for
-  the Responses API retries only connection errors, never a 429, so there is no
-  hidden retry layer below the proxy's own.
+- [Measured, see adapter evidence below] One admission is **not** necessarily
+  one upstream send. The router can retry even when the client does not.
 - [Unverified] Whether Copilot CLI resends the whole conversation or uses
   `previous_response_id`. The npm package `@github/copilot-linux-x64` 1.0.127
   embeds its application as a gzipped tar inside the Node single-executable
@@ -188,6 +185,50 @@ cooldown is honored.
 - [Unverified] Whether the deployed GPT-6.x models use `o200k_base`. Their
   tokenizer is not published, so the counts are calibrated against reported
   usage, and refusals keep a tolerance.
+
+### Adapter evidence (LiteLLM 1.113.3)
+
+[Generated routes](../tests/test_foundry_routes.py) compared the shipped router
+policy with zero router retries, counting admissions, adapter invocations and
+loopback requests separately. Responses, converted Chat and native Chat agreed:
+
+| Injected result | Sends per admission: shipped / control | Client and accounting |
+| --- | --- | --- |
+| 400, 401 | 1 / 1 | Same status; input retained |
+| 403 | 3 / 1 | 403; input retained once |
+| 429 beyond the wait budget | 1 / 1 | 429 with both retry hints; tokens refunded |
+| 500, 503 with or without hints | 3 / 1 | Same status; full reservation retained once |
+| Read timeout after receipt | 3 / 1 | 408; full reservation retained once |
+
+Each adapter invocation **in this table** sent once. The [direct Responses control](../tests/test_foundry_backoff.py)
+also sent once. Other controls found two requests on a same-origin 307 redirect,
+a second transport attempt on an owned client's connection failure and a
+request-selected fallback to a second deployment without its own admission.
+See the [ownership matrix](litellm-contract.md#coverage-matrix). A short
+429 followed by success took **two admissions**. In this run the failure callback
+preceded stream handoff and one successful settlement followed it. For a hinted 503 the
+client saw provider-prefixed hints, not ordinary retry headers. Router sleeps
+were skipped; these tests establish counts, not delays.
+
+**Do not expand retries yet.** Even a successful upstream transport can replay:
+converting a non-streamed failed or empty Responses result to Chat produced 500
+and three sends under one admission (one with retries disabled). A Responses
+stream failing before content also replayed **after handoff and settlement**.
+The retry succeeded but its usage did not replace the original reservation.
+No replay was seen after a delivered text delta. Cancelling the iterator directly
+kept the charge; it need not produce the proxy disconnect callback described above.
+
+- Incomplete output (Chat `length`), filtered Chat, tool calls and refusals
+  settled reported usage once. A converted refusal streamed as text but its
+  non-streamed message lacked the refusal text. Settlement does not imply usable output.
+- After partial text, `error` and `response.failed` became a failed Responses
+  event or Chat error. The failure callback lacked even the usage supplied in
+  `response.failed`. Empty converted streams ended with `stop` and a success
+  callback without usage. Both paths kept the reservation, not a zero charge.
+- Eight unobserved admission rejections and a missing `completed_response` on a
+  synthetic iterator were fixture defects. The same container-ownership warning
+  remains visible on real adapter error streams. No live Azure or Copilot traffic
+  was measured; actual provider frequencies and client retries remain unknown.
 
 ## Design
 
@@ -511,9 +552,10 @@ escalate it six times. The cooldown is set before the throttled attempt is
 refunded, because the refund wakes the queue and must not send other requests
 into the same throttle. A retried request keeps its age and its arrival number,
 though not its position: another request may have become the head meanwhile. Its
-cost is computed again, since the 429 may have revealed the limit. Retries stop
-at the three-minute window, and a request is never retried once its stream has
-been returned to LiteLLM. The client then gets Azure's last error, with a retry
+cost is computed again, since the 429 may have revealed the limit. The controller
+stops retrying at its deadline or when dispatch returns a stream. This does not
+prevent retries inside LiteLLM's stream wrapper. If the controller runs out of
+wait budget after an upstream 429, the client gets Azure's last error, with a retry
 time no shorter than Azure's or the proxy's own. LiteLLM's own
 `enforce_model_rate_limits` check is removed from the policy, so the UTC-minute
 counter no longer competes with the controller.
@@ -607,8 +649,10 @@ sixfold.
 ## Limitations
 
 - Azure's enforcement algorithm is not published in detail; this is a model.
-- Router-level retries of non-429 errors (`num_retries: 2`) send extra
-  requests that are not charged as separate RPM slots.
+- Router-level retries of non-429 errors (`num_retries: 2`), fallbacks and
+  redirects can send extra requests without separate admissions. Conversely, a
+  Chat concurrency refusal inside the router can consume a local request slot
+  and trigger Azure-style backoff without an upstream send.
 - The reserved output of a stream that outlives the window is charged at
   admission time; the reported output replaces it only when the stream ends.
 - When another client stops, the proxy keeps assuming its usage until a newer
