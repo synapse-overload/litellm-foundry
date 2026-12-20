@@ -527,6 +527,60 @@ class ProxyTests(unittest.TestCase):
             ):
                 foundry_deployments.effective_config(path, self.directory, endpoint)
 
+    def test_generated_routes_and_policy_leave_retries_to_the_controller(self):
+        endpoint = "https://test.example/openai/v1"
+        self.seed_catalog(*mixed_deployments(), endpoint=endpoint)
+        config, _ = foundry_deployments.effective_config(
+            proxy.POLICY, self.directory, endpoint
+        )
+
+        self.assertTrue(config["model_list"])
+        for route in config["model_list"]:
+            self.assertEqual(route["litellm_params"]["num_retries"], 0)
+        router = config["router_settings"]
+        self.assertEqual(router["num_retries"], 0)
+        self.assertFalse(any(router["retry_policy"].values()))
+        self.assertEqual(router["retry_policy"]["DefaultRetries"], 0)
+        for key in ("fallbacks", "model_group_retry_policy", "default_fallbacks"):
+            self.assertNotIn(key, router)
+            self.assertNotIn(key, config["litellm_settings"])
+
+    def test_policy_may_not_give_litellm_retries_of_its_own(self):
+        endpoint = "https://test.example/openai/v1"
+        self.seed_catalog(*mixed_deployments(), endpoint=endpoint)
+        tracked = yaml.safe_load(proxy.POLICY.read_text(encoding="utf-8"))
+        path = self.directory / "policy.yaml"
+
+        for section, key, value in (
+            ("router_settings", "num_retries", 2),
+            ("router_settings", "fallbacks", [{"astra": ["sol"]}]),
+            ("router_settings", "context_window_fallbacks", [{"astra": ["sol"]}]),
+            ("router_settings", "content_policy_fallbacks", [{"astra": ["sol"]}]),
+            ("router_settings", "default_fallbacks", ["sol"]),
+            (
+                "router_settings",
+                "model_group_retry_policy",
+                {"astra": {"DefaultRetries": 1}},
+            ),
+            ("router_settings", "enable_mid_stream_fallback_continuation", True),
+            ("router_settings", "retry_policy", {"DefaultRetries": 1}),
+            ("router_settings", "retry_policy", {"TimeoutErrorRetries": 3}),
+            ("litellm_settings", "num_retries", 3),
+            ("litellm_settings", "fallbacks", [{"astra": ["sol"]}]),
+        ):
+            candidate = yaml.safe_load(yaml.safe_dump(tracked))
+            if isinstance(candidate[section].get(key), dict) and isinstance(
+                value, dict
+            ):
+                value = {**candidate[section][key], **value}
+            candidate[section][key] = value
+            path.write_text(yaml.safe_dump(candidate), encoding="utf-8")
+            with (
+                self.subTest(section=section, key=key),
+                self.assertRaisesRegex(ValueError, f"{section}.{key} would let"),
+            ):
+                foundry_deployments.effective_config(path, self.directory, endpoint)
+
     def test_status_prints_the_admission_snapshot(self):
         proxy.proxy_key(self.key, create=True)
         with patch.object(proxy, "HTTPConnection") as connect:

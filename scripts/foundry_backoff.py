@@ -2,9 +2,11 @@
 
 ``with_backoff`` wraps LiteLLM's ``route_request``. Every Responses or Chat
 Completions request is estimated, waits for capacity in its deployment's queue,
-and is retried after an Azure 429 until its stream is handed to LiteLLM. The
-accounting itself lives in ``foundry_admission``; this module only connects it
-to LiteLLM's objects and callbacks.
+and is retried after an Azure 429, or a 503 proven to precede any stream, until
+its stream is handed to LiteLLM. This is the only retry layer: LiteLLM's own
+are switched off (see ``own_retries`` and the generated routes). The accounting
+itself lives in ``foundry_admission``; this module only connects it to
+LiteLLM's objects and callbacks.
 """
 
 import asyncio
@@ -25,7 +27,7 @@ import math
 import random
 from typing import TYPE_CHECKING, Any
 
-from litellm import RateLimitError
+from litellm import RateLimitError, ServiceUnavailableError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
@@ -69,7 +71,13 @@ from scripts.foundry_ratelimit import (
     retry_delay_ms,
     retry_headers,
 )
-from scripts.foundry_response import Failure, FailureAction, decide_failure
+from scripts.foundry_response import (
+    MAXIMUM_UNAVAILABLE_RETRIES,
+    Failure,
+    FailureAction,
+    decide_failure,
+    rejected_before_stream,
+)
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
@@ -87,6 +95,87 @@ _DISPATCHING: ContextVar[str | None] = ContextVar("dispatching", default=None)
 
 # When a refused retry could start, kept on the Azure error the client gets.
 _LOCAL_DELAY = "foundry_retry_after_ms"
+
+# Request keys through which a client, a header or a router override could make
+# LiteLLM resend or fall back to another group by itself. They are meaningful
+# only to the router, which this proxy keeps from retrying: the controller is
+# the one owner of retries for the managed routes.
+RETRY_CONTROL_KEYS = (
+    "fallbacks",
+    "context_window_fallbacks",
+    "content_policy_fallbacks",
+    "model_group_retry_policy",
+    "max_retries",
+)
+
+# The same controls inside ``router_settings_override``, which LiteLLM also fills
+# from a key's or a team's router settings. Only these are removed from it: the
+# rest (a timeout, a routing strategy) is the key's own business. The first four
+# are the per-request settings LiteLLM copies into the request; the others only
+# matter to a router and are removed so that no source can turn them on.
+RETRY_OVERRIDE_KEYS = (
+    "num_retries",
+    "retry_policy",
+    "model_group_retry_policy",
+    "fallbacks",
+    "context_window_fallbacks",
+    "content_policy_fallbacks",
+    "default_fallbacks",
+    "max_fallbacks",
+    "enable_mid_stream_fallback_continuation",
+    "fallback_on_saturation",
+)
+
+
+def own_retries(body: MutableMapping[str, object], *, routed: bool = True) -> list[str]:
+    """Make one request's retry controls the proxy's, not the client's.
+
+    LiteLLM lets a request set its own retry budget (``num_retries``, also
+    from a header) and its own fallbacks, directly or inside
+    ``router_settings_override``, and a positive request budget beats the
+    deployment's. Left alone, such a request would be resent or sent to a
+    second group by the router, behind the controller's back. The budget is
+    therefore pinned to zero, which also keeps the router's own policy from
+    being switched off by a client, and the other keys are removed. From
+    ``router_settings_override`` only the retry and fallback keys go.
+
+    ``disable_fallbacks`` is also set, as a second barrier: the router reads it
+    as its own routing key, stops its fallback walk and mid-stream replay when
+    it is true, and strips it before the deployment call, so Azure never
+    receives it. It is left out when there is no router, because the request
+    would then go straight to LiteLLM's client, which would send it on.
+
+    Only managed Responses and Chat requests are changed. Returns the removed
+    key names, never their values, for diagnostics.
+    """
+    removed = [key for key in RETRY_CONTROL_KEYS if key in body]
+    for key in removed:
+        del body[key]
+
+    override = body.get("router_settings_override")
+    if isinstance(override, Mapping):
+        present = [key for key in RETRY_OVERRIDE_KEYS if key in override]
+        if present:
+            body["router_settings_override"] = {
+                key: value
+                for key, value in override.items()
+                if key not in RETRY_OVERRIDE_KEYS
+            }
+            removed += [
+                f"router_settings_override.{key}"
+                for key in present
+                if not (key == "num_retries" and override[key] == 0)
+            ]
+
+    if "num_retries" in body and body["num_retries"] != 0:
+        removed.append("num_retries")
+    body["num_retries"] = 0
+
+    if routed:
+        if "disable_fallbacks" in body and body["disable_fallbacks"] is not True:
+            removed.append("disable_fallbacks")
+        body["disable_fallbacks"] = True
+    return removed
 
 
 class AdmissionError(ProxyException):
@@ -254,10 +343,41 @@ class FoundryBackoff(CustomLogger):
         details = _callback_details(body.get("litellm_logging_obj"))
         _tag(details, "")  # Until a reservation exists, callbacks concern none.
 
+        if "," in model:
+            # LiteLLM sends a comma-separated list of models to every listed
+            # deployment at once (``abatch_completion``), around this wrapper.
+            raise self._refuse_model_list()
+
         deployment = self.deployment_for(model, router)
         if deployment is None:
+            # The router knows no single route by this name, so LiteLLM rejects
+            # it, or the lookup failed and the router may still serve it. In
+            # the second case its retries and fallbacks must be off as well.
             event(logging.WARNING, "unadmitted", reason="no single route")
+            self.controller.count("unadmitted")
+            if isinstance(data, MutableMapping) and (
+                removed := own_retries(data, routed=router is not None)
+            ):
+                self.controller.count("client_retry_controls_removed_unadmitted")
+                event(
+                    logging.WARNING,
+                    "client_retry_controls_removed",
+                    deployment=None,
+                    keys=removed,
+                )
             return await dispatch()
+
+        # Only requests the controller admits; unmanaged ones pass untouched.
+        if isinstance(data, MutableMapping) and (
+            removed := own_retries(data, routed=router is not None)
+        ):
+            deployment.count("client_retry_controls_removed")
+            event(
+                logging.WARNING,
+                "client_retry_controls_removed",
+                deployment=deployment.name,
+                keys=removed,
+            )
 
         trace = (
             telemetry.Trace(deployment, body.get("stream") is True)
@@ -276,9 +396,27 @@ class FoundryBackoff(CustomLogger):
                     trace.finish("cancelled")
                 elif isinstance(error, (RateLimitError, RouterRateLimitError)):
                     trace.finish("throttled")
+                elif rejected_before_stream(error):
+                    trace.finish("unavailable")
                 else:
                     trace.finish("failed")
             raise
+
+    def _refuse_model_list(self) -> AdmissionError:
+        """The 400 for a comma-separated ``model``, which is never admitted."""
+        self.controller.count("rejected_unsupported_model_list")
+        event(logging.WARNING, "rejected", code="unsupported_model_list")
+        return AdmissionError(
+            AdmissionRejected(
+                status=400,
+                code="unsupported_model_list",
+                message=(
+                    "A list of models in one request is not supported: send one "
+                    "request for each model."
+                ),
+                diagnostics={"reason": "unsupported_model_list"},
+            )
+        )
 
     async def _attempts(
         self,
@@ -315,9 +453,12 @@ class FoundryBackoff(CustomLogger):
         errors: list[Failure] = []
         # One count for the whole request, whatever the errors were: the first
         # send is not a retry, and a change of error type never starts it over.
+        # The 503 count is a part of it, never a second allowance.
         retries = 0
+        retries_503 = 0
         max_retries = deployment.settings.max_retries
         last_reached_azure = False
+        last_unavailable = False
 
         while True:
             try:
@@ -349,6 +490,9 @@ class FoundryBackoff(CustomLogger):
                 deployment.count(
                     "retries_azure" if last_reached_azure else "retries_unsent"
                 )
+                if last_unavailable:
+                    retries_503 += 1
+                    deployment.count("retries_503")
             if trace:
                 reservation.trace = trace
                 trace.dispatch(reservation)
@@ -364,15 +508,52 @@ class FoundryBackoff(CustomLogger):
                         _DISPATCHING.reset(context)
                 else:
                     result = await dispatch()
-            except (RateLimitError, RouterRateLimitError) as error:
+            except (
+                RateLimitError,
+                RouterRateLimitError,
+                ServiceUnavailableError,
+            ) as error:
                 action = decide_failure(error)
                 if action is FailureAction.RERAISE:
                     deployment.release_unsent(reservation)
                     raise
+                if action is FailureAction.PASS_THROUGH:
+                    # Not a failure the registry may replay, such as a 503
+                    # that could have started to run: settle like any other.
+                    deployment.settle_failed(
+                        reservation, azure_may_be_working=_may_still_run(error)
+                    )
+                    raise
                 errors.append(error)
-                self._throttled(deployment, reservation, error, action)
-                last_reached_azure = action is FailureAction.RETRY_AZURE
-                if retries >= max_retries:
+                last_unavailable = action is FailureAction.RETRY_UNAVAILABLE
+                try:
+                    if last_unavailable:
+                        self._unavailable(deployment, reservation, error)
+                    else:
+                        self._throttled(deployment, reservation, error, action)
+                except Exception as bookkeeping:
+                    # The client gets Azure's error, not this one, and the
+                    # reservation must not wait for its lease to end.
+                    event(
+                        logging.ERROR,
+                        "retry_bookkeeping_failed",
+                        deployment=deployment.name,
+                        error=type(bookkeeping).__name__,
+                        upstream=type(error).__name__,
+                    )
+                    bookkeeping_failed = True
+                else:
+                    bookkeeping_failed = False
+                if bookkeeping_failed:
+                    self._settle_conservatively(deployment, reservation)
+                    raise
+                last_reached_azure = action in (
+                    FailureAction.RETRY_AZURE,
+                    FailureAction.RETRY_UNAVAILABLE,
+                )
+                if retries >= max_retries or (
+                    last_unavailable and retries_503 >= MAXIMUM_UNAVAILABLE_RETRIES
+                ):
                     # The cooldown is set and the attempt settled; the client
                     # gets this error, with the time the failure hook computes
                     # from that cooldown. No more sleeping or admission.
@@ -382,6 +563,7 @@ class FoundryBackoff(CustomLogger):
                         "retries_exhausted",
                         deployment=deployment.name,
                         retries=retries,
+                        retries_503=retries_503,
                         azure=last_reached_azure,
                     )
                     raise
@@ -405,6 +587,20 @@ class FoundryBackoff(CustomLogger):
                 if not _is_stream(result):
                     deployment.settle_without_usage(reservation)
             return result
+
+    def _settle_conservatively(
+        self, deployment: Deployment, reservation: Reservation
+    ) -> None:
+        """End a reservation whose failure bookkeeping broke, charge kept whole.
+
+        Nothing is known about what the failed attempt used, so, as for any
+        failure that may have run, the whole reservation stays in the window.
+        """
+        try:
+            deployment.settle_failed(reservation, azure_may_be_working=True)
+        except Exception as error:  # The lease ends the reservation otherwise.
+            name = type(error).__name__
+            event(logging.ERROR, "settlement_failed", error=name)
 
     def _throttled(
         self,
@@ -476,6 +672,49 @@ class FoundryBackoff(CustomLogger):
             azure_remaining_tokens=headers.remaining_tokens,
             azure_remaining_requests=headers.remaining_requests,
             azure_limit_tokens=headers.limit_tokens,
+        )
+
+    def _unavailable(
+        self, deployment: Deployment, reservation: Reservation, error: Failure
+    ) -> None:
+        """Record a 503 that Azure answered before any stream, and cool down.
+
+        A 503 is a capacity signal for the deployment, as a 429 is, so the
+        cooldown is shared: requests waiting in the queue must not be sent
+        into the same unavailable backend. It is never classified as token
+        exhaustion. Azure answered, so the reservation's tokens return, but
+        the request slot stays, as for a 429; whatever Azure counted shows in
+        the next response's headers.
+        """
+        headers = self._read_headers(_error_headers(error))
+        if headers.retry_after_ms:
+            # Any of Retry-After, retry-after-ms and x-ms-retry-after-ms.
+            deployment.reset_backoff()
+            delay = max(1000, headers.retry_after_ms) + self.jitter_ms()
+        else:
+            step = deployment.hintless_backoff_step(self.clock.now())
+            delay = backoff_delay_ms(step, self.uniform)
+
+        if reservation.trace:
+            reservation.trace.emit(
+                "throttled",
+                kind=str(ThrottleKind.CAPACITY),
+                azure=True,
+                status=503,
+                retry_in_ms=delay,
+                hinted_ms=headers.retry_after_ms,
+                queue_depth=len(deployment.waiters),
+            )
+        deployment.cooldown(delay)
+        deployment.settle_rejected(reservation, headers)
+
+        deployment.count("upstream_503")
+        event(
+            logging.WARNING,
+            "upstream_503",
+            deployment=deployment.name,
+            retry_in_ms=delay,
+            hinted=headers.retry_after_ms is not None,
         )
 
     def _read_headers(self, raw: Mapping[str, str]) -> RateLimitHeaders:
@@ -627,7 +866,7 @@ class FoundryBackoff(CustomLogger):
             return  # Its headers are already set, and must not extend a cooldown.
 
         status = getattr(error, "status_code", getattr(error, "code", None))
-        if status not in (429, "429"):
+        if status not in (429, "429") and not rejected_before_stream(error):
             return
 
         headers = _forwardable_headers(error)

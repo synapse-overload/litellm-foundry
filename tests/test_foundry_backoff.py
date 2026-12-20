@@ -15,6 +15,9 @@ import httpx
 
 with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     import litellm
+    from litellm.litellm_core_utils.exception_mapping_utils import (
+        PROVIDER_ORIGIN_STATUS_ATTRIBUTE,
+    )
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy import common_request_processing, proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
@@ -50,6 +53,30 @@ def throttle(headers=None, message="throttled"):
             headers=headers,
         ),
     )
+
+
+def unavailable(headers=None, *, proven=True, http=True):
+    """A 503 as LiteLLM raises it for Azure's HTTP answer, or as it makes one up.
+
+    ``proven`` records 503 as the provider's own status. ``http`` also chains the
+    HTTP client's error for that response, which an error event inside a 200
+    stream (with a ``code`` of "503", say) never has.
+    """
+    response = httpx.Response(
+        503,
+        request=httpx.Request("POST", "https://azure.example/openai/v1/responses"),
+        headers=headers,
+    )
+    error = litellm.ServiceUnavailableError(
+        "unavailable", "azure", "astra", response=response
+    )
+    if proven:
+        setattr(error, PROVIDER_ORIGIN_STATUS_ATTRIBUTE, 503)
+    if http:
+        error.__cause__ = httpx.HTTPStatusError(
+            "503", request=response.request, response=response
+        )
+    return error
 
 
 def no_tokenizer():
@@ -697,6 +724,535 @@ class RetryBoundTests(BackoffTestCase):
         self.assertEqual(backoff.retry_delay_ms(headers, self.clock.wall()), 30_000)
 
 
+class UnavailableTests(BackoffTestCase):
+    """A 503 Azure answered before any stream is resent by the controller alone."""
+
+    async def test_each_supported_hint_sets_the_wait_and_the_longest_wins(self):
+        for headers, wait in (
+            ({"Retry-After": "3"}, 3.0),
+            ({"retry-after-ms": "2500"}, 2.5),
+            ({"x-ms-retry-after-ms": "1500"}, 1.5),
+            ({"llm_provider-retry-after-ms": "2200"}, 2.2),
+            (
+                {
+                    "retry-after": "1",
+                    "retry-after-ms": "4000",
+                    "x-ms-retry-after-ms": "2",
+                },
+                4.0,
+            ),
+        ):
+            with self.subTest(headers=headers):
+                self.clock.sleeps.clear()
+                d = self.configure()
+                azure = AsyncMock(side_effect=[unavailable(headers), Completed()])
+
+                result = await self.handler.run("astra", azure, {"input": "hi"})
+
+                self.assertIsInstance(result, Completed)
+                self.assertEqual(azure.await_count, 2)
+                self.assertEqual([round(w, 3) for w in self.clock.sleeps], [wait])
+                self.assertEqual(d.hintless_429s, 0)
+
+    async def test_without_a_hint_the_wait_is_bounded_and_jittered(self):
+        for uniform, waits in ((0.0, [1.0, 2.0]), (1.0, [2.0, 4.0])):
+            with self.subTest(uniform=uniform):
+                self.use_clock_and_jitter(uniform)
+                azure = AsyncMock(
+                    side_effect=[unavailable(), unavailable(), Completed()]
+                )
+
+                await self.handler.run("astra", azure, {"input": "hi"})
+
+                self.assertEqual(self.clock.sleeps, waits)
+                self.assertTrue(all(w <= 60 for w in self.clock.sleeps))
+
+    def use_clock_and_jitter(self, uniform):
+        self.clock = FakeClock(auto=True)
+        self.handler = backoff.FoundryBackoff(
+            self.clock,
+            uniform=lambda: uniform,
+            jitter_ms=lambda: 0,
+            tokenizer=no_tokenizer,
+        )
+        self.enterContext(patch.object(backoff, "handler", self.handler))
+        self.controller = self.handler.controller
+        self.configure()
+
+    async def test_the_third_503_is_final_with_status_and_hint_and_no_last_sleep(self):
+        d = self.configure()
+        errors = [unavailable({"retry-after-ms": "1500"}) for _ in range(4)]
+        azure = AsyncMock(side_effect=errors)
+
+        with self.assertRaises(litellm.ServiceUnavailableError) as caught:
+            await self.handler.run("astra", azure, {"input": "hi"})
+
+        self.assertIs(caught.exception, errors[2])
+        self.assertEqual(azure.await_count, 3)
+        self.assertEqual(self.clock.sleeps, [1.5, 1.5])  # None after the last.
+        counters = d.counters
+        self.assertEqual((counters["retries"], counters["retries_503"]), (2, 2))
+        self.assertEqual(counters["retries_azure"], 2)
+        self.assertEqual(counters["upstream_503"], 3)
+        self.assertEqual(counters["retries_exhausted"], 1)
+        # Never counted as a 429, nor as token exhaustion.
+        self.assertFalse([k for k in counters if k.startswith("upstream_429")])
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 0)
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 3)
+        self.assertEqual(d.budget.not_before - self.clock.now(), 1.5)
+
+        await self.handler.async_post_call_failure_hook(
+            {"model": "astra"}, caught.exception, UserAPIKeyAuth()
+        )
+
+        self.assertEqual(caught.exception.status_code, 503)
+        sent = {
+            name: value
+            for name, value in (
+                getattr(caught.exception, "headers", None) or {}
+            ).items()
+            if "retry" in name.lower()
+        }
+        self.assertEqual(sent, {"retry-after-ms": "1500", "retry-after": "2"})
+
+    async def test_mixed_429_and_503_share_the_total_and_the_503_cap(self):
+        for errors, retries, retries_503, sends in (
+            # Neither count restarts: the 503 cap (2) ends it at the third 503.
+            (
+                [unavailable(), throttle(), unavailable(), throttle(), unavailable()],
+                4,
+                2,
+                5,
+            ),
+            (
+                [throttle(), unavailable(), throttle(), unavailable(), unavailable()],
+                4,
+                2,
+                5,
+            ),
+            # The total (3) ends it first.
+            ([throttle(), unavailable(), throttle(), throttle(), throttle()], 3, 1, 4),
+        ):
+            with self.subTest(sends=sends, retries=retries):
+                self.controller.deployments.clear()
+                d = self.configure(max_retries=3 if retries == 3 else 5)
+                azure = AsyncMock(side_effect=[*errors, "unexpected extra send"])
+
+                with self.assertRaises(
+                    (litellm.RateLimitError, litellm.ServiceUnavailableError)
+                ) as caught:
+                    await self.handler.run("astra", azure, {"input": "hi"})
+
+                self.assertIs(caught.exception, errors[sends - 1])
+                self.assertEqual(azure.await_count, sends)
+                self.assertEqual(d.counters["retries"], retries)
+                self.assertEqual(d.counters["retries_503"], retries_503)
+                self.assertEqual(d.counters["retries_exhausted"], 1)
+
+    async def test_the_503_retries_never_exceed_a_smaller_total(self):
+        d = self.configure(max_retries=1)
+        errors = [unavailable(), unavailable(), unavailable()]
+        azure = AsyncMock(side_effect=errors)
+
+        with self.assertRaises(litellm.ServiceUnavailableError):
+            await self.handler.run("astra", azure, {"input": "hi"})
+
+        self.assertEqual(azure.await_count, 2)
+        self.assertEqual(d.counters["retries_503"], 1)
+
+    async def test_the_original_deadline_ends_503_recovery(self):
+        d = self.configure(max_wait_seconds=3)
+        first = unavailable({"retry-after": "5"})
+        azure = AsyncMock(side_effect=[first, Completed()])
+
+        with self.assertRaises(litellm.ServiceUnavailableError) as caught:
+            await self.handler.run("astra", azure, {"input": "hi"})
+
+        self.assertIs(caught.exception, first)
+        azure.assert_awaited_once()
+        self.assertEqual(d.counters["retries"], 0)
+        self.assertGreaterEqual(getattr(first, backoff._LOCAL_DELAY), 5000)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_a_zero_wait_or_zero_retries_never_replays_a_503(self):
+        for settings in ({"max_wait_seconds": 0}, {"max_retries": 0}):
+            with self.subTest(settings):
+                self.controller.deployments.clear()
+                d = self.configure(**settings)
+                error = unavailable({"retry-after-ms": "1000"})
+                azure = AsyncMock(side_effect=[error, Completed()])
+
+                with self.assertRaises(litellm.ServiceUnavailableError) as caught:
+                    await self.handler.run("astra", azure, {"input": "hi"})
+
+                self.assertIs(caught.exception, error)
+                azure.assert_awaited_once()
+                self.assertEqual(d.counters["retries"], 0)
+                self.assertEqual(d.counters["upstream_503"], 1)
+
+    async def test_cancelling_the_503_wait_resends_nothing_and_keeps_the_cooldown(self):
+        self.clock.auto = False
+        d = self.configure()
+        azure = AsyncMock(
+            side_effect=[unavailable({"retry-after-ms": "5000"}), Completed()]
+        )
+        task = asyncio.create_task(self.handler.run("astra", azure, {"input": "hi"}))
+        await settle()
+        self.assertEqual(len(d.waiters), 1)
+
+        task.cancel()
+        await settle()
+        await self.clock.advance(10)
+
+        self.assertTrue(task.cancelled())
+        azure.assert_awaited_once()
+        self.assertEqual(d.waiters, [])
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.counters["retries"], 0)
+        self.assertEqual(d.counters["cancelled_in_queue"], 1)
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 0)
+
+    async def test_the_retry_waits_with_its_priority_while_others_wait_behind_it(self):
+        self.clock.auto = False
+        d = self.configure()
+        started: list[str] = []
+
+        async def first():
+            started.append("first")
+            if started.count("first") == 1:
+                raise unavailable({"retry-after-ms": "5000"})
+            return Completed("resp_first")
+
+        async def second():
+            started.append("second")
+            return Completed("resp_second")
+
+        async def other():
+            return Completed("resp_other")
+
+        retrying = asyncio.create_task(self.handler.run("astra", first, {"input": "a"}))
+        await settle()
+        waiting = asyncio.create_task(self.handler.run("astra", second, {"input": "b"}))
+        await settle()
+        # Another deployment is not held back, this one is for everybody.
+        self.assertEqual(
+            getattr(await self.handler.run("sol", other, {"input": "c"}), "id", None),
+            "resp_other",
+        )
+        await self.clock.advance(4.9)
+        self.assertEqual(started, ["first"])
+        self.assertEqual(len(d.waiters), 2)
+
+        await self.clock.advance(0.2)
+
+        self.assertEqual(getattr(await retrying, "id", None), "resp_first")
+        self.assertEqual(getattr(await waiting, "id", None), "resp_second")
+        self.assertEqual(started, ["first", "first", "second"])
+        self.assertEqual(d.counters["retries_503"], 1)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_only_proven_pre_stream_503s_are_replayed(self):
+        mid_stream = litellm.exceptions.MidStreamFallbackError(
+            "failed",
+            "astra",
+            "azure",
+            original_exception=unavailable(),
+        )
+        chained = unavailable()
+        chained.__cause__ = mid_stream
+        gateway = litellm.BadGatewayError(
+            "bad",
+            "azure",
+            "astra",
+            response=httpx.Response(
+                502, request=httpx.Request("POST", "https://azure.example/")
+            ),
+        )
+        for label, error in (
+            ("invented 503", unavailable(proven=False)),
+            # A stream event whose code is "503": LiteLLM records the number as
+            # the provider's status, but no HTTP response stands behind it.
+            ("503 in a stream event", unavailable(http=False)),
+            ("mid-stream", mid_stream),
+            ("caused by mid-stream", chained),
+            ("502", gateway),
+            ("timeout", litellm.Timeout("slow", "astra", "azure")),
+            ("connection", litellm.APIConnectionError("down", "azure", "astra")),
+            ("500", litellm.InternalServerError("boom", "azure", "astra")),
+        ):
+            with self.subTest(label):
+                self.controller.deployments.clear()
+                d = self.configure()
+                azure = AsyncMock(side_effect=[error, Completed()])
+
+                with self.assertRaises(type(error)) as caught:
+                    await self.handler.run("astra", azure, {"input": "hi"})
+
+                self.assertIs(caught.exception, error)
+                azure.assert_awaited_once()
+                self.assertEqual(d.counters["retries"], 0)
+                self.assertEqual(d.counters["upstream_503"], 0)
+                self.assertEqual(d.counters["settled_failed"], 1)
+                self.assertEqual(self.clock.sleeps, [])
+                # Azure may be running it: the whole reservation stays charged.
+                self.assertGreater(
+                    d.budget.tokens_used(self.clock.now()),
+                    d.settings.expected_output_tokens,
+                )
+                before = error.headers if hasattr(error, "headers") else None
+                await self.handler.async_post_call_failure_hook(
+                    {"model": "astra"}, error, UserAPIKeyAuth()
+                )
+                self.assertEqual(getattr(error, "headers", None), before)
+
+    async def test_a_503_settles_as_a_rejection_before_the_retry_is_charged(self):
+        d = self.configure()
+        azure = AsyncMock(side_effect=[unavailable(), Completed("resp_ok", 900, 100)])
+
+        await self.handler.run("astra", azure, {"input": "hi"})
+
+        # The rejected send released its tokens but kept its slot; the second
+        # send's usage is all that is charged.
+        self.assertEqual(d.budget.tokens_used(self.clock.now()), 1000)
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 2)
+        self.assertEqual(d.counters["settled_success"], 1)
+        self.assertEqual(self.controller.reservations, {})
+
+
+class RetryOwnershipTests(BackoffTestCase):
+    """The controller is the only retry owner, for every body that is routed."""
+
+    async def run_body(self, body):
+        """Run a body that has controls to remove; returns the logged events."""
+        azure = AsyncMock(return_value="sent")
+        with self.assertLogs("foundry.admission", "WARNING") as logs:
+            await self.handler.run("astra", azure, body)
+        return logs.output
+
+    async def test_retry_and_fallback_keys_are_pinned_off_and_named_only(self):
+        d = self.configure()
+        body = {
+            "input": "hi",
+            "num_retries": 5,
+            "fallbacks": [{"astra": ["sol"]}],
+            "secret_value": "kept",
+        }
+        output = await self.run_body(body)
+
+        self.assertEqual(body["num_retries"], 0)
+        self.assertNotIn("fallbacks", body)
+        self.assertEqual(body["secret_value"], "kept")
+        self.assertEqual(d.counters["client_retry_controls_removed"], 1)
+        text = "\n".join(output)
+        self.assertIn('"keys": ["fallbacks", "num_retries"]', text)
+        self.assertNotIn("sol", text)
+
+    async def test_only_a_nonzero_budget_is_reported(self):
+        for value, reported in (
+            (0, False),
+            (5, True),
+            ("5", True),
+            (None, True),
+            (False, False),  # False == 0: not a budget at all.
+        ):
+            with self.subTest(value=value):
+                d = self.configure()
+                d.counters.clear()
+                body = {"input": "hi", "num_retries": value}
+                await self.handler.run("astra", AsyncMock(return_value="x"), body)
+                self.assertEqual(body["num_retries"], 0)
+                self.assertEqual(
+                    d.counters["client_retry_controls_removed"], int(reported)
+                )
+
+    async def test_a_body_without_retry_controls_is_not_reported(self):
+        d = self.configure()
+        body = {"input": "hi"}
+        await self.handler.run("astra", AsyncMock(return_value="x"), body)
+        self.assertEqual(body["num_retries"], 0)
+        self.assertEqual(d.counters["client_retry_controls_removed"], 0)
+
+    async def test_an_override_keeps_its_other_settings(self):
+        d = self.configure()
+        saved = {"num_retries": 3, "fallbacks": [{"astra": ["sol"]}], "timeout": 30}
+        override = {
+            **saved,
+            "retry_policy": {"RateLimitErrorRetries": 5},
+            "model_group_retry_policy": {"astra": {}},
+            "context_window_fallbacks": [],
+            "content_policy_fallbacks": [],
+            "default_fallbacks": ["sol"],
+            "max_fallbacks": 3,
+            "enable_mid_stream_fallback_continuation": True,
+            "fallback_on_saturation": True,
+            "routing_strategy": "simple-shuffle",
+        }
+        body = {"input": "hi", "router_settings_override": override}
+        output = await self.run_body(body)
+
+        self.assertEqual(
+            body["router_settings_override"],
+            {"timeout": 30, "routing_strategy": "simple-shuffle"},
+        )
+        # The key's own settings object is never edited in place.
+        self.assertIn("fallbacks", override)
+        self.assertEqual(d.counters["client_retry_controls_removed"], 1)
+        text = "\n".join(output)
+        self.assertIn("router_settings_override.fallbacks", text)
+        self.assertIn("router_settings_override.num_retries", text)
+        self.assertNotIn("simple-shuffle", text)
+
+    async def test_an_override_with_a_zero_budget_is_not_reported(self):
+        d = self.configure()
+        body = {"input": "hi", "router_settings_override": {"num_retries": 0}}
+        await self.handler.run("astra", AsyncMock(return_value="x"), body)
+        self.assertEqual(body["router_settings_override"], {})
+        self.assertEqual(d.counters["client_retry_controls_removed"], 0)
+
+    async def test_fallbacks_are_disabled_for_the_router_only(self):
+        for router, expected in ((object(), True), (None, False)):
+            with self.subTest(router=router):
+                self.controller.deployments.clear()
+                self.configure()
+                body = {"input": "hi", "disable_fallbacks": False}
+                with patch.object(
+                    self.handler,
+                    "deployment_for",
+                    return_value=self.controller.deployments["astra"],
+                ):
+                    await self.handler.run(
+                        "astra", AsyncMock(return_value="x"), body, router=router
+                    )
+                self.assertIs(body.get("disable_fallbacks"), expected)
+
+    async def test_an_unadmitted_request_still_loses_its_retry_controls(self):
+        """A failed router lookup leaves the router free to resend the request."""
+        body = {
+            "input": "hi",
+            "num_retries": 4,
+            "fallbacks": [{"astra": ["sol"]}],
+            "router_settings_override": {"fallbacks": [{"astra": ["sol"]}]},
+        }
+        azure = AsyncMock(return_value="sent")
+        with (
+            patch.object(self.handler, "deployment_for", return_value=None),
+            self.assertLogs("foundry.admission", "WARNING") as logs,
+        ):
+            result = await self.handler.run("astra", azure, body, router=object())
+
+        self.assertEqual(result, "sent")
+        azure.assert_awaited_once()
+        self.assertEqual(body["num_retries"], 0)
+        self.assertNotIn("fallbacks", body)
+        self.assertEqual(body["router_settings_override"], {})
+        self.assertIs(body["disable_fallbacks"], True)
+        counters = self.controller.counters
+        self.assertEqual(counters["unadmitted"], 1)
+        self.assertEqual(counters["client_retry_controls_removed_unadmitted"], 1)
+        self.assertIn("fallbacks", "\n".join(logs.output))
+        self.assertEqual(self.controller.deployments, {})
+
+    async def test_other_routes_are_untouched(self):
+        seen = []
+
+        async def route(data, router, user_model, kind, key=None):
+            async def sent():
+                seen.append(json.dumps(data, sort_keys=True))
+                return "sent"
+
+            return sent()
+
+        wrapped = backoff.with_backoff(route)
+        for route_type in ("aembedding", "aimage_generation", "amoderation"):
+            with self.subTest(route_type):
+                body = {
+                    "model": "astra",
+                    "input": "hi",
+                    "num_retries": 5,
+                    "fallbacks": [{"astra": ["sol"]}],
+                    "router_settings_override": {"num_retries": 5},
+                }
+                before = json.dumps(body, sort_keys=True)
+                seen.clear()
+
+                result = await (await wrapped(body, None, None, route_type))
+
+                self.assertEqual(result, "sent")
+                self.assertEqual(seen, [before])
+                self.assertEqual(self.controller.deployments, {})
+
+    async def test_a_list_of_models_is_refused_before_anything_is_sent(self):
+        azure = AsyncMock(return_value="sent")
+        body = {"model": "astra,sol", "num_retries": 3}
+        with (
+            self.assertLogs("foundry.admission", "WARNING"),
+            self.assertRaises(backoff.AdmissionError) as caught,
+        ):
+            await self.handler.run("astra,sol", azure, body)
+
+        azure.assert_not_awaited()
+        error = caught.exception
+        self.assertEqual(error.status_code, 400)
+        self.assertEqual(error.rejected.code, "unsupported_model_list")
+        self.assertEqual(self.controller.counters["rejected_unsupported_model_list"], 1)
+        self.assertEqual(self.controller.deployments, {})
+        self.assertEqual(
+            self.controller.snapshot()["counters"],
+            {"rejected_unsupported_model_list": 1},
+        )
+        # The failure hook leaves a local refusal alone.
+        await self.handler.async_post_call_failure_hook(
+            {"model": "astra,sol"}, error, UserAPIKeyAuth()
+        )
+
+
+class BookkeepingFailureTests(BackoffTestCase):
+    """A failure while recording a 429 or 503 must not strand the reservation."""
+
+    async def test_a_failing_cooldown_settles_and_keeps_the_original_error(self):
+        for label, error in (("429", throttle()), ("503", unavailable())):
+            with self.subTest(label):
+                self.controller.deployments.clear()
+                d = self.configure()
+                azure = AsyncMock(side_effect=[error, Completed()])
+                with (
+                    patch.object(d, "cooldown", side_effect=RuntimeError("secret")),
+                    self.assertLogs("foundry.admission", "ERROR") as logs,
+                    self.assertRaises(type(error)) as caught,
+                ):
+                    await self.handler.run("astra", azure, {"input": "hi"})
+
+                self.assertIs(caught.exception, error)
+                azure.assert_awaited_once()  # No retry after broken accounting.
+                self.assertEqual(self.controller.reservations, {})
+                self.assertEqual(d.counters["settled_failed"], 1)
+                # Conservative: the whole reservation stays in the window.
+                self.assertGreater(
+                    d.budget.tokens_used(self.clock.now()),
+                    d.settings.expected_output_tokens,
+                )
+                text = "\n".join(logs.output)
+                self.assertIn("retry_bookkeeping_failed", text)
+                self.assertIn("RuntimeError", text)
+                self.assertNotIn("secret", text)
+
+    async def test_a_failing_settlement_still_raises_the_original_error(self):
+        d = self.configure()
+        error = throttle()
+        with (
+            patch.object(d, "cooldown", side_effect=RuntimeError),
+            patch.object(d, "settle_failed", side_effect=ValueError),
+            self.assertLogs("foundry.admission", "ERROR") as logs,
+            self.assertRaises(type(error)) as caught,
+        ):
+            await self.handler.run(
+                "astra", AsyncMock(side_effect=[error]), {"input": "hi"}
+            )
+        self.assertIs(caught.exception, error)
+        self.assertIn("ValueError", "\n".join(logs.output))
+
+
 class SettlementTests(BackoffTestCase):
     async def test_non_streamed_usage_settles_and_calibrates_immediately(self):
         d = self.configure()
@@ -1257,6 +1813,39 @@ class AttemptIdentityTests(BackoffTestCase):
 
         # The stream's own failure, even if it is another 429, does.
         details["exception"] = throttle()
+        await self.finish(body, None, "failure")
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_a_late_503_report_does_not_end_the_retry_and_tokens_stay_distinct(
+        self,
+    ):
+        d = self.configure()
+        body = self.request()
+        rejected = unavailable({"retry-after-ms": "1000"})
+        azure = AsyncMock(side_effect=[rejected, Stream()])
+        task = asyncio.create_task(self.handler.run("astra", azure, body))
+        await settle()
+        await self.clock.advance(1)
+        await task
+
+        (reservation,) = self.controller.reservations.values()
+        self.assertEqual(reservation.earlier_errors, (rejected,))
+        self.assertEqual(d.counters["retries_503"], 1)
+        details = body["litellm_logging_obj"].model_call_details
+        self.assertEqual(details[backoff.TOKEN_KEY], reservation.token)
+        details["exception"] = rejected
+        await self.finish(body, None, "failure")
+        self.assertEqual(len(self.controller.reservations), 1)
+
+        # A repeated or foreign report with the first attempt's own token
+        # cannot touch the second attempt either.
+        details[backoff.TOKEN_KEY] = "token-of-the-first-attempt"
+        await self.finish(body, None, "failure")
+        self.assertEqual(len(self.controller.reservations), 1)
+        details[backoff.TOKEN_KEY] = reservation.token
+
+        # The stream's own failure does.
+        details["exception"] = unavailable()
         await self.finish(body, None, "failure")
         self.assertEqual(self.controller.reservations, {})
 

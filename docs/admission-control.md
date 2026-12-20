@@ -160,8 +160,11 @@ cooldown is honored.
   decode with `decrypted_response_id` and
   `decode_previous_response_id_to_original_previous_response_id` to the
   upstream Azure id, which is what continuations are matched on.
-- [Measured, see adapter evidence below] One admission is **not** necessarily
-  one upstream send. The router can retry even when the client does not.
+- [Measured, see adapter evidence below] With LiteLLM's own defaults one
+  admission was **not** one upstream send: the router retried 408, 409, 5xx,
+  timeouts and connection errors, and could replay a stream after it was handed
+  back. The shipped settings turn those retries off, so the controller is the
+  only retry owner. The transport-level resends listed below remain.
 - [Unverified] Whether Copilot CLI resends the whole conversation or uses
   `previous_response_id`. The npm package `@github/copilot-linux-x64` 1.0.127
   embeds its application as a gzipped tar inside the Node single-executable
@@ -188,35 +191,43 @@ cooldown is honored.
 
 ### Adapter evidence (LiteLLM 1.113.3)
 
-[Generated routes](../tests/test_foundry_routes.py) compared the shipped router
-policy with zero router retries, counting admissions, adapter invocations and
-loopback requests separately. Responses, converted Chat and native Chat agreed:
+[Generated routes](../tests/test_foundry_routes.py) went through the real
+router, adapter and callbacks against a loopback server, counting admissions,
+adapter invocations and received requests separately. Responses, converted Chat
+and native Chat agreed. The *former* policy is the router's own budget of two
+(only rate limits excepted) that the project shipped before the controller
+became the only retry owner; the *shipped* policy is described under
+[Retries](#retries).
 
-| Injected result | Sends per admission: shipped / control | Client and accounting |
-| --- | --- | --- |
-| 400, 401 | 1 / 1 | Same status; input retained |
-| 403 | 3 / 1 | 403; input retained once |
-| 429 beyond the wait budget | 1 / 1 | 429 with both retry hints; tokens refunded |
-| 500, 503 with or without hints | 3 / 1 | Same status; full reservation retained once |
-| Read timeout after receipt | 3 / 1 | 408; full reservation retained once |
+| Injected result | Sends per admission, former policy | Shipped policy | Client and accounting (shipped) |
+| --- | --- | --- | --- |
+| 400, 401 | 1 | 1 | Same status; input retained |
+| 403 | 3 | 1 | 403; input retained once |
+| 429 beyond the wait budget | 1 | 1 | 429 with both retry hints; tokens refunded |
+| 500, 502, 504, 529 (reported as 503) | 3 | 1 | Same status; full reservation retained once |
+| Read timeout after receipt | 3 | 1 | 408; full reservation retained once |
+| 503, once then success | 2, one admission | 2 admissions, 1 send each | 200; the 503 keeps its request slot, the retry's usage is the charge |
+| 503 every time | 3, then the controller's own retries add up to 9 | 3 admissions, 1 send each; the third is final | 503 with one pair of retry hints; no tokens retained |
+| Error event before content in a stream | 2 (Responses: after handoff and settlement) | 1 | Responses: a failed event in the 200 stream; Chat: 500; reservation retained |
 
-Each adapter invocation **in this table** sent once. The [direct Responses control](../tests/test_foundry_backoff.py)
-also sent once. Other controls found two requests on a same-origin 307 redirect,
-a second transport attempt on an owned client's connection failure and a
-request-selected fallback to a second deployment without its own admission.
-See the [ownership matrix](litellm-contract.md#coverage-matrix). A short
-429 followed by success took **two admissions**. In this run the failure callback
-preceded stream handoff and one successful settlement followed it. For a hinted 503 the
-client saw provider-prefixed hints, not ordinary retry headers. Router sleeps
-were skipped; these tests establish counts, not delays.
+Each adapter invocation sent once, but not each adapter invocation was one
+received request. Other controls found two requests on a same-origin 307
+redirect, a second transport attempt on an owned client's connection failure,
+and a request-selected fallback to a second deployment without its own
+admission. The first two cannot be switched off per route and are limitations
+(see [Retries](#retries)); the fallback, like every request-selected retry key,
+is removed by the controller. A short 429 followed by success took **two
+admissions**; the failure callback preceded stream handoff and one successful
+settlement followed it. For an unhandled 5xx with hints the client sees
+provider-prefixed hints, not ordinary retry headers. Router sleeps were skipped
+in the former-policy rows, and the controller's waits use a fake clock: these
+tests establish counts, not delays.
 
-**Do not expand retries yet.** Even a successful upstream transport can replay:
-converting a non-streamed failed or empty Responses result to Chat produced 500
-and three sends under one admission (one with retries disabled). A Responses
-stream failing before content also replayed **after handoff and settlement**.
-The retry succeeded but its usage did not replace the original reservation.
-No replay was seen after a delivered text delta. Cancelling the iterator directly
-kept the charge; it need not produce the proxy disconnect callback described above.
+Converting a non-streamed failed or empty Responses result to Chat produced 500
+and three sends under one admission with the former policy, and one send now.
+No replay was seen after a delivered text delta under either policy. Cancelling
+the iterator directly kept the charge; it need not produce the proxy disconnect
+callback described above.
 
 - Incomplete output (Chat `length`), filtered Chat, tool calls and refusals
   settled reported usage once. A converted refusal streamed as text but its
@@ -243,6 +254,7 @@ with a fake clock and without LiteLLM.
 | `foundry_admission.py` | Clock, settings, the per-deployment fair queue, reservations and diagnostics. |
 | `foundry_counting.py` | Count large bodies in a fixed number of worker threads. |
 | `foundry_backoff.py` | LiteLLM integration: the `route_request` wrapper, retry loop and callbacks. |
+| `foundry_response.py` | Typed decisions on dispatch failures: which may be resent, which never. |
 
 ### Accounting model
 
@@ -532,12 +544,57 @@ left. Cancelled waiters leave the queue at once.
 
 ### Retries
 
-Only rate-limit exceptions from dispatch go through `foundry_response`.
-Its handlers choose an action without waiting, retrying or changing a
-reservation. Budget and iteration limits are final even if the error also
-carries a local limiter marker. Router cooldowns and minute limits come next:
-these attempts never reached Azure, so both charges are released. Remaining
-rate-limit errors are treated as upstream throttles.
+**One owner.** For a managed Responses or Chat request, the controller is the
+only layer that resends to Azure. Every send it makes was admitted and is
+counted. The pinned LiteLLM has these resend layers, and each is controlled
+([evidence](litellm-contract.md#what-the-trace-disproved)):
+
+| Layer | What decides it | Control |
+| --- | --- | --- |
+| Router retry of a complete result | Budget: the request's `num_retries`, else the route's, else the router's (both pinned to 0); a `retry_policy` field replaces the budget for its error class, unless the request sets `num_retries: 0` | Each generated route has `num_retries: 0`; `router_settings.num_retries: 0`; `retry_policy` zero for rate limits, 503 and the default; the controller sets the request's `num_retries` to 0 |
+| Router retry of a stream failing before content, which can run after `dispatch` returned the stream | The same budget (`stream_policy`) | The same controls; measured for Responses, converted and native Chat |
+| Request-selected retries and fallbacks | Request keys `fallbacks`, `context_window_fallbacks`, `content_policy_fallbacks`, `model_group_retry_policy`, `max_retries`, the header `x-litellm-num-retries`, and the same settings inside `router_settings_override`, which LiteLLM also fills from a key's or team's router settings | `foundry_backoff.own_retries` removes them, and only them, from the override (its other settings stay), sets `disable_fallbacks`, and counts `client_retry_controls_removed`; it runs for every Responses or Chat request on the managed route types, admitted or not (`client_retry_controls_removed_unadmitted`); startup rejects policy files that configure fallbacks or retries |
+| Comma-separated `model` on Chat | `route_request` sends an `acompletion` whose model contains a comma to every listed deployment (`abatch_completion`, `abatch_completion_fastest_response`) around the wrapper's admission | Refused with 400 `unsupported_model_list` before anything is sent; counted as `rejected_unsupported_model_list` in the status' top-level `counters` |
+| OpenAI client | `max_retries` | The router's own default is 0; the request key is removed |
+| Same-origin redirect (307) | The HTTP client follows redirects; there is no per-route switch | **Not controlled.** A redirect answers instead of processing the request, so the second send is its first accepted one, but it can cost an extra request against RPM |
+| aiohttp "Session is closed" resend | Raised before any bytes are written | **Not controlled**, and not a duplicate |
+| Owned client's connection failure | A connect error, before the request is written, makes a fresh client | **Not controlled**, and not a duplicate |
+
+`disable_fallbacks` is a second barrier, read from the pinned LiteLLM source:
+the router treats it as a routing key (`router_attempt.ROUTING_KEYS`), so the
+deployment call, and Azure, never receive it (the route tests assert that), and
+a true value stops its fallback walk and its mid-stream replay
+(`router_utils/fallback_event_handlers.fallbacks_disabled_for_request`). It is
+not set when there is no router, because the request would then go straight to
+LiteLLM's client.
+
+The three configuration controls each end the default retries alone. Only the
+retry-policy field also stops a client's positive `num_retries` (test
+`test_each_router_control_alone_ends_the_default_retries`); the controller's
+removal of request keys covers every other key, and the other layers cover the
+routes that a request bypasses. Routes are the ones this proxy generates;
+nothing else is in the router's model list. Changing the policy to give LiteLLM
+a retry budget or a fallback is a startup error, because two owners would send
+unadmitted requests.
+
+Only rate-limit exceptions and 503 errors from dispatch go through
+`foundry_response`. Its handlers choose a typed action without waiting,
+retrying or changing a reservation. Budget and iteration limits are final even
+if the error also carries a local limiter marker. Router cooldowns and minute
+limits come next: these attempts never reached Azure, so both charges are
+released. Remaining rate-limit errors are treated as upstream throttles. A 503
+is handled below. Every other failure (authentication, validation, 404, 5xx
+other than a proven 503, timeouts, connection errors, cancellation, an error
+inside a stream) is never resent; it settles like any failure.
+
+**Intentional reductions.** The router used to resend 408, 409, 500, 502, 504,
+529, other 5xx, read timeouts and connection errors up to twice, and to replay a
+stream that failed before content. None of that is replayed now, on purpose: a
+timeout or a dropped connection may have executed the request, a 5xx after
+handing back may have produced output, and an operation whose outcome is unknown
+cannot be repeated safely. The client sees the first failure and decides.
+Recovery that used to be silent, such as a pre-content stream error in a
+converted Chat stream, now surfaces as an error.
 
 The loop in `foundry_backoff` owns dispatch, cooldown, settlement and rethrow.
 Cancellation and ordinary errors bypass the registry. Complete responses are
@@ -562,7 +619,7 @@ into the same throttle. A retried request keeps its age and its arrival number,
 though not its position: another request may have become the head meanwhile. Its
 cost is computed again, since the 429 may have revealed the limit. The controller
 stops retrying at its deadline, after `max_retries` or when dispatch returns a
-stream. This does not prevent retries inside LiteLLM's stream wrapper. If the
+stream; LiteLLM's stream wrapper no longer replays one (see above). If the
 controller runs out of wait budget after an upstream 429, the client gets Azure's
 last error, with a retry time no shorter than Azure's or the proxy's own. LiteLLM's own
 `enforce_model_rate_limits` check is removed from the policy, so the UTC-minute
@@ -573,12 +630,13 @@ first one, so a request makes six by default. Booleans, floats and strings are
 rejected. It is independent of `max_wait_seconds`, which keeps its default of 180
 seconds and its zero-wait meaning: whichever limit comes first ends the request.
 A request keeps one counter for all of its retryable failures, so changing from a
-router cooldown to an Azure 429 does not start it over. A retry is counted when
+router cooldown to an Azure 429, or from a 429 to a 503, does not start it over. A retry is counted when
 the request is actually sent again, after it was admitted once more, never for a
 wait that ended in a refusal. Refusals that never reached Azure (LiteLLM's router
 cooldown or minute limiter) use the same counter, but are counted apart:
 `retries_unsent` released their reservation and request slot, while
-`retries_azure` followed a 429 that Azure counted. `retries` is their sum. With
+`retries_azure` followed a 429 or 503 that Azure answered, of which
+`retries_503` counts the 503s. `retries` is the sum of the first two. With
 `max_retries: 0` the first send is admitted and made as usual, and a throttle is
 returned without a replay.
 
@@ -594,10 +652,66 @@ delay. It adds no other header. Cancellation during a wait is unchanged: the
 request leaves the queue, nothing is dispatched, and the cooldown stays for
 others.
 
+**503 before a stream.** A 503 is resent only on positive evidence that Azure
+rejected the request before any stream existed. Three facts must hold: LiteLLM
+raised its 503 error from `dispatch` itself, so no stream had been returned;
+LiteLLM recorded 503 as *the provider's own* HTTP status
+(`exception_mapping_utils.provider_origin_status`, which it never sets for a
+status it made up or mapped, such as a 529 reported as 503); the error is not a
+mid-stream failure that LiteLLM re-labelled; and an `httpx.HTTPStatusError` for a
+503 response is among its causes. The fourth fact exists because the provider's
+status is not enough on its own: a Responses error event inside a 200 stream
+whose `code` is all digits (`"503"`) makes LiteLLM build a 503 error from the
+number, with the provider's-own-status record set. On the pinned version the
+event is wrapped as a mid-stream failure and so refused by the third fact (route
+test `test_a_numeric_503_inside_a_stream_error_is_never_replayed`, which covers
+`status`, `status_code` and `code` in a Responses `error` event and a
+`response.failed` event, converted Chat, and native Chat), but nothing but that
+wrapper kept it apart from a real 503. Only a real HTTP response chains the client
+library's status error. The absence of client bytes is not evidence: a timeout, a
+dropped connection, a 500, 502 or 504, or an error after the first event may all
+have executed. Anything else is settled and raised like any failure.
+
+The three hints (`Retry-After`, `retry-after-ms`, `x-ms-retry-after-ms`) set the
+wait as for a 429: the longest valid one, plus up to a second of jitter. Without
+a hint the wait is the same bounded, jittered exponential backoff (1 to 60
+seconds), one step per burst, reset by a hinted rejection or a response. A 503 is
+a capacity signal for the deployment, so it sets the shared cooldown: requests
+queued behind it must not be sent into an unavailable backend. It is never
+classified as token or request exhaustion; it is counted as `upstream_503`, with
+`retries_503` for the resends it caused. Azure answered, so the reservation's
+tokens return and the request slot stays, as for a 429; whatever Azure counted
+shows in later responses' headers. That Azure does not count the tokens of a
+rejected 503 is an assumption, the same one made for a 429, and has not been
+verified. The cooldown a 503's hint sets covers the whole deployment, so a long
+hint holds every request queued behind it for as long as it says, up to the
+existing one-week limit: a longer hint counts as no hint at all. A request resends after a 503 at most twice.
+Those resends belong to the same `max_retries`, and a sequence mixing 429s and
+503s resets neither count. Every resend waits in the queue again within the
+original deadline, so the request keeps its priority and others are not
+overtaken. At the last failure there is no sleep: the client gets the 503 with
+its status and the computed retry hints, which replace Azure's own, as for a
+429.
+
 A request for a name the router does not serve with exactly one deployment, or
 whose lookup failed, passes through without admission and is not remembered:
 LiteLLM rejects an unknown model itself, and the next request repeats a failed
-lookup instead of running without limits for the life of the process.
+lookup instead of running without limits for the life of the process. It still
+loses its retry and fallback controls (`own_retries` runs before the pass-through),
+because the router may serve it after a failed lookup, and the router's model
+list holds only the generated managed routes.
+
+A `model` that contains a comma is never passed through. LiteLLM's
+`route_request` takes it for a list of deployments and sends the request to every
+one of them at once, with the client's `num_retries` and `fallbacks`, without
+the admission of any. The wrapper answers 400 `unsupported_model_list` before
+anything is sent, for Responses and Chat alike, counted as
+`rejected_unsupported_model_list`. Send one request for each model.
+
+If recording a 429 or 503 fails (for example the cooldown cannot be set), the
+reservation is settled at once with its whole charge kept, as for any failure that
+may have run, the failure is logged by name as `retry_bookkeeping_failed`, and the
+client gets Azure's original error. The request is not resent.
 
 ### Settlement
 
@@ -623,6 +737,7 @@ not start without it.
 | Native Chat Completions stream with LiteLLM's own count | that count; the estimator does not learn | kept |
 | Response or stream without usage, whatever LiteLLM filled in | whole reservation kept; the estimator does not learn | kept |
 | Upstream 429 | refunded; Azure's headers carry its own count | kept |
+| Upstream 503 proven to precede any stream | refunded | kept |
 | Upstream 4xx other than 429 | reduced to the input reservation | kept |
 | Timeout, connection or server error | whole reservation kept, Azure may still be generating | kept |
 | Client cancelled while upstream may be working | kept until usage arrives or the lease ends | kept |
@@ -683,10 +798,17 @@ sixfold.
 ## Limitations
 
 - Azure's enforcement algorithm is not published in detail; this is a model.
-- Router-level retries of non-429 errors (`num_retries: 2`), fallbacks and
-  redirects can send extra requests without separate admissions. Conversely, a
-  Chat concurrency refusal inside the router can consume a local request slot
-  and trigger Azure-style backoff without an upstream send.
+- A same-origin redirect (307) and the HTTP client's recovery from a connection
+  failure resend without a separate admission. Neither can be switched off per
+  route; neither creates a second accepted inference request, but a redirect
+  can cost an extra request against RPM. The router's own retries and
+  fallbacks no longer exist for these routes. Conversely, a Chat concurrency
+  refusal inside the router can consume a local request slot and trigger
+  Azure-style backoff without an upstream send.
+- Not resending a timeout, a 500, 502, 504, a connection error or a stream error
+  turns failures that LiteLLM used to hide into errors the client sees. That
+  is deliberate (see the intentional reductions) and only a 503 proven to precede
+  a stream is recovered.
 - The reserved output of a stream that outlives the window is charged at
   admission time; the reported output replaces it only when the stream ends.
 - When another client stops, the proxy keeps assuming its usage until a newer

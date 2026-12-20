@@ -22,6 +22,7 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `scripts/foundry_deployments.py`, `scripts/foundry_capacity.py` | deployment snapshot and capacity preflight |
 | `scripts/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
 | `scripts/foundry_backoff.py` | LiteLLM integration of admission: dispatch, retries, callbacks |
+| `scripts/foundry_response.py` | typed decisions on dispatch failures: what may be resent (429, a proven pre-stream 503) and what never is |
 | `scripts/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |
 | `scripts/foundry_counting.py` | bounded worker threads that count large request bodies |
 | `scripts/foundry_budget.py`, `scripts/foundry_estimate.py`, `scripts/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |

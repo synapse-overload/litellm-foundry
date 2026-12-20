@@ -1,9 +1,15 @@
 # LiteLLM integration contract
 
-**Decision: do not expand retries.** Dispatch returning a stream is not the
-last point at which LiteLLM can resend inference. A zero router default is not
-a ceiling. A successful client result is not proof that its usage was settled.
-These are observations to resolve, not behavior to preserve.
+**Decision: the controller is the only retry owner for managed Responses and
+Chat routes.** Dispatch returning a stream was not the last point at which
+LiteLLM could resend inference, and a zero router default is not a ceiling, so
+the router's retries, its stream replay and request-selected fallbacks are
+switched off or removed, each by a control that a test proves alone. The
+controller resends a 429 and a 503 proven to precede any stream, nothing else.
+A successful client result is still not proof that its usage was settled. The
+observations below record what the pinned release did and how each layer is
+controlled now. Transport-level resends (a redirect, session and connection
+recovery) are limits, not features.
 
 ## Scope and evidence
 
@@ -62,10 +68,10 @@ Paths in the source column are relative to the tagged `litellm` package.
 | Boundary | Evidence and decision | Source or executable check |
 | --- | --- | --- |
 | Startup and precedence | The launcher selects the Python gateway, one worker and a temporary configuration. This does **not** disable the Rust router core. The proxy loader filters router keys. The tests check that the shipped keys are accepted and use asynchronous-only router settings. Keep configuration generation local. | [Launcher](../scripts/proxy.py), [entry point](../scripts/foundry_proxy_server.py), `proxy/proxy_server.py:7528`, `router.py:_core_class` |
-| Admission | Only `aresponses` and `acompletion` with a uniquely resolved deployment are admitted. Unknown routes pass through; a failed lookup is not cached. Local caps lower snapshot limits. Keep queue, estimation, budgets, fairness and 429 scheduling in the controller. Generic pre-checks remain enabled, not the optional `enforce_model_rate_limits` limiter. | [Policy](../litellm.policy.yaml), [route generation](../scripts/foundry_deployments.py), [wrapper](../scripts/foundry_backoff.py), `RouteLimitTests` |
+| Admission | Only `aresponses` and `acompletion` with a uniquely resolved deployment are admitted. Unknown routes pass through; a failed lookup is not cached. Local caps lower snapshot limits. Keep queue, estimation, budgets, fairness and 429 and proven 503 scheduling in the controller. Generic pre-checks remain enabled, not the optional `enforce_model_rate_limits` limiter. | [Policy](../litellm.policy.yaml), [route generation](../scripts/foundry_deployments.py), [wrapper](../scripts/foundry_backoff.py), `RouteLimitTests` |
 | Selection and health | One entry per alias, no configured fallback chain. The observed router used `simple-shuffle`, five-second cooldown and no response cache. A single 401 made the immediate second call return a local 429 without another send or token charge under zero wait. Do not treat this as an upstream throttle. The single-deployment 1,000-failure rule is not universal. | `rust/crates/router-core/src/health.rs:is_cooldown_required`, `ratio_cools`, `LifecycleTests.test_authentication_cooldown_does_not_send_or_charge_the_next_call` |
-| Retry precedence | Request `num_retries` overrides the initial router budget in both directions. A group policy can supersede global policy; exception-specific fields and deployment overrides also matter. A 403 mapped to a generic adapter error in the direct control; a status alone does not determine retry eligibility. Do not rely on the default alone. | `rust/crates/router-core/src/call.rs:1082`, `retry.rs:retries_for`, `should_retry`, `router_rust/invoke/shaping.py:stamp_deployment_num_retries` |
-| Timeouts | Admission's 180-second default bounds waiting for dispatch, not total execution. With deployment timeout 2.5, request timeout 8 and stream timeout 4 seconds, the Responses adapter received timeout 8 complete / 4 streaming; Chat received 8 and a separate stream timeout of 4. Neither field reached the upstream body. A stalled read returned 408 after up to three sends. Do not equate the router's observed 6,000-second timeout attribute with a wire deadline. | `router_rust/invoke/shaping.py:_set_timeouts`, `LifecycleTests.test_timeout_precedence_at_adapter_boundary`, `ProxyContractTests` |
+| Retry precedence | Request `num_retries` overrides the route's and the router's budget in both directions, except that a `retry_policy` field replaces the budget for its error class unless the request sets zero. Measured for unary calls and streams: the route's budget, the router's and the policy each end the default retries alone; only the policy also stops a positive request budget. A group policy can supersede global policy. A 403 mapped to a generic adapter error in the direct control; a status alone does not determine retry eligibility. **Decision:** all three are zero, and the controller pins the request's budget to zero and removes the request's fallback and override keys, for admitted routes only. Do not rely on the default alone. | `rust/crates/router-core/src/call.rs:1082`, `retry.rs:retries_for`, `should_retry`, `router_rust/invoke/shaping.py:stamp_deployment_num_retries`, `proxy/route_llm_request.py:per_request_router_settings`, `test_each_router_control_alone_ends_the_default_retries` |
+| Timeouts | Admission's 180-second default bounds waiting for dispatch, not total execution. With deployment timeout 2.5, request timeout 8 and stream timeout 4 seconds, the Responses adapter received timeout 8 complete / 4 streaming; Chat received 8 and a separate stream timeout of 4. Neither field reached the upstream body. A stalled read returned 408 after up to three sends under the former policy, one now. Do not equate the router's observed 6,000-second timeout attribute with a wire deadline. | `router_rust/invoke/shaping.py:_set_timeouts`, `LifecycleTests.test_timeout_precedence_at_adapter_boundary`, `ProxyContractTests` |
 | Transport and caching | Delegate connection management. The default transport selector chose aiohttp; HTTP (Hypertext Transfer Protocol) version 2 or explicit settings can change it. Async handlers are cached by provider and parameters. Two identical prompts caused two admissions, sends and settlements. A client cache is not an answer cache. See [transport controls](../tests/test_adapter_transport.py) for distinct connection, write and pool failures. | `llms/custom_httpx/http_handler.py:should_use_aiohttp_transport`, `get_async_httpx_client`, `LifecycleTests.test_repeated_prompts_preserve_controls_without_caching` |
 | Translation | Responses preserved `store: false`, reasoning effort and output limit. Converted Chat mapped `reasoning_effort` and `max_completion_tokens` to `reasoning.effort` and `max_output_tokens`. Native Chat preserved the Chat limit. Leave translation to LiteLLM; validate output separately from usage. | `LifecycleTests`, [terminal results](admission-control.md#adapter-evidence-litellm-11133) |
 | Cancellation | With `cancel_on_disconnect`, an injected disconnect after receipt but before headers produced 499 and one abandoned charge. Cancelling during a router wait stopped the resend. Cancellation before dispatch releases local work; after dispatch a late usage callback or lease expiry can retire the reservation. Cancelling a direct iterator is not equivalent to a proxy disconnect. | `proxy/common_request_processing.py:4134`, `LifecycleTests`, `SettlementTests`, [admission](../scripts/foundry_admission.py) |
@@ -73,6 +79,11 @@ Paths in the source column are relative to the tagged `litellm` package.
 | Background work and privacy | LiteLLM schedules logging and stream cleanup independently of the client. A completed request does not imply callbacks have drained. The launcher stops the optional writer in `finally`. Keep body logging off; reports contain fixed scenario labels, counts, status and event categories, not request content or secrets. Synthetic failures still generate diagnostics on standard error. | `proxy/common_request_processing.py:5625`, `router_rust/invoke/streaming.py:_record_in_background`, [writer](../scripts/telemetry_writer.py) |
 
 ## What the trace disproved
+
+Items 1 to 4 describe the router's former policy (budget two). The *Resolution*
+line of each says what the shipped settings do now; the former behavior is
+still reproduced in [route tests](../tests/test_foundry_routes.py) as the
+"former policy" so that a pin change cannot silently bring it back.
 
 1. **A handoff is not a replay barrier.** In `early`, send a created event then
    an error without text, followed by a healthy stream on the next send. The
@@ -84,15 +95,23 @@ Paths in the source column are relative to the tagged `litellm` package.
    the error prevented replay in the tested Responses and converted Chat cases.
    `router_rust/invoke/streaming.py:_responses_stream_retries` checks held output,
    tool-call state and error type, not the controller's handoff flag.
+   *Resolution:* the stream's retry budget is the same one, so the route,
+   router and policy settings and the request's pinned zero give one send on all
+   three routes (Responses: a failed event in a 200 stream; Chat: 500).
 2. **Zero is only a default.** With a 503 then success, a request specifying
    `num_retries: 1` caused two sends even under the zero-default control on all
    routes. Conversely, request zero stopped recovery under the shipped settings.
    No retry parameter was forwarded in the tested upstream bodies.
+   *Resolution:* the retry policy's default field is zero, which a positive
+   request budget cannot beat, and the controller sets the request budget to
+   zero anyway, also against the `x-litellm-num-retries` header.
 3. **Hint units matter.** With `Retry-After: 3` the router scheduled at least
    three seconds before retrying 503. With only `retry-after-ms: 3000` it
    scheduled less. This measures requested sleep, not elapsed time. The Rust
    retry code caps honored provider delays at 60 seconds. A scheduled wait is
    not itself proof of another send. See [status and usage evidence](admission-control.md#adapter-evidence-litellm-11133).
+   *Resolution:* the router no longer waits or resends a 503. The controller
+   reads all three hint headers, longest valid first.
 
 4. **No configured fallback does not mean no fallback.** In the authenticated
    [lifespan probe](../tests/adapter_runtime.py), first send a successful stream.
@@ -101,12 +120,26 @@ Paths in the source column are relative to the tagged `litellm` package.
    returned 200 after sending to both aliases. Across both requests the primary
    had two admissions, the backup none. The backup's capacity was not checked
    by the controller. This used the synthetic master-key path, not a claim about
-   what Copilot sends or all proxy access modes.
+   what Copilot sends or all proxy access modes. *Resolution:* the controller
+   removes `fallbacks`, `context_window_fallbacks`, `content_policy_fallbacks`,
+   `model_group_retry_policy` and `max_retries` from a managed request, and the
+   retry and fallback settings (only those) from its `router_settings_override`,
+   so the same request sends once and the backup is never
+   admitted. `user_config` and `api_base` in a body are refused by LiteLLM's own
+   request check, and the policy file may not configure fallbacks.
 5. **Adapter calls are not wire counts.** With either router budget a same-origin
    307 followed by 200 produced two received request bodies for one adapter call
    on each route. Separately, an owned Responses handler recovered a simulated
    `ConnectError` with a fresh client, then closed it. The caller-owned control
    did not. Two transport attempts do **not** establish two accepted requests.
+   *Resolution:* not controlled. No per-route setting exists: the HTTP handler
+   follows redirects by default, the "Session is closed" resend happens before
+   any bytes are written (`aiohttp_transport.py:handle_async_request`) and the
+   owned-client recovery follows a connect error, which precedes the write
+   (`http_handler.py:AsyncHTTPHandler.post`). A redirect answers instead of
+   processing, so only its target runs the inference. Documented as a limit; the
+   probe keeps reporting the two bodies. Monkeypatching LiteLLM would trade this
+   for a worse risk.
 6. **Local concurrency can resemble an Azure throttle.** With one explicit
    router slot, zero controller wait and a Chat stream held before its terminal
    usage, a competing call was admitted but returned 429 before the adapter.
@@ -116,15 +149,43 @@ Paths in the source column are relative to the tagged `litellm` package.
    request charge and applies backoff. Responses let the second call through.
    The deliberate one-slot override is not a claim that the shipped limits bind.
 
-**Release condition for future retry work:** choose the controller as sole
-inference retry owner. Before enabling another retry class, demonstrate that
-request overrides, deployment settings, fallback, redirects, conversion failures
-and pre-content recovery cannot create unadmitted sends. Require no replay after
-handoff, admission against each actual target, no Azure charge for an unsent
-local refusal, and correct accounting for late usage. Separate proven connection
-failures from ambiguous delivery. If a mechanism cannot be controlled, keep that
-path ineligible. The current pin fails this condition. The probes document it
-without changing production policy or asserting that a defect must remain.
+7. **A comma in `model` fans out around the wrapper.** `route_request`
+   sends an `acompletion` whose model contains a comma to every listed
+   deployment (`abatch_completion`, or `abatch_completion_fastest_response` when
+   `fastest_response` is set) before any router lookup of a single group, so no
+   admission applies and the client's `num_retries` and `fallbacks` stay intact.
+   The wrapper refuses such a name with 400 `unsupported_model_list` before
+   `dispatch`; a failed single-route lookup is the other way into its
+   pass-through, and that branch also removes the retry controls. The route tests
+   post a list on Responses and Chat and count zero sends.
+8. **A 503 number in a stream is not an HTTP 503.** A Responses error event
+   (or `response.failed`) whose `code` is all digits, such as `"503"`, makes
+   LiteLLM build a 503 error and record 503 as the provider's own status
+   (`status` and `status_code` fields in the event are ignored). The Responses
+   route returns the event inside the 200 stream, converted Chat raises it
+   wrapped as a mid-stream failure, and native Chat raises a connection error, so
+   nothing is resent on this pin, but the status alone looked identical to a
+   real answer (route test `test_a_numeric_503_inside_a_stream_error_is_never_replayed`). A 503 is therefore proven only when an `httpx.HTTPStatusError`
+   for a 503 response is among its causes, which every real pre-stream 503 has on
+   all three routes.
+9. **`disable_fallbacks` is a router-only key.** It is in the router's routing
+   keys, so the deployment call never sends it; true, it ends the fallback walk
+   and mid-stream replay. The controller sets it on managed requests when a
+   router exists.
+
+**Release condition for retry work (met for these routes at this pin):** the
+controller is the sole inference retry owner. Before enabling another retry
+class, demonstrate that request overrides, deployment settings, fallback,
+redirects, conversion failures and pre-content recovery cannot create unadmitted
+sends. Require no replay after handoff, admission against each actual target, no
+Azure charge for an unsent local refusal, and correct accounting for late usage.
+Separate proven connection failures from ambiguous delivery. If a mechanism
+cannot be controlled, keep that path ineligible. The controls above satisfy this
+for the router's retries, stream replay and request-selected fallbacks, and the
+only 503 resend needs positive evidence. The redirect and the two connection
+recoveries remain uncontrolled, with the reasons given in finding 5, and a pin
+change must re-check them. The probes document what the former policy did
+without asserting that a defect must remain.
 
 ## Coverage matrix
 
@@ -137,7 +198,7 @@ three columns of the trace to compare are admissions, adapter calls and sends.
 | --- | --- |
 | Configuration | **Verified:** [runtime](../tests/adapter_runtime.py) loads the generated file with the real proxy loader, synthetic key and temporary home. See precedence below. The exact Rust build is unverified. |
 | Lifecycle | **Verified:** startup → authenticated streaming request → one received body → one successful settlement → fallback control → lifespan exit → event-loop shutdown. Not a live server restart test. |
-| Retry and fallback | **Verified:** [probe](../tests/adapter_probe.py) scenarios `deployment` and `group` each raised a zero default to one retry on 500. `client` setting `max_retries: 1` alone did not. `redirect` crossed the transport boundary twice. See findings 1–5. |
+| Retry and fallback | **Verified:** [probe](../tests/adapter_probe.py) rows with `former_router_policy` true reproduce the router's own retries; with it false, each of `deployment`, `group`, `client`, `override` and every status row sends once per admission, except `unavailable` (three admissions) and `throttle`. A route or group setting is overridden by the controller's request budget of zero; startup rejects configured fallbacks. `redirect` still crossed the transport boundary twice. [Runtime](../tests/adapter_runtime.py) loads the generated file and checks the effective budgets, no fallbacks and no send to a second target. See findings 1–5. |
 | Timeouts | **Verified:** [deadline tests](../tests/test_adapter_transport.py) saw 408 after one stalled send with `total_timeout`, but 400 and no admission for that option on a stream. An idle read after content failed inside a 200 stream, without replay. |
 | Pooling | **Verified:** injected connect, write, read and pool timeouts and remote protocol errors did not resend in the direct Responses control. A single-slot httpx pool timed out while held, reused a released socket and replaced it after orderly server close. Not a measurement of aiohttp under provider load. |
 | Cancellation | **Verified:** counting, queue, pre-dispatch refund, post-send abandonment and cancellation during backoff have separate tests. [Real app disconnect](../tests/test_adapter_concurrency.py) after first body retained the charge on all routes, freed the slot and allowed the next call. Remote cancellation remains unknown. |
@@ -148,7 +209,7 @@ three columns of the trace to compare are admissions, adapter calls and sends.
 | Conversation | **Verified:** a returned Responses identifier round-tripped to the upstream identifier and known prior context. Earlier instructions were not copied. Chat history was supplied explicitly. Provider-side persistence is unverified. |
 | Streaming | **Verified:** [route tests](../tests/test_foundry_routes.py) distinguish read-ahead, first body, terminal event and callbacks. No replay after tested visible text or tool arguments. Empty, filtered, incomplete and refusal paths do not all yield usable client output. |
 | Usage | **Verified:** 25 input including 10 cached and 7 output including 4 reasoning cost 32 locally on six route/stream combinations. Missing, estimated, interrupted and reported usage remain distinct. Provider billing is unverified. |
-| Errors | **Verified:** under shipped settings 408, 409, 502 and 504 retried in the Responses control, 422 did not, 529 surfaced as 503. Provider retry hints used `llm_provider-` headers. Error events after headers can leave status 200. |
+| Errors | **Verified:** with the former policy 408, 409, 502 and 504 were resent by the router and 422 was not; under the shipped settings none is resent (one send each), and a 529, which LiteLLM reports as 503, is not resent either. A 503 is resent only when LiteLLM recorded it as the provider's own status and no stream existed. Provider retry hints used `llm_provider-` headers; the failure hook replaces them with the controller's for a 429 and for such a 503. Error events after headers can leave status 200. |
 | Callbacks | **Verified:** [identity tests](../tests/test_foundry_backoff.py) compete terminal callbacks in both orders; duplicate, foreign, late and shared-identifier events cannot retire a different tagged attempt. The first eligible settlement wins, which can lose later usage in finding 1. A success callback can also signal disconnect. |
 | Cache and state | **Verified:** [transport tests](../tests/test_adapter_transport.py) use a private clock for client reuse, parameter separation, expiry and deferred closure. Repeated prompts still sent twice. **Source:** local route and continuation caches have different lifetimes; see below. |
 | Diagnostics | **Verified:** no synthetic input or authentication marker in captured default runtime output on success and recovered fallback. [Telemetry tests](../tests/test_telemetry_writer.py) exercise rotation and loss. This does not certify debug logs, arbitrary exception messages or other sinks. |
@@ -167,9 +228,10 @@ three columns of the trace to compare are admissions, adapter calls and sends.
   the shell or package state of a running proxy.
 - The [policy](../litellm.policy.yaml) installs the controller, retains unsupported
   parameters for validation (`drop_params: false`), disables message logging and
-  enables disconnect handling. Runtime: pre-call checks on, `num_retries: 2`,
-  `RateLimitErrorRetries: 0`, `allowed_fails: 3`, cooldown 5 seconds, no background
-  health routing, weighted failover or mid-stream continuation. `max_fallbacks: 5`
+  enables disconnect handling. Runtime: pre-call checks on, `num_retries: 0`,
+  every route `num_retries: 0`, `retry_policy` zero for rate limits, 503 and the
+  default, `allowed_fails: 3`, cooldown 5 seconds, no background health routing,
+  weighted failover or mid-stream continuation. `max_fallbacks: 5`
   is a chain budget, not a list of targets. Model info refresh interval 300 seconds
   is a setting, not proof that a periodic fetch occurred.
 - `router_rust/invoke/shaping.py` resolves normal timeout from request, service
@@ -180,7 +242,9 @@ three columns of the trace to compare are admissions, adapter calls and sends.
   [admission settings](../scripts/foundry_admission.py) for queue and estimate
   controls. A request explicitly setting zero retries suppressed a deployment
   retry in the tested 500 case; group `DefaultRetries` and matching error fields
-  must be checked separately (`retry.rs:retries_for`).
+  must be checked separately (`retry.rs:retries_for`). The policy file may not
+  set any of them: `load_policy` rejects fallbacks, a nonzero `num_retries`, a
+  nonzero retry policy, a group retry policy and mid-stream continuation.
 - `router_rust/steps/precall.py` supplies token, context and parameter facts for
   selection. `router_rust/invoke/slots.py` separately caches a per-deployment
   concurrency limit: explicit limit, requests per minute, six per thousand tokens

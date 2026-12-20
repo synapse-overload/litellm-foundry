@@ -11,7 +11,8 @@
 #   max_wait_seconds: 180          # from arrival to dispatch, counting and
 #                                  # retries included; 0: now or not at all
 #   max_retries: 5                 # sends after the first one that this proxy
-#                                  # makes after a 429, 0-100; 0: never resend.
+#                                  # makes after a 429 or, at most twice, a
+#                                  # pre-stream 503, 0-100; 0: never resend.
 #                                  # The wait limit above ends a request sooner
 #   max_queue: 64                  # waiting requests per deployment
 #   output_reservation: observed   # observed | maximum | none
@@ -28,12 +29,28 @@
 
 router_settings:
   enable_pre_call_checks: true
-  num_retries: 2
-  # The admission controller in scripts/foundry_backoff.py owns TPM/RPM limits
-  # and 429 retries. LiteLLM's enforce_model_rate_limits check is not used: it
-  # keys usage by UTC minute and would compete with the controller.
+  # The admission controller in scripts/foundry_backoff.py is the only owner of
+  # retries and of TPM/RPM limits: it admits every send to Azure, so LiteLLM's
+  # router must never resend by itself (before or after a stream is returned),
+  # or the controller would count one send where Azure saw several. This model
+  # list holds only the generated Responses and Chat routes. Three controls
+  # agree, and tests check each alone:
+  #   - each generated route has num_retries: 0 (scripts/foundry_deployments.py);
+  #   - the router default below, which routes without their own setting use;
+  #   - retry_policy: a policy field also beats a client's positive request
+  #     num_retries. The controller additionally removes a client's retry and
+  #     fallback keys from managed requests (also inside a key's router
+  #     settings), and refuses a comma-separated model list, which LiteLLM
+  #     would send to every listed deployment without admission.
+  # Do not add fallbacks or raise these numbers: nothing would admit the
+  # extra sends. The controller retries 429 and a proven pre-stream 503 itself.
+  # LiteLLM's enforce_model_rate_limits check is not used either: it keys usage
+  # by UTC minute and would compete with the controller.
+  num_retries: 0
   retry_policy:
     RateLimitErrorRetries: 0
+    ServiceUnavailableErrorRetries: 0
+    DefaultRetries: 0
 
 litellm_settings:
   callbacks: [scripts.foundry_backoff.handler]

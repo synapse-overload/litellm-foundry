@@ -59,6 +59,7 @@ def load_policy(
 
     admission = config.pop("foundry_admission", None)
     _check_admission(admission)
+    _check_retry_ownership(config)
 
     return config, _normalize_caps(policy.get("local_caps", {})), admission
 
@@ -78,6 +79,50 @@ def _check_admission(admission: Any) -> None:
                 f"foundry_admission.deployments: {name!r} is not a deployment name."
             )
         settings_for(admission, name)
+
+
+# LiteLLM settings with which the router could resend a request, or send it to
+# another group, without the admission controller admitting that send.
+_FALLBACK_SETTINGS = (
+    "fallbacks",
+    "context_window_fallbacks",
+    "content_policy_fallbacks",
+    "default_fallbacks",
+)
+
+
+def _check_retry_ownership(config: dict[str, Any]) -> None:
+    """Reject settings that would give LiteLLM retries of its own.
+
+    The admission controller is the only owner of retries. A second owner
+    would send to Azure without an admission, so the policy may not enable one;
+    a mistake stops startup instead of silently multiplying sends.
+    """
+    for section in ("router_settings", "litellm_settings"):
+        settings = config.get(section)
+        if not isinstance(settings, dict):
+            continue
+
+        def reject(key: str, section: str = section) -> None:
+            raise ValueError(
+                f"{section}.{key} would let LiteLLM resend requests that the "
+                "admission controller never admitted; retries belong to "
+                "foundry_admission.max_retries."
+            )
+
+        for key in _FALLBACK_SETTINGS:
+            if settings.get(key):
+                reject(key)
+        if settings.get("num_retries") not in (None, 0):
+            reject("num_retries")
+        if section == "router_settings":
+            if settings.get("model_group_retry_policy"):
+                reject("model_group_retry_policy")
+            if settings.get("enable_mid_stream_fallback_continuation"):
+                reject("enable_mid_stream_fallback_continuation")
+            retry_policy = settings.get("retry_policy")
+            if isinstance(retry_policy, dict) and any(retry_policy.values()):
+                reject("retry_policy")
 
 
 def _normalize_caps(caps: Any) -> dict[str, dict[str, int]]:
@@ -382,6 +427,10 @@ def _route(row: Row, caps: dict[str, int], notes: list[str]) -> dict[str, Any]:
         "model": f"azure/{name}",
         "api_base": "os.environ/FOUNDRY_BASE_URL",
         "api_key": "os.environ/AZURE_API_KEY",
+        # The admission controller owns retries, so the router must not resend
+        # on its own, before or after a stream is returned. This is the route's
+        # own budget; see the router policy and docs/admission-control.md.
+        "num_retries": 0,
         **row["limits"],
     }
 

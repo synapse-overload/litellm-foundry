@@ -291,7 +291,7 @@ class Reservation:
     tagged: bool = False
     # Whether another live reservation has had the same call id.
     call_id_shared: bool = False
-    # The 429s that this request's earlier attempts already handled.
+    # The 429s and 503s that this request's earlier attempts already handled.
     earlier_errors: tuple[BaseException, ...] = ()
     # Tells who counted a stream's usage, once it has ended; None if unknown.
     usage_origin: Callable[[], UsageOrigin] | None = None
@@ -1221,6 +1221,8 @@ class AdmissionController:
     # By token, which is unique to one attempt.
     reservations: dict[str, Reservation] = field(default_factory=dict)
     by_call_id: dict[str, Reservation] = field(default_factory=dict)
+    # Requests no deployment owns, such as a refused list of models.
+    counters: Counter[str] = field(default_factory=Counter)
     _arrivals: int = 0
     _leases_checked: float = -math.inf
 
@@ -1240,6 +1242,10 @@ class AdmissionController:
         created = Deployment(name, tpm=tpm, rpm=rpm, settings=settings, controller=self)
         self.deployments[name] = created
         return created
+
+    def count(self, name: str) -> None:
+        """Add one to a counter of requests that belong to no deployment."""
+        self.counters[name] += 1
 
     def next_arrival(self) -> int:
         self._arrivals += 1
@@ -1306,6 +1312,7 @@ class AdmissionController:
         self.expire_leases(self.clock.now())
         return {
             "process_model": "single process; accounting is not shared between proxies",
+            "counters": dict(sorted(self.counters.items())),
             "deployments": {
                 name: deployment.snapshot()
                 for name, deployment in sorted(self.deployments.items())
