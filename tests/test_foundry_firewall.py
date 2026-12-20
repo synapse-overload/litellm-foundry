@@ -537,6 +537,82 @@ class FirewallTests(unittest.TestCase):
             self.azure.acl["ipRules"], [*unrelated, {"value": OLD + "/32"}]
         )
 
+    def test_explained_quota_failure_leaves_the_journal_and_next_deploy_working(self):
+        self.remember()
+        stderr = json.dumps(
+            {
+                "error": {
+                    "code": "DeploymentFailed",
+                    "message": "wrapper with SECRET-DETAIL",
+                    "details": [{"code": "InsufficientQuota", "message": "SECRET"}],
+                }
+            }
+        )
+        attempts = []
+
+        def deploy(command, subscription, output="json"):
+            if command[:2] == ["group", "exists"]:
+                return True
+
+            if command[:2] == ["resource", "list"]:
+                return [ACCOUNT_ID]
+
+            if command[:3] != ["deployment", "group", "create"]:
+                # Recovery asks about earlier deployments.
+                return self.azure(command, subscription, output)
+
+            attempts.append(command[command.index("--name") + 1])
+
+            if len(attempts) == 1:
+                self.azure.deployment_status[attempts[0]] = "Failed"
+                self.azure.operations[attempts[0]] = []
+                raise transport.AzureError(
+                    "Azure CLI operation az deployment group create failed: " + stderr,
+                    transport.error_entries(stderr),
+                )
+
+        args = foundry.parser().parse_args(
+            [
+                "deploy",
+                "--subscription",
+                SUB,
+                "--resource-group",
+                GROUP,
+                "--name",
+                NAME,
+                "--public-ip",
+                NEW,
+                "--capacity",
+                "10",
+                "--allow-existing-account",
+            ]
+        )
+
+        with (
+            mock.patch.object(foundry_account, "ROOT", self.root),
+            mock.patch.object(transport, "az", side_effect=deploy),
+            redirect_stdout(StringIO()),
+        ):
+            with self.assertRaises(foundry.FoundryError) as error:
+                foundry_deploy.deploy(args)
+
+            message = str(error.exception)
+            pending = json.loads(self.state_path().read_bytes())["pending"]
+
+            # The cause is explained, Azure's own text is not repeated, and the
+            # journal still records the interrupted request.
+            self.assertIn("InsufficientQuota (quota exhausted)", message)
+            self.assertNotIn("SECRET", message)
+            self.assertEqual(pending, {"deployment": attempts[0], "new": NEW})
+
+            foundry_deploy.deploy(args)
+
+        state = json.loads(self.state_path().read_bytes())
+
+        self.assertEqual(len(attempts), 2)
+        self.assertNotEqual(attempts[0], attempts[1])
+        self.assertEqual((state["managed"], state["pending"]), (NEW, None))
+
     def test_interrupted_arm_does_not_adopt_unconfirmed_rule_or_race_running_write(
         self,
     ):

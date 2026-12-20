@@ -19,6 +19,7 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `scripts/foundry_{deploy,keys,quotas,sync}.py` | one command group each |
 | `scripts/foundry_firewall.py` | IP rule replacement and the deployment journal |
 | `scripts/foundry_azure.py` | the only place that runs Azure CLI |
+| `scripts/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |
 | `scripts/foundry_deployments.py`, `scripts/foundry_capacity.py` | deployment snapshot and capacity preflight |
 | `scripts/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
 | `scripts/foundry_redirects.py` | keeps Azure credentials from following a redirect to another origin (wraps httpx; fails at startup if httpx changed) |
