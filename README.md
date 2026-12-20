@@ -129,7 +129,9 @@ With `uv run proxy start` or `uv run proxy launch`, an
 Responses or Chat Completions request may be sent to Azure. Each deployment has
 its own budget, queue and counters, so one full queue never holds up another.
 [docs/admission-control.md](docs/admission-control.md) records the design, the
-facts it relies on, and its limitations.
+facts it relies on, and its limitations. An admission is not a count of upstream
+sends: LiteLLM can retry internally, even while reading a returned stream.
+See the [integration contract and upgrade checks](docs/litellm-contract.md).
 
 - **Budget.** The TPM and RPM limits in the deployment snapshot, lowered by any
   local cap, are the starting estimate. Usage is counted in sliding windows of
@@ -170,7 +172,8 @@ facts it relies on, and its limitations.
   or restores it. Without a configured limit, the highest one Azure has
   reported takes its place. An older response never overrides a newer one.
 - **Queue.** A request that does not fit waits in its deployment's queue (64
-  requests by default) for up to three minutes, including any retries. The queue
+  requests by default) for up to three minutes, including waits for proxy retries.
+  This is not an end-to-end timeout on LiteLLM or the upstream service. The queue
   shares capacity between conversations by fair queueing, identified by the
   request's `prompt_cache_key`, and keeps arrival order within a conversation.
   Requests without a key count as one conversation. Priority grows with waiting
@@ -182,7 +185,7 @@ facts it relies on, and its limitations.
 
 | Situation | Response |
 | --- | --- |
-| The request fits now, or within the wait limit | Sent to Azure unchanged |
+| The request fits now, or within the wait limit | Dispatched to LiteLLM for routing and translation |
 | No capacity within the wait limit, or the queue is full | HTTP 429 `queue_timeout` or `queue_full`, with `Retry-After` and `retry-after-ms` |
 | A cooldown after an Azure 429 outlasts the wait limit | HTTP 429 `deployment_cooling_down`, at once, with the same headers |
 | Azure refused the request and it cannot be retried in time | Azure's own 429, with a retry time that also covers the proxy's queue |
@@ -212,8 +215,10 @@ reduced limit, backend capacity, or other. The proxy honors `Retry-After` and
 Without a hint it backs off exponentially with jitter, from one or two seconds
 up to a minute; 429s from one burst count as one step. The cooldown is shared
 by the deployment's requests, and the retried request keeps the priority it had
-earned by waiting. The proxy retries only before a
-response stream starts, and LiteLLM's router does not retry 429s itself.
+earned by waiting. The controller stops retrying when dispatch returns. The
+shipped router policy disables its own rate-limit retries, but that does not
+prevent [other resends](docs/litellm-contract.md#what-the-trace-disproved),
+including recovery before the first generated content and request-selected fallbacks.
 Launching an exported config with the stock `litellm` command does not install
 any of this behavior.
 
@@ -222,8 +227,9 @@ deployment's configured and effective limits, local and Azure-reported
 remaining capacity, queue depth and wait times, active reservations, estimator
 accuracy, and counters such as 429 kinds, cancellations and continuations. It
 accepts the same `--port` and `--existing-proxy-key` options as `check`. Local
-usage covers `window_seconds` (61), and `retries` counts attempts actually sent
-again. The proxy logs refusals and Azure 429s as JSON on stderr. Set
+usage covers `window_seconds` (61), and `retries` counts controller redispatches,
+not every send to Azure. A local Chat slot refusal can also appear as an upstream
+429. The proxy logs refusals and 429s as JSON on stderr. Set
 `FOUNDRY_ADMISSION_LOG_LEVEL` before starting it to log more: `INFO` adds
 requests that had to queue and their admission, `DEBUG` also those admitted at
 once and every settlement. Logs and diagnostics contain counts and codes only,

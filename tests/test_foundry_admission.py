@@ -392,7 +392,11 @@ class FairnessTests(AdmissionTestCase):
                 d.settle_success(running, 5_000, 1_000, None)
 
         self.assertEqual(head.result().admitted_at, 1005.0)
-        await settle()
+        for small in smalls:
+            self.assertTrue(small.done())
+            with self.assertRaises(AdmissionRejected) as caught:
+                await small
+            self.assertEqual(caught.exception.code, "queue_timeout")
 
     async def test_a_waiter_that_cannot_delay_the_head_starts_at_once(self):
         """Backfill does not stop just because the head awaits a settlement.
@@ -820,7 +824,10 @@ class CancellationAndExpiryTests(AdmissionTestCase):
 
         await self.clock.advance(10)
         self.assertTrue(head.done())
-        self.assertTrue(behind.done())
+        with self.assertRaises(AdmissionRejected) as caught:
+            await head
+        self.assertEqual(caught.exception.code, "queue_timeout")
+        self.assertEqual(behind.result().admitted_at, 1000.0)
         self.assertEqual(d.waiters, [])
 
     async def test_a_waiter_held_back_by_a_head_starts_when_that_expires(self):

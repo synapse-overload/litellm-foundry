@@ -15,11 +15,20 @@ evidence at the boundary where that assumption could break:
 | --- | --- |
 | The Responses adapter exposes stream headers, and its callback settles reported usage | `uv run --locked test tests.test_foundry_backoff.AzureAdapterContractTests` |
 | The generated routes (Responses, Chat converted to Responses, native Chat) report Azure's headers, settle their own usage under a shared call id, and tell Azure's usage from LiteLLM's estimate | `uv run --locked test tests.test_foundry_routes` |
+| Tool history, usage details, transport ownership, slot release and disconnect recovery | `uv run --offline --locked test tests.test_adapter_protocol tests.test_adapter_transport tests.test_adapter_concurrency` |
+| Authenticated fallback, effective policy and shutdown with synthetic configuration | `uv run --offline --locked python -m tests.adapter_runtime` in its own process; review targets versus admissions and surviving tasks, not just the exit code |
 | A cancellation, retry, refusal, late header or callback changes local state correctly | The matching case in `tests.test_foundry_backoff`, `tests.test_foundry_admission` or `tests.test_foundry_budget`, with the fake clock |
 | A scheduling change keeps its invariants and its throughput | `uv run --locked test tests.test_admission_stress tests.test_admission_simulation` |
 | Large bodies are counted off the event loop, within the queue's limits | `uv run --locked test tests.test_foundry_counting` |
 
-For a pin change, run all of these even if the unit tests pass, and check the
+For a pin change, follow the [integration contract](../../../docs/litellm-contract.md#upgrade-gate).
+Run `uv run --offline --locked python -m tests.adapter_probe BASELINE` on the old
+lock, then the same command with `CANDIDATE --compare BASELINE` on the new lock.
+Use new private output paths. Review every difference, including improvements;
+unchanged known defects are not proof that expanding retries is safe. Distinguish
+handoff, first client body and first generated delta when checking stream replay.
+
+Run all of the above even if the unit tests pass, and check the
 LiteLLM internals the proxy depends on. A changelog will not announce changes
 to them:
 

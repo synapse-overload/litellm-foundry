@@ -888,6 +888,26 @@ class AttemptIdentityTests(BackoffTestCase):
                     self.assertEqual(self.controller.by_call_id, {})
                     self.assertEqual(sum(self.used(m) for m in set(models)), 289)
 
+    async def test_competing_terminal_callbacks_retire_only_their_own_attempt(self):
+        for first in ("success", "failure"):
+            with self.subTest(first=first):
+                self.configure(first)
+                body, other = self.request(), self.request()
+                await self.stream(first, body)
+                await self.stream(first, other)
+                success = self.finish(body, Completed("done", 25, 7))
+                failure = self.finish(body, None, "failure")
+                pair = (success, failure) if first == "success" else (failure, success)
+                await asyncio.gather(*pair)
+                self.assertEqual(len(self.controller.reservations), 1)
+                before = self.used(first)
+                await self.finish(body, Completed("late", 999, 999))
+                self.assertEqual(self.used(first), before)
+                await self.finish(other, Completed("other", 200, 8))
+                self.assertFalse(self.controller.reservations)
+                self.assertFalse(self.controller.by_call_id)
+                self.assertLess(self.used(first), before)
+
     async def test_repeated_and_foreign_callbacks_change_nothing(self):
         self.configure()
         live, done, refused = (self.request() for _ in range(3))
@@ -1286,6 +1306,52 @@ def proxy_app(handler, route):
 
 
 class AzureAdapterContractTests(BackoffTestCase):
+    async def test_direct_responses_failures_reach_dispatch_without_router(self):
+        """Count sends below the router, including a timeout after sending."""
+        deployment = self.configure(max_wait_seconds=0)
+        sends = 0
+
+        def azure(request: httpx.Request) -> httpx.Response:
+            nonlocal sends
+            sends += 1
+            if status is None:
+                raise httpx.ReadTimeout("fixture", request=request)
+            return httpx.Response(
+                status, json={"error": {"message": "fixture"}}, headers=headers
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(azure)) as client:
+            transport = AsyncHTTPHandler(client=client)
+
+            async def dispatch():
+                return await litellm.aresponses(
+                    model="azure/gpt-6.2-astra",
+                    api_base="http://127.0.0.1/openai/v1",
+                    api_key="test-only",
+                    client=transport,
+                    input="hello",
+                )
+
+            for status, headers, expected in (
+                (429, {"retry-after": "300"}, litellm.RateLimitError),
+                (503, {}, litellm.ServiceUnavailableError),
+                (503, {"retry-after": "1"}, litellm.ServiceUnavailableError),
+                (500, {}, litellm.APIError),
+                (400, {}, litellm.BadRequestError),
+                (401, {}, litellm.AuthenticationError),
+                (403, {}, litellm.APIError),
+                (None, {}, litellm.Timeout),
+            ):
+                with self.subTest(status=status, hinted=bool(headers)):
+                    sends = 0
+                    before = deployment.counters["admitted"]
+                    with self.assertRaises(expected):
+                        await self.handler.run("astra", dispatch, {"input": "hello"})
+                    self.assertEqual(sends, 1)
+                    self.assertEqual(deployment.counters["admitted"], before + 1)
+                    self.assertFalse(self.controller.reservations)
+                    await self.clock.advance(301)
+
     async def test_stream_headers_precede_usage_settlement_by_the_real_callback(self):
         """Replace only the HTTP transport, not the adapter or logging callback."""
         deployment = self.configure()
@@ -1383,10 +1449,15 @@ class ProxyIntegrationTests(BackoffTestCase):
             await limiter.async_pre_call_check(deployment)
             await upstream()
 
-            async def events():
-                yield "data: {}\n\n"
+            class Events:
+                # The proxy inspects the assembled response for tool containers.
+                completed_response: object | None = None
 
-            return events()
+                async def __aiter__(self):
+                    self.completed_response = SimpleNamespace(output=[])
+                    yield 'data: {"type":"response.completed"}\n\n'
+
+            return Events()
 
         route = AsyncMock(side_effect=lambda *_: dispatch())
         with proxy_app(self.handler, route) as app:
