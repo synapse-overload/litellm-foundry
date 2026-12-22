@@ -139,6 +139,72 @@ class MalformedHeaderTests(unittest.TestCase):
         self.assertEqual(ratelimit.retry_delay_ms(both, 0.0), 2_500)
 
 
+class MillisecondHintTests(unittest.TestCase):
+    """``x-ms-retry-after-ms`` counts milliseconds, like ``retry-after-ms``."""
+
+    def test_the_azure_header_is_read_in_milliseconds_in_any_spelling(self):
+        for name in (
+            "x-ms-retry-after-ms",
+            "X-MS-Retry-After-MS",
+            "llm_provider-x-ms-retry-after-ms",
+            "LLM_Provider-X-Ms-Retry-After-Ms",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(ratelimit.retry_delay_ms({name: "2500"}, WALL), 2500)
+
+    def test_the_longest_valid_hint_wins_across_names_and_prefixes(self):
+        raw = {
+            "retry-after": "2",
+            "llm_provider-retry-after": "9",
+            "retry-after-ms": "1500",
+            "x-ms-retry-after-ms": "4000",
+            "llm_provider-x-ms-retry-after-ms": "3000",
+        }
+        self.assertEqual(ratelimit.retry_delay_ms(raw, WALL), 9000)
+
+    def test_normalizing_headers_keeps_conflicting_hints(self):
+        """The prefixed copy of a hint must not hide a longer one."""
+        raw = {"Retry-After": "2", "llm_provider-retry-after": "30", "x": "1"}
+
+        headers = ratelimit.normalize_headers(raw)
+
+        self.assertEqual(headers["x"], "1")
+        self.assertEqual(ratelimit.retry_delay_ms(headers, WALL), 30_000)
+        # Identical copies stay one value.
+        same = ratelimit.normalize_headers({"retry-after": "2", "Retry-After": "2"})
+        self.assertEqual(same["retry-after"], "2")
+
+    def test_malformed_millisecond_hints_count_as_none(self):
+        for value in ("1.5", "-5", "soon", "", "1e3", "9" * 4_400, "604800001"):
+            for name in ("retry-after-ms", "x-ms-retry-after-ms"):
+                with self.subTest(name=name, value=value[:12]):
+                    self.assertEqual(ratelimit.retry_delay_ms({name: value}, WALL), 0)
+        # A date is only meaningful for retry-after.
+        date = format_datetime(datetime.fromtimestamp(WALL + 5, tz=UTC), usegmt=True)
+        self.assertEqual(
+            ratelimit.retry_delay_ms({"x-ms-retry-after-ms": date}, WALL), 0
+        )
+        # The longest valid hint survives an unreadable one.
+        mixed = {"x-ms-retry-after-ms": "nonsense", "retry-after": "3"}
+        self.assertEqual(ratelimit.retry_delay_ms(mixed, WALL), 3000)
+
+    def test_the_hint_reaches_the_parsed_headers(self):
+        parsed = ratelimit.parse_rate_limit_headers(
+            ratelimit.normalize_headers({"X-Ms-Retry-After-Ms": "1234"}), WALL
+        )
+        self.assertEqual(parsed.retry_after_ms, 1234)
+
+    def test_retry_headers_are_recognized_in_any_case_and_with_any_prefix(self):
+        for name in (
+            "Retry-After",
+            "llm_provider-retry-after-ms",
+            "LLM_PROVIDER-X-MS-RETRY-AFTER-MS",
+        ):
+            self.assertTrue(ratelimit.is_retry_header(name), name)
+        for other in ("x-ratelimit-reset-tokens", "retry-after-x", 5, None):
+            self.assertFalse(ratelimit.is_retry_header(other), other)
+
+
 class ClassificationTests(unittest.TestCase):
     def classify(self, message="", **headers):
         return ratelimit.classify_throttle(

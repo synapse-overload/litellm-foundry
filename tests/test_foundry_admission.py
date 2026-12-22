@@ -1180,6 +1180,21 @@ class SettingsTests(unittest.TestCase):
             AdmissionSettings.from_mapping(astra.as_dict()), astra
         )  # Round-trips through the generated configuration.
 
+    def test_retries_default_to_five_and_can_be_zero_per_deployment(self):
+        policy = {
+            "deployments": {"Astra": {"max_retries": 0}, "sol": {"max_retries": 100}}
+        }
+
+        astra = settings_for(policy, "astra")
+        sol = settings_for(policy, "sol")
+        other = settings_for(policy, "other")
+
+        assert astra is not None and sol is not None and other is not None
+        self.assertEqual(
+            (astra.max_retries, sol.max_retries, other.max_retries), (0, 100, 5)
+        )
+        self.assertEqual(AdmissionSettings().as_dict()["max_retries"], 5)
+
     def test_valid_zeros_and_empty_sections_are_kept(self):
         policy = {
             "max_wait_seconds": 0,
@@ -1226,6 +1241,13 @@ class SettingsTests(unittest.TestCase):
             ({"max_queue": 0}, "max_queue"),
             ({"max_queue": True}, "max_queue"),
             ({"max_wait_seconds": "soon"}, "max_wait_seconds"),
+            ({"max_retries": -1}, "max_retries"),
+            ({"max_retries": 101}, "max_retries"),
+            ({"max_retries": True}, "max_retries"),
+            ({"max_retries": False}, "max_retries"),
+            ({"max_retries": 2.0}, "max_retries"),
+            ({"max_retries": "3"}, "max_retries"),
+            ({"max_retries": None}, "max_retries"),
             ({"output_reservation": "all"}, "output_reservation"),
             ({"rpm_intervals_seconds": [60]}, "rpm_intervals_seconds"),
             ({"input_safety_margin": 2}, "input_safety_margin"),

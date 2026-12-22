@@ -544,7 +544,15 @@ Cancellation and ordinary errors bypass the registry. Complete responses are
 settled immediately; once a stream is handed off, its callbacks own settlement.
 
 Upstream 429s are classified as TPM, RPM, reduced limit, backend capacity, or
-other. A server hint sets the shared cooldown; without a hint, the cooldown is
+other. Three headers carry a hint: `Retry-After` (seconds, or an HTTP date),
+`retry-after-ms` and `x-ms-retry-after-ms` (milliseconds), in any case and with
+LiteLLM's `llm_provider-` prefix. [Unverified] Azure's own documentation names
+`retry-after-ms`; the `x-ms-` spelling is also read as milliseconds because
+Azure's client libraries use it. The longest valid hint wins, and a value that
+is not a whole number (or a date, for `Retry-After`), or is longer than a week,
+counts as no hint, so it neither hides another header nor the 429. When
+several copies of one name differ, all are kept and the longest valid one wins.
+A server hint sets the shared cooldown; without a hint, the cooldown is
 an exponential backoff with jitter (1 to 60 seconds) driven by consecutive
 hint-less 429s on that deployment. 429s that arrive while their burst's
 cooldown is running share one backoff step, so six requests in flight do not
@@ -553,12 +561,38 @@ refunded, because the refund wakes the queue and must not send other requests
 into the same throttle. A retried request keeps its age and its arrival number,
 though not its position: another request may have become the head meanwhile. Its
 cost is computed again, since the 429 may have revealed the limit. The controller
-stops retrying at its deadline or when dispatch returns a stream. This does not
-prevent retries inside LiteLLM's stream wrapper. If the controller runs out of
-wait budget after an upstream 429, the client gets Azure's last error, with a retry
-time no shorter than Azure's or the proxy's own. LiteLLM's own
+stops retrying at its deadline, after `max_retries` or when dispatch returns a
+stream. This does not prevent retries inside LiteLLM's stream wrapper. If the
+controller runs out of wait budget after an upstream 429, the client gets Azure's
+last error, with a retry time no shorter than Azure's or the proxy's own. LiteLLM's own
 `enforce_model_rate_limits` check is removed from the policy, so the UTC-minute
 counter no longer competes with the controller.
+
+**Retry bound.** `max_retries` (0 to 100, default 5) limits the sends after the
+first one, so a request makes six by default. Booleans, floats and strings are
+rejected. It is independent of `max_wait_seconds`, which keeps its default of 180
+seconds and its zero-wait meaning: whichever limit comes first ends the request.
+A request keeps one counter for all of its retryable failures, so changing from a
+router cooldown to an Azure 429 does not start it over. A retry is counted when
+the request is actually sent again, after it was admitted once more, never for a
+wait that ended in a refusal. Refusals that never reached Azure (LiteLLM's router
+cooldown or minute limiter) use the same counter, but are counted apart:
+`retries_unsent` released their reservation and request slot, while
+`retries_azure` followed a 429 that Azure counted. `retries` is their sum. With
+`max_retries: 0` the first send is admitted and made as usual, and a throttle is
+returned without a replay.
+
+When the bound is reached, the final failure is handled like any other: the
+shared cooldown is set from it and its reservation settled, in that order. Only
+then is its error raised, without another sleep or admission, and
+`retries_exhausted` counts it. The failure hook gives the client the remaining
+cooldown, which already contains the longest valid hint of that error (the
+error's own hint if the cooldown has passed), in the two headers this proxy
+writes. It removes every other retry header by name, in any case and with
+LiteLLM's prefix, because a copy of Azure's hint would contradict the computed
+delay. It adds no other header. Cancellation during a wait is unchanged: the
+request leaves the queue, nothing is dispatched, and the cooldown stays for
+others.
 
 A request for a name the router does not serve with exactly one deployment, or
 whose lookup failed, passes through without admission and is not remembered:

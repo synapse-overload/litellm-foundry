@@ -412,6 +412,291 @@ class RetryTests(BackoffTestCase):
         azure.assert_not_awaited()
 
 
+def local_limiter_error():
+    """LiteLLM's minute limiter refusing before anything is sent."""
+    error = throttle()
+    error.request.method = "model_rate_limit_check"
+    return error
+
+
+class RetryBoundTests(BackoffTestCase):
+    """A request is replayed at most ``max_retries`` times, whatever fails."""
+
+    async def run_until_exhausted(self, errors, **settings):
+        d = self.configure(**settings)
+        azure = AsyncMock(side_effect=[*errors, "unexpected extra send"])
+        with self.assertRaises(
+            (litellm.RateLimitError, RouterRateLimitError)
+        ) as caught:
+            await self.handler.run("astra", azure, {"input": "hi"})
+        return d, azure, caught.exception
+
+    async def test_six_sends_by_default_then_the_last_error_with_no_final_sleep(self):
+        errors = [throttle({"retry-after-ms": "1000"}) for _ in range(7)]
+
+        d, azure, raised = await self.run_until_exhausted(errors)
+
+        self.assertEqual(azure.await_count, 6)
+        self.assertIs(raised, errors[5])
+        self.assertEqual(self.clock.sleeps, [1.0] * 5)
+        counters = d.counters
+        self.assertEqual(counters["retries"], 5)
+        self.assertEqual(counters["retries_azure"], 5)
+        self.assertEqual(counters["retries_unsent"], 0)
+        self.assertEqual(counters["retries_exhausted"], 1)
+        self.assertEqual(counters["upstream_429_other"], 6)
+        # Every rejected send still counts against Azure's RPM, and none
+        # of them is left reserved.
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 6)
+        self.assertEqual(self.controller.reservations, {})
+        # The last 429 set the shared cooldown that the client is told about.
+        self.assertEqual(d.budget.not_before - self.clock.now(), 1.0)
+        await self.handler.async_post_call_failure_hook(
+            {"model": "astra"}, raised, UserAPIKeyAuth()
+        )
+        assert raised.headers is not None
+        self.assertEqual(raised.headers["retry-after-ms"], "1000")
+
+    async def test_zero_retries_still_admits_and_sends_once(self):
+        errors = [throttle({"x-ms-retry-after-ms": "2500"}), throttle()]
+
+        d, azure, raised = await self.run_until_exhausted(errors, max_retries=0)
+
+        self.assertEqual(azure.await_count, 1)
+        self.assertIs(raised, errors[0])
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual(d.counters["retries"], 0)
+        self.assertEqual(d.counters["retries_exhausted"], 1)
+        self.assertEqual(d.counters["upstream_429_other"], 1)
+        self.assertEqual(d.budget.not_before - self.clock.now(), 2.5)
+        self.assertEqual(self.controller.reservations, {})
+
+        # A request that is not throttled is untouched by the setting.
+        self.assertEqual(
+            await self.handler.run("astra", AsyncMock(return_value="ok")), "ok"
+        )
+
+    async def test_the_limit_is_configurable(self):
+        errors = [throttle({"retry-after-ms": "1000"}) for _ in range(5)]
+
+        _, azure, raised = await self.run_until_exhausted(errors, max_retries=2)
+
+        self.assertEqual(azure.await_count, 3)
+        self.assertIs(raised, errors[2])
+
+    async def test_a_success_within_the_limit_is_not_an_exhaustion(self):
+        d = self.configure(max_retries=2)
+        azure = AsyncMock(side_effect=[throttle(), throttle(), Completed()])
+
+        await self.handler.run("astra", azure, {"input": "hi"})
+
+        self.assertEqual(d.counters["retries"], 2)
+        self.assertEqual(d.counters["retries_exhausted"], 0)
+
+    async def test_unsent_local_refusals_are_bounded_and_never_charged(self):
+        errors = [RouterRateLimitError("astra", 2.0, True, []) for _ in range(5)]
+
+        d, azure, raised = await self.run_until_exhausted(errors, max_retries=2)
+
+        self.assertEqual(azure.await_count, 3)
+        self.assertIs(raised, errors[2])
+        self.assertEqual(self.clock.sleeps, [2.0, 2.0])
+        counters = d.counters
+        self.assertEqual(
+            (counters["retries_unsent"], counters["retries_azure"]), (2, 0)
+        )
+        self.assertEqual(counters["upstream_429_local-limiter"], 3)
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 0)
+        self.assertEqual(self.controller.reservations, {})
+        await self.handler.async_post_call_failure_hook(
+            {"model": "astra"}, raised, UserAPIKeyAuth()
+        )
+        self.assertEqual(raised.cooldown_time, 2.0)
+
+    async def test_the_count_survives_a_change_of_error_type(self):
+        errors = [
+            RouterRateLimitError("astra", 2.0, True, []),
+            throttle({"retry-after-ms": "1000"}),
+            local_limiter_error(),
+            throttle(),
+        ]
+
+        d, azure, raised = await self.run_until_exhausted(errors, max_retries=2)
+
+        self.assertEqual(azure.await_count, 3)
+        self.assertIs(raised, errors[2])
+        counters = d.counters
+        self.assertEqual(counters["retries"], 2)
+        self.assertEqual(
+            (counters["retries_unsent"], counters["retries_azure"]), (1, 1)
+        )
+        self.assertEqual(counters["retries_exhausted"], 1)
+        # Only the one send that reached Azure used a request slot.
+        self.assertEqual(d.budget.requests_used(self.clock.now(), 60), 1)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_an_earlier_deadline_ends_the_request_before_the_limit(self):
+        d = self.configure(max_wait_seconds=3)
+        errors = [throttle({"retry-after-ms": "2000"}) for _ in range(3)]
+        azure = AsyncMock(side_effect=errors)
+
+        with self.assertRaises(litellm.RateLimitError) as caught:
+            await self.handler.run("astra", azure, {"input": "hi"})
+
+        self.assertIs(caught.exception, errors[1])
+        self.assertEqual(azure.await_count, 2)
+        self.assertEqual(self.clock.sleeps, [2.0])
+        self.assertEqual(d.counters["retries"], 1)
+        self.assertEqual(d.counters["retries_exhausted"], 0)
+        self.assertEqual(self.controller.reservations, {})
+
+    async def test_a_zero_wait_never_replays_even_with_retries_allowed(self):
+        d = self.configure(max_wait_seconds=0, max_retries=5)
+        error = throttle({"retry-after-ms": "1000"})
+        azure = AsyncMock(side_effect=[error, "unexpected extra send"])
+
+        with self.assertRaises(litellm.RateLimitError) as caught:
+            await self.handler.run("astra", azure, {"input": "hi"})
+
+        self.assertIs(caught.exception, error)
+        azure.assert_awaited_once()
+        self.assertEqual(d.counters["retries"], 0)
+
+    async def test_final_errors_are_not_counted_as_exhaustion(self):
+        d = self.configure(max_retries=0)
+        error = throttle()
+        error.rate_limit_type = litellm.exceptions.RateLimitType.BUDGET
+
+        with self.assertRaises(litellm.RateLimitError):
+            await self.handler.run("astra", AsyncMock(side_effect=error))
+
+        self.assertEqual(d.counters["retries_exhausted"], 0)
+        self.assertEqual(d.counters["upstream_429_other"], 0)
+        self.assertEqual(self.clock.sleeps, [])
+
+    async def test_cancelling_a_retry_wait_keeps_the_cooldown_and_releases_everything(
+        self,
+    ):
+        self.clock.auto = False
+        d = self.configure()
+        azure = AsyncMock(side_effect=throttle({"retry-after-ms": "5000"}))
+        task = asyncio.create_task(self.handler.run("astra", azure, {"input": "hi"}))
+        await settle()
+        self.assertEqual(len(d.waiters), 1)
+
+        task.cancel()
+        await settle()
+
+        self.assertTrue(task.cancelled())
+        azure.assert_awaited_once()
+        self.assertEqual(d.waiters, [])
+        self.assertEqual(self.controller.reservations, {})
+        self.assertEqual(d.counters["retries"], 0)
+        self.assertEqual(d.counters["retries_exhausted"], 0)
+        self.assertEqual(d.counters["cancelled_in_queue"], 1)
+        # Azure's 429 still holds back the next client.
+        self.assertEqual(d.budget.not_before - self.clock.now(), 5.0)
+
+    async def test_an_exhausted_request_does_not_hold_back_the_next_one(self):
+        self.clock.auto = False
+        # Two reservations of about 60,000 tokens do not fit together.
+        d = self.configure(tpm=100_000, expected_output_tokens=60_000, max_retries=0)
+        release = asyncio.Event()
+        started = []
+
+        async def first():
+            await release.wait()
+            raise throttle({"retry-after-ms": "5000"})
+
+        async def second():
+            started.append(self.clock.now())
+            return Completed("resp_2")
+
+        failing = asyncio.create_task(self.handler.run("astra", first, {"input": "a"}))
+        await settle()
+        waiting = asyncio.create_task(self.handler.run("astra", second, {"input": "b"}))
+        await settle()
+        self.assertEqual(len(d.waiters), 1)
+
+        release.set()
+        await settle()
+        with self.assertRaises(litellm.RateLimitError):
+            await failing
+        self.assertEqual(started, [])  # The cooldown applies to the other client.
+        self.assertEqual(self.controller.reservations, {})
+
+        await self.clock.advance(5.0)
+        self.assertEqual(getattr(await waiting, "id", None), "resp_2")
+        self.assertEqual(started, [1005.0])
+        self.assertEqual(d.counters["retries"], 0)
+
+    async def test_only_our_retry_headers_reach_the_client(self):
+        error = throttle(
+            {
+                "x-ms-retry-after-ms": "9000",
+                "Retry-After": "4",
+                "retry-after-ms": "2000",
+                "x-request-id": "request-1",
+            }
+        )
+
+        _, _, raised = await self.run_until_exhausted([error], max_retries=0)
+        await self.handler.async_post_call_failure_hook(
+            {"model": "astra"}, raised, UserAPIKeyAuth()
+        )
+
+        assert raised.headers is not None
+        sent = {
+            name: value
+            for name, value in raised.headers.items()
+            if "retry" in name.lower()
+        }
+        # The longest hint, once, in the two headers this proxy writes; no copy
+        # of Azure's own hints, in any case or with LiteLLM's prefix.
+        self.assertEqual(sent, {"retry-after-ms": "9000", "retry-after": "9"})
+        self.assertEqual(raised.headers["llm_provider-x-request-id"], "request-1")
+
+    async def test_unreadable_and_conflicting_hints_use_the_longest_valid_one(self):
+        error = throttle(
+            {
+                "x-ms-retry-after-ms": "garbage",
+                "retry-after-ms": "-4",
+                "Retry-After": "3",
+            }
+        )
+
+        d, _, _ = await self.run_until_exhausted([error], max_retries=0)
+
+        self.assertEqual(d.budget.not_before - self.clock.now(), 3.0)
+
+    async def test_the_azure_millisecond_header_sets_the_retry_delay(self):
+        azure = AsyncMock(side_effect=[throttle({"X-MS-Retry-After-MS": "2500"}), "ok"])
+
+        self.assertEqual(await self.handler.run("astra", azure), "ok")
+
+        self.assertEqual(self.clock.sleeps, [2.5])
+
+    async def test_hook_hints_a_429_for_a_deployment_never_cooled_down(self):
+        # A final 429, or one LiteLLM raised before dispatch, sets no cooldown.
+        self.configure()
+        error = throttle({"retry-after": "7"})
+
+        await self.handler.async_post_call_failure_hook(
+            {"model": "astra"}, error, UserAPIKeyAuth()
+        )
+
+        assert error.headers is not None
+        self.assertEqual(error.headers["retry-after-ms"], "7000")
+
+    def test_a_longer_hint_in_either_error_source_wins(self):
+        error = throttle({"retry-after": "1"})
+        error.headers = {"llm_provider-retry-after": "30"}
+
+        headers = backoff._error_headers(error)
+
+        self.assertEqual(backoff.retry_delay_ms(headers, self.clock.wall()), 30_000)
+
+
 class SettlementTests(BackoffTestCase):
     async def test_non_streamed_usage_settles_and_calibrates_immediately(self):
         d = self.configure()

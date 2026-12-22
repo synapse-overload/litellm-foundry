@@ -10,6 +10,9 @@
 # foundry_admission:
 #   max_wait_seconds: 180          # from arrival to dispatch, counting and
 #                                  # retries included; 0: now or not at all
+#   max_retries: 5                 # sends after the first one that this proxy
+#                                  # makes after a 429, 0-100; 0: never resend.
+#                                  # The wait limit above ends a request sooner
 #   max_queue: 64                  # waiting requests per deployment
 #   output_reservation: observed   # observed | maximum | none
 #   expected_output_tokens: 4096   # reserved until 5 outputs were observed

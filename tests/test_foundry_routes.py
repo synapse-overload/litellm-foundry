@@ -840,6 +840,36 @@ class ProxyContractTests(ProxyRouteCase):
                             else:
                                 self.assertGreater(self.used(name), output)
 
+    async def test_throttling_stops_after_the_default_retries_with_one_hint(self):
+        for route in ROUTES:
+            with self.subTest(route):
+                name = f"{route}-exhausted"
+                deployment = self.configure(name, route, control=True)
+                self.azure.failures[name] = [429] * 8
+                self.azure.headers[name] = {
+                    "X-MS-Retry-After-MS": "1000",
+                    "x-request-id": "request-1",
+                }
+                response = await self.post(name, route)
+                await until(lambda: self.handler.events)
+
+                self.assertEqual(response.status_code, 429)
+                # The original send and five retries, each admitted and settled.
+                self.check_sends(deployment, route, 6, 6)
+                self.assertEqual(deployment.counters["retries"], 5)
+                self.assertEqual(deployment.counters["retries_exhausted"], 1)
+                self.assertEqual(self.used(name), 0)
+                # Only the two headers this proxy writes say when to retry.
+                hints = {
+                    key: value
+                    for key, value in response.headers.items()
+                    if "retry" in key.lower()
+                }
+                self.assertEqual(hints, {"retry-after-ms": "1000", "retry-after": "1"})
+                self.assertEqual(
+                    response.headers["llm_provider-x-request-id"], "request-1"
+                )
+
     async def test_retryable_429_requires_another_admission_before_stream_handoff(self):
         for route in ROUTES:
             with self.subTest(route):
