@@ -7,7 +7,13 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or __package__:
-    from . import foundry_account, foundry_azure, foundry_capacity, foundry_firewall
+    from . import (
+        foundry_account,
+        foundry_azure,
+        foundry_capacity,
+        foundry_diagnostics,
+        foundry_firewall,
+    )
     from .foundry_azure import FoundryError
 else:
     # Run directly from the scripts directory, without the package.
@@ -15,6 +21,7 @@ else:
     import foundry_azure
     from foundry_azure import FoundryError
     import foundry_capacity
+    import foundry_diagnostics
     import foundry_firewall
 
 
@@ -90,7 +97,7 @@ def deploy(args: argparse.Namespace) -> None:
         if not group_exists:
             _create_resource_group(target, args.location)
 
-        _submit_deployment(target, begin_deployment(), parameters)
+        _submit_deployment(target, begin_deployment(), parameters, args.location)
 
     print(f"Deployed Foundry target: {target}\nPermitted public IP: {public_ip}")
     print("Use 'foundry target' with the deployed account flags to select it.")
@@ -183,24 +190,39 @@ def _create_resource_group(target: foundry_account.Target, location: str) -> Non
 
 
 def _submit_deployment(
-    target: foundry_account.Target, deployment_name: str, parameters: list[str]
+    target: foundry_account.Target,
+    deployment_name: str,
+    parameters: list[str],
+    location: str,
 ) -> None:
-    foundry_azure.az(
-        [
-            "deployment",
-            "group",
-            "create",
-            "--resource-group",
-            target.resource_group,
-            "--name",
-            deployment_name,
-            "--mode",
-            "Incremental",
-            "--template-file",
-            str(foundry_account.ROOT / "main.bicep"),
-            "--parameters",
-            *parameters,
-        ],
-        target.subscription,
-        "none",
-    )
+    """Submit the ARM deployment, explaining a failure whose cause is known.
+
+    Anything not recognised propagates unchanged. The journal and firewall
+    recovery see the same exception either way: it is raised from here and the
+    journal's pending record is left for the next run to settle.
+    """
+    try:
+        foundry_azure.az(
+            [
+                "deployment",
+                "group",
+                "create",
+                "--resource-group",
+                target.resource_group,
+                "--name",
+                deployment_name,
+                "--mode",
+                "Incremental",
+                "--template-file",
+                str(foundry_account.ROOT / "main.bicep"),
+                "--parameters",
+                *parameters,
+            ],
+            target.subscription,
+            "none",
+        )
+    except foundry_azure.AzureError as error:
+        explained = foundry_diagnostics.deployment_failure(error, location)
+        if explained is error:
+            raise
+        raise explained from None

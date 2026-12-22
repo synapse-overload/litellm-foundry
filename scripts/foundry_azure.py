@@ -3,9 +3,10 @@
 import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.request
 
 # These commands return keys or account details, so their errors are not echoed.
@@ -14,12 +15,46 @@ SENSITIVE_COMMANDS = (
     ["cognitiveservices", "account", "show"],
 )
 
+# Limits for reading error codes out of a failed command's output.
+MAX_ERROR_OUTPUT = 65536
+MAX_ERROR_MESSAGE = 500
+MAX_ERROR_ENTRIES = 20
+MAX_ERROR_DEPTH = 8
+ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.]{1,79}")
+PARENTHESIZED_CODE = re.compile(
+    r"\s*(?:ERROR:\s*)?(?:Exception Details:\s*)?"
+    r"\((?P<code>[A-Za-z][A-Za-z0-9_.]{1,79})\)(?:\s+(?P<message>.*))?$"
+)
+CODE_LINE = re.compile(r"\s*Code:\s*(?P<code>[A-Za-z][A-Za-z0-9_.]{1,79})\s*$")
+MESSAGE_LINE = re.compile(r"\s*Message:\s*(?P<message>.*)$")
+
 # cmd.exe expands percent and exclamation sequences even inside quotes.
 UNSAFE_CMD_CHARACTERS = '"%!\r\n'
 
 
 class FoundryError(Exception):
     """An operation failed, with a message that is safe to show to the user."""
+
+
+class ErrorEntry(NamedTuple):
+    """One service error read from Azure CLI's output: a code and its message."""
+
+    code: str
+    message: str = ""
+
+
+class AzureError(FoundryError):
+    """An Azure CLI command failed.
+
+    ``entries`` holds the service error codes found in the output, outermost
+    first, so callers can tell why without re-reading the raw output. The
+    message is still the original one; callers that recognise the cause replace
+    it, and the rest keep it.
+    """
+
+    def __init__(self, message: str, entries: tuple[ErrorEntry, ...] = ()) -> None:
+        super().__init__(message)
+        self.entries = entries
 
 
 def az(arguments: list[str], subscription: str, output: str = "json") -> Any:
@@ -62,7 +97,10 @@ def az(arguments: list[str], subscription: str, output: str = "json") -> Any:
                 "Azure CLI account or key request failed; check sign-in and "
                 "permissions."
             )
-        raise FoundryError(_failure_message(arguments, result.stderr))
+        raise AzureError(
+            _failure_message(arguments, result.stderr),
+            error_entries(result.stderr),
+        )
 
     if output == "none":
         return None
@@ -129,6 +167,82 @@ def _failure_message(arguments: list[str], stderr: str) -> str:
     message = f"Azure CLI operation az {' '.join(operation)} failed"
     detail = stderr.strip()
     return f"{message}: {detail}" if detail else f"{message}."
+
+
+def error_entries(stderr: str) -> tuple[ErrorEntry, ...]:
+    """Read the service error codes out of Azure CLI's error output.
+
+    Azure nests them: a ``DeploymentFailed`` wrapper can hold the
+    ``InsufficientQuota`` that matters. The output comes in two shapes, and
+    structured JSON wins when both appear because it cannot be confused by
+    message text. Otherwise only strictly formatted lines count: ``(Code) ...``
+    and ``Code: ...`` / ``Message: ...``. A code mentioned inside a sentence is
+    never picked up. Entries are outermost first and de-duplicated by code.
+    """
+    stderr = stderr[:MAX_ERROR_OUTPUT]
+    entries = _json_entries(stderr) or _line_entries(stderr)
+
+    merged: dict[str, str] = {}
+    for entry in entries:
+        if not merged.get(entry.code):
+            merged[entry.code] = entry.message[:MAX_ERROR_MESSAGE]
+
+    return tuple(ErrorEntry(code, message) for code, message in merged.items())[
+        :MAX_ERROR_ENTRIES
+    ]
+
+
+def _json_entries(output: str) -> list[ErrorEntry]:
+    """Collect ``code``/``message`` pairs from JSON objects embedded in output."""
+    decoder = json.JSONDecoder()
+    entries: list[ErrorEntry] = []
+    position = output.find("{")
+
+    while position != -1:
+        try:
+            document, end = decoder.raw_decode(output, position)
+        except ValueError:
+            position = output.find("{", position + 1)
+            continue
+
+        _walk_error(document, entries, MAX_ERROR_DEPTH)
+        position = output.find("{", end)
+
+    return entries
+
+
+def _walk_error(node: Any, entries: list[ErrorEntry], depth: int) -> None:
+    """Read an error object and, to a bounded depth, the errors nested in it."""
+    if depth <= 0 or not isinstance(node, dict):
+        return
+
+    code, message = node.get("code"), node.get("message")
+    if isinstance(code, str) and ERROR_CODE.fullmatch(code):
+        entries.append(ErrorEntry(code, message if isinstance(message, str) else ""))
+
+    for key in ("error", "details", "innererror", "innerError"):
+        child = node.get(key)
+        for item in child if isinstance(child, list) else [child]:
+            _walk_error(item, entries, depth - 1)
+
+
+def _line_entries(output: str) -> list[ErrorEntry]:
+    """Collect codes from ``(Code) message`` and ``Code:``/``Message:`` lines."""
+    entries: list[ErrorEntry] = []
+
+    for line in output.splitlines():
+        if match := PARENTHESIZED_CODE.match(line):
+            # A bare "(Code)" line has no message group.
+            message = match["message"] or ""
+            entries.append(ErrorEntry(match["code"], message.strip()))
+        elif match := CODE_LINE.match(line):
+            entries.append(ErrorEntry(match["code"]))
+        elif (
+            (match := MESSAGE_LINE.match(line)) and entries and not entries[-1].message
+        ):
+            entries[-1] = ErrorEntry(entries[-1].code, match["message"].strip())
+
+    return entries
 
 
 def ipv4(value: Any, *, public: bool = False) -> str:

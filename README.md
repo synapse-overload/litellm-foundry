@@ -498,6 +498,29 @@ a target, `quotas` accepts `--subscription`; omit `--region` for discovery, or
 repeat `--region` or `--model` to filter. Azure commands other than
 `render-config` also run with plain Python 3.13+ (`python -m scripts.foundry`).
 
+### Troubleshooting a failed deployment
+
+When `deploy` (or its `--max-quota` preflight) fails for a cause Azure reports with
+a stable service code, the command names that code and what to do, instead of
+repeating Azure CLI's output. It reads the code from the structured error, including
+a cause nested inside a wrapper such as `DeploymentFailed`; wording in a message
+never selects a reason. The failure is shown as `Deployment failed: Azure reported
+CODE (reason).` Any other failure prints the same message as before.
+
+| Reason | Codes | What to do |
+| --- | --- | --- |
+| Quota exhausted | `InsufficientQuota`, `QuotaExceeded` | Free quota by lowering other deployments, or request an increase in the Azure AI Foundry portal under **Management center > Quota** for the subscription and region. `uv run foundry quotas --deployment-type GlobalStandard` shows what is unallocated. |
+| Model or capacity not available here | `SkuNotAvailable`, `DeploymentModelNotSupported`; preflight: version not listed, or no regional capacity | Deploy in another region with `--location`, or choose another model or version in [`foundry-models.json`](foundry-models.json). |
+| Capacity not allowed | `InvalidResourceProperties` when its message names a capacity; preflight: no valid size fits | Use a capacity within the model's minimum, maximum and step. `--max-quota` picks the largest valid one; with `--capacity N`, N must satisfy those limits. |
+| Azure data missing or inconsistent | preflight only | Check that Azure CLI is signed in with access to the subscription and that the region name is right, then rerun. |
+
+No Foundry quota link is printed. The portal's quota address cannot be built from the
+saved subscription, group and account in a way that can be verified offline, so the
+steps above name the portal location instead. The output never includes keys,
+Azure's raw messages or request details, and nothing about the failure is saved.
+After a failed deployment, rerun the same command once the cause is fixed. The
+journal and `firewall` recovery described above are unchanged.
+
 ### Sync deployments from Azure
 
 ```sh

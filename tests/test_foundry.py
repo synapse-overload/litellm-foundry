@@ -945,5 +945,364 @@ class FoundryTests(unittest.TestCase):
                 )
 
 
+def azure_failure(stderr):
+    """The exception az raises when Azure CLI exits with an error and ``stderr``."""
+    failure = subprocess.CompletedProcess([], 1, "", stderr)
+
+    with (
+        mock.patch.object(transport.shutil, "which", return_value="az"),
+        mock.patch.object(transport.subprocess, "run", return_value=failure),
+    ):
+        try:
+            transport.az(["deployment", "group", "create", "--name", "x"], SUB, "none")
+        except transport.AzureError as error:
+            return error
+
+    raise AssertionError("az did not fail")
+
+
+def codes(stderr):
+    return [entry.code for entry in transport.error_entries(stderr)]
+
+
+NESTED_JSON = (
+    'ERROR: Deployment failed. Correlation ID: req-secret-123. {"status": "Failed", '
+    '"error": {"code": "ResourceDeploymentFailure", "message": "wrapper", '
+    '"details": [{"code": "InsufficientQuota", "message": "needs 50 units for '
+    'deployment of key=SECRET-KEY"}]}}'
+)
+NESTED_TEXT = (
+    "ERROR: (DeploymentFailed) At least one resource deployment operation failed.\n"
+    "Code: DeploymentFailed\n"
+    "Message: At least one resource deployment operation failed.\n"
+    "Exception Details:\t(InsufficientQuota) This operation requires 50 capacity "
+    "for SECRET-KEY.\n"
+    "\tCode: InsufficientQuota\n"
+    "\tMessage: This operation requires 50 capacity for SECRET-KEY.\n"
+)
+
+
+class ErrorEntryTests(unittest.TestCase):
+    def test_nested_json_yields_wrapper_then_cause(self):
+        self.assertEqual(
+            codes(NESTED_JSON), ["ResourceDeploymentFailure", "InsufficientQuota"]
+        )
+
+    def test_az_text_form_yields_wrapper_then_cause_once_each(self):
+        self.assertEqual(codes(NESTED_TEXT), ["DeploymentFailed", "InsufficientQuota"])
+
+        entries = transport.error_entries(NESTED_TEXT)
+
+        self.assertIn("50 capacity", entries[1].message)
+
+    def test_a_bare_parenthesized_code_has_an_empty_message(self):
+        entries = transport.error_entries("ERROR: (InsufficientQuota)\n")
+
+        self.assertEqual(entries, (transport.ErrorEntry("InsufficientQuota", ""),))
+
+    def test_text_that_mentions_a_code_is_not_a_code(self):
+        for stderr in (
+            "The request hit (InsufficientQuota) in the middle of a sentence.",
+            "See Code: InsufficientQuota in the documentation for details",
+            "quota exceeded for this subscription",
+            "",
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(codes(stderr), [])
+
+    def test_json_codes_win_over_text_lines(self):
+        stderr = '(InsufficientQuota) not trusted\n{"error": {"code": "BadRequest"}}'
+
+        self.assertEqual(codes(stderr), ["BadRequest"])
+
+    def test_json_message_text_is_never_parsed_for_codes(self):
+        stderr = json.dumps(
+            {
+                "error": {
+                    "code": "BadRequest",
+                    "message": "quota\nCode: InsufficientQuota\n(QuotaExceeded) x",
+                }
+            }
+        )
+
+        self.assertEqual(codes(stderr), ["BadRequest"])
+
+    def test_nesting_depth_and_size_are_bounded(self):
+        node: dict[str, Any] = {"code": "Innermost"}
+        for level in range(200):
+            node = {"code": f"Level{level}", "details": [node]}
+
+        found = codes(json.dumps({"error": node}))
+
+        self.assertLessEqual(len(found), transport.MAX_ERROR_DEPTH)
+        self.assertNotIn("Innermost", found)
+        self.assertEqual(
+            codes('{"code": "Late"} ' + "x" * 70000 + '{"code": "Z"}'), ["Late"]
+        )
+
+    def test_malformed_output_gives_no_codes(self):
+        for stderr in ('{"code": ', '{"code": 7}', "{{{", '{"code": "bad code"}'):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(codes(stderr), [])
+
+    def test_the_original_message_and_exception_type_are_kept(self):
+        error = azure_failure(NESTED_JSON)
+
+        self.assertIsInstance(error, transport.FoundryError)
+        self.assertIn("az deployment group create failed", str(error))
+        self.assertIn("InsufficientQuota", str(error))
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def deploy(self, stderr, *extra):
+        """Run a deploy whose ARM submission fails with ``stderr``.
+
+        Each run gets its own root, because a failed deployment leaves a
+        journal that the next run on the same root would first try to settle.
+        """
+        directory = self.enterContext(
+            tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="tmp-foundry-")
+        )
+        self.enterContext(mock.patch.object(foundry_account, "ROOT", Path(directory)))
+        foundry_account.credentials_path().parent.mkdir()
+
+        failure = azure_failure(stderr)
+        calls = []
+
+        def azure(command, subscription, output="json"):
+            calls.append(command[:2])
+            if command[:2] == ["group", "exists"]:
+                return False
+            if command[:2] == ["group", "create"]:
+                return None
+            raise failure
+
+        output = io.StringIO()
+        flags = ["deploy", *ACCOUNT, "--public-ip", "203.0.113.4", *extra]
+
+        with (
+            mock.patch.object(transport, "az", side_effect=azure),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
+        ):
+            status = foundry.main(flags)
+
+        self.assertEqual(calls[-1], ["deployment", "group"])
+        return status, output.getvalue()
+
+    def assert_redacted(self, output):
+        for secret in ("SECRET-KEY", "req-secret-123", "needs 50 units", "wrapper"):
+            self.assertNotIn(secret, output)
+        self.assertNotIn("https://", output)
+        self.assertNotIn("{", output)
+
+    def test_nested_quota_failure_gets_quota_advice_without_raw_output(self):
+        for stderr in (NESTED_JSON, NESTED_TEXT):
+            with self.subTest(stderr=stderr[:20]):
+                status, output = self.deploy(stderr, "--location", "westeurope")
+
+                self.assertEqual(status, 1)
+                self.assertIn("Deployment failed", output)
+                self.assertIn("InsufficientQuota (quota exhausted)", output)
+                self.assertIn("Management center > Quota for westeurope", output)
+                self.assertIn("rerun the same deploy command", output)
+                self.assert_redacted(output)
+
+    def test_unavailable_model_or_sku_suggests_another_region_or_model(self):
+        for code in ("SkuNotAvailable", "DeploymentModelNotSupported"):
+            with self.subTest(code=code):
+                stderr = json.dumps({"error": {"code": code, "message": "secret"}})
+
+                status, output = self.deploy(stderr)
+
+                self.assertEqual(status, 1)
+                self.assertIn(f"{code} (model or capacity not available here)", output)
+                self.assertIn("another region with --location", output)
+                self.assertNotIn("secret", output)
+
+    def test_capacity_constraint_failure_suggests_valid_sizing(self):
+        stderr = json.dumps(
+            {
+                "error": {
+                    "code": "InvalidTemplateDeployment",
+                    "details": [
+                        {
+                            "code": "InvalidResourceProperties",
+                            "message": "The specified Capacity '7' is not valid",
+                        }
+                    ],
+                }
+            }
+        )
+
+        status, output = self.deploy(stderr, "--capacity", "7")
+
+        self.assertEqual(status, 1)
+        self.assertIn("InvalidResourceProperties (capacity not allowed)", output)
+        self.assertIn("--max-quota picks the largest valid capacity", output)
+        self.assertNotIn("'7'", output)
+
+    def test_every_distinct_cause_is_reported_once(self):
+        stderr = json.dumps(
+            {
+                "error": {
+                    "code": "DeploymentFailed",
+                    "details": [
+                        {"code": "InsufficientQuota"},
+                        {"code": "QuotaExceeded"},
+                        {"code": "SkuNotAvailable"},
+                    ],
+                }
+            }
+        )
+
+        status, output = self.deploy(stderr)
+
+        self.assertEqual(status, 1)
+        self.assertIn("InsufficientQuota (quota exhausted)", output)
+        self.assertIn("QuotaExceeded (quota exhausted)", output)
+        self.assertIn("SkuNotAvailable (model or capacity", output)
+        self.assertEqual(output.count("Management center > Quota"), 1)
+        self.assertEqual(output.count("another region with --location"), 1)
+
+    def test_misleading_text_without_a_matching_code_stays_unknown(self):
+        cases = (
+            '{"error": {"code": "BadRequest", "message": "InsufficientQuota quota '
+            'exceeded, capacity must be a multiple of 10"}}',
+            '{"error": {"code": "InvalidResourceProperties", "message": "The '
+            'quota tag is not valid"}}',
+            "ERROR: The quota for this deployment is exceeded (InsufficientQuota).",
+            "ERROR: model not available in this region, capacity unavailable",
+        )
+
+        for stderr in cases:
+            with self.subTest(stderr=stderr[:40]):
+                status, output = self.deploy(stderr)
+
+                self.assertEqual(status, 1)
+                self.assertIn("Azure CLI operation az deployment group create", output)
+                self.assertNotIn("Deployment failed: Azure reported", output)
+                self.assertNotIn("Management center", output)
+
+    def test_unknown_failures_keep_the_existing_message(self):
+        status, output = self.deploy("something odd happened")
+
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            output.strip(),
+            "Error: Azure CLI operation az deployment group create failed: "
+            "something odd happened",
+        )
+
+    def test_a_code_wins_over_conflicting_text(self):
+        stderr = json.dumps(
+            {
+                "error": {
+                    "code": "InsufficientQuota",
+                    "message": "capacity must be a multiple of 10; model not "
+                    "available in this region",
+                }
+            }
+        )
+
+        _status, output = self.deploy(stderr)
+
+        self.assertIn("InsufficientQuota (quota exhausted)", output)
+        self.assertNotIn("capacity not allowed", output)
+        self.assertNotIn("another region with --location", output)
+
+
+class PreflightDiagnosticsTests(unittest.TestCase):
+    """--max-quota failures, using the MaxQuotaAzure fake from this module."""
+
+    def setUp(self):
+        manifest = Path(__file__).resolve().parents[1] / "foundry-models.json"
+        directory = self.enterContext(
+            tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="tmp-foundry-")
+        )
+        self.root = Path(directory)
+        (self.root / manifest.name).write_bytes(manifest.read_bytes())
+        self.azure = MaxQuotaAzure(json.loads(manifest.read_bytes()))
+
+    def failure(self, azure=None):
+        with self.assertRaises(foundry_capacity.FoundryError) as error:
+            foundry_capacity.maximum_capacities(
+                azure or self.azure, self.root, SUB, "francecentral"
+            )
+        return str(error.exception)
+
+    def test_exhausted_quota_names_the_models_and_suggests_a_quota_change(self):
+        self.azure.meters[1]["currentValue"] = 150
+
+        message = self.failure()
+
+        self.assertIn("astra", message)
+        self.assertIn("no unallocated quota", message)
+        self.assertIn("What to do:", message)
+        self.assertIn("Management center > Quota for francecentral", message)
+        self.assertNotIn("another region", message)
+
+    def test_missing_regional_capacity_suggests_another_region_or_model(self):
+        key = list(self.azure._regional)[1]
+        identity, _ = self.azure._regional[key]
+        self.azure._regional[key] = (identity, 0)
+
+        message = self.failure()
+
+        self.assertIn("no Azure-reported regional capacity", message)
+        self.assertIn("another region with --location", message)
+        self.assertNotIn("Management center", message)
+
+    def test_unlisted_model_suggests_another_region_or_model(self):
+        self.azure.catalog.pop()
+
+        message = self.failure()
+
+        self.assertIn("is not listed for GlobalStandard", message)
+        self.assertIn("another region with --location", message)
+
+    def test_disallowed_sizes_suggest_valid_sizing(self):
+        # astra only accepts 25, 50 or 100 units; only 20 are free.
+        self.azure.meters[1]["currentValue"] = 130
+
+        message = self.failure()
+
+        self.assertIn("astra", message)
+        self.assertIn("no valid capacity fits", message)
+        self.assertIn("--max-quota picks the largest valid capacity", message)
+
+    def test_missing_quota_meter_is_reported_as_missing_data(self):
+        self.azure.meters.pop(0)
+
+        message = self.failure()
+
+        self.assertIn("is missing, ambiguous, or blocked", message)
+        self.assertIn("signed in with access to the subscription", message)
+
+    def test_azure_failure_with_a_known_code_hides_raw_output(self):
+        def azure(command, subscription, output="json"):
+            if command[:3] == ["rest", "--method", "get"]:
+                raise azure_failure(NESTED_JSON)
+            return self.azure(command, subscription, output)
+
+        message = self.failure(azure)
+
+        self.assertIn("Azure reported InsufficientQuota (quota exhausted)", message)
+        self.assertIn("Management center > Quota", message)
+        self.assertNotIn("SECRET-KEY", message)
+        self.assertNotIn("req-secret-123", message)
+
+    def test_azure_failure_without_a_known_code_keeps_the_existing_text(self):
+        def azure(command, subscription, output="json"):
+            if command[:3] == ["rest", "--method", "get"]:
+                raise azure_failure("plain failure")
+            return self.azure(command, subscription, output)
+
+        message = self.failure(azure)
+
+        self.assertIn("az deployment group create failed: plain failure", message)
+        self.assertNotIn("What to do", message)
+
+
 if __name__ == "__main__":
     unittest.main()

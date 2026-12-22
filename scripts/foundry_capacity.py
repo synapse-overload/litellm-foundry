@@ -8,10 +8,26 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING or __package__:
-    from .foundry_azure import FoundryError
+    from .foundry_azure import AzureError, FoundryError
+    from .foundry_diagnostics import (
+        Finding,
+        Problem,
+        Reason,
+        describe,
+        findings,
+        recovery_steps,
+    )
 else:
     # Run directly from the scripts directory, without the package.
-    from foundry_azure import FoundryError
+    from foundry_azure import AzureError, FoundryError
+    from foundry_diagnostics import (
+        Finding,
+        Problem,
+        Reason,
+        describe,
+        findings,
+        recovery_steps,
+    )
 
 
 SKU = "GlobalStandard"
@@ -43,6 +59,7 @@ def maximum_capacities(
     capacities: dict[str, int] = {}
     meters: set[str] = set()
     errors = []
+    found: list[Finding] = []
 
     for model in models:
         try:
@@ -52,20 +69,37 @@ def maximum_capacities(
 
             available = regional_capacity(az, subscription, region, model)
             if available <= 0:
-                raise ValueError("no Azure-reported regional capacity")
+                raise Problem("no Azure-reported regional capacity", Reason.NO_CAPACITY)
 
             ceiling = min(free, available)
             capacities[model["alias"]] = largest_allowed(ceiling, sku.get("capacity"))
         except (ValueError, TypeError, FoundryError) as error:
             label = f"{model['alias']} ({model['name']} {model['version']})"
-            errors.append(f"{label}: {error}")
+            errors.append(f"{label}: {_failure_text(error)}")
+            found.extend(findings(error))
 
     if errors:
-        raise FoundryError(
-            f"No resources were changed. Max-quota preflight failed in {region}:\n  "
-            + "\n  ".join(errors)
-        )
+        raise FoundryError(_preflight_failure(region, errors, found))
     return capacities
+
+
+def _failure_text(error: Exception) -> str:
+    """The reason for one model's failure, without Azure's raw output."""
+    if isinstance(error, AzureError) and (cause := describe(error)):
+        return f"Azure reported {cause}"
+    return str(error)
+
+
+def _preflight_failure(region: str, errors: list[str], found: list[Finding]) -> str:
+    """The failure message: every problem, then what to do about each reason."""
+    message = (
+        f"No resources were changed. Max-quota preflight failed in {region}:\n  "
+        + "\n  ".join(errors)
+    )
+
+    if steps := recovery_steps(found, region):
+        message += "\nWhat to do:\n  " + "\n  ".join(steps)
+    return message
 
 
 def field(data: Any, key: str, default: Any = None) -> Any:
@@ -92,7 +126,7 @@ def whole(value: Any) -> int:
         if number >= 0:
             return number
 
-    raise ValueError("invalid capacity or quota value")
+    raise Problem("invalid capacity or quota value", Reason.MISSING_DATA)
 
 
 def model_matches(row: Any, model: dict[str, str]) -> bool:
@@ -121,9 +155,11 @@ def deployment_sku(
 
     skus = by_kind["aiservices"] or by_kind["openai"]
     if not skus:
-        raise ValueError(f"pinned version is not listed for {SKU} in this region")
+        raise Problem(
+            f"pinned version is not listed for {SKU} in this region", Reason.NO_CAPACITY
+        )
     if any(sku != skus[0] for sku in skus[1:]):
-        raise ValueError(f"conflicting {SKU} catalog entries")
+        raise Problem(f"conflicting {SKU} catalog entries", Reason.MISSING_DATA)
     return skus[0]
 
 
@@ -145,12 +181,15 @@ def _unallocated_quota(usage: list[dict[str, Any]], meter: str) -> int:
     """Return the quota on ``meter`` that no deployment has claimed yet."""
     matches = [row for row in usage if text(field(row.get("name"), "value")) == meter]
     if len(matches) != 1 or text(matches[0].get("status")) == "blocked":
-        raise ValueError(f"quota meter {meter} is missing, ambiguous, or blocked")
+        raise Problem(
+            f"quota meter {meter} is missing, ambiguous, or blocked",
+            Reason.MISSING_DATA,
+        )
 
     limit = whole(matches[0].get("limit"))
     allocated = whole(matches[0].get("currentValue"))
     if limit <= allocated:
-        raise ValueError("no unallocated quota")
+        raise Problem("no unallocated quota", Reason.EXHAUSTED_QUOTA)
     return limit - allocated
 
 
@@ -175,7 +214,10 @@ def regional_capacity(
 
     while url:
         if url in seen:
-            raise ValueError("regional capacity response contains a repeated page")
+            raise Problem(
+                "regional capacity response contains a repeated page",
+                Reason.MISSING_DATA,
+            )
         seen.add(url)
 
         result = az(
@@ -204,7 +246,7 @@ def _page_capacities(result: Any, region: str, model: dict[str, str]) -> list[in
 
         value = field(properties, "availableCapacity")
         if type(value) not in (int, float) or not isfinite(value) or value < 0:
-            raise ValueError("invalid Azure regional capacity")
+            raise Problem("invalid Azure regional capacity", Reason.MISSING_DATA)
         capacities.append(floor(value))
 
     return capacities
@@ -222,7 +264,9 @@ def _next_page(link: Any, endpoint: str) -> str | None:
         or parts.path.casefold() != endpoint.casefold()
         or not parts.query
     ):
-        raise ValueError("unexpected next page URL for regional capacity")
+        raise Problem(
+            "unexpected next page URL for regional capacity", Reason.MISSING_DATA
+        )
 
     return f"{endpoint}?{parts.query}"
 
@@ -230,7 +274,9 @@ def _next_page(link: Any, endpoint: str) -> str | None:
 def largest_allowed(ceiling: int, config: Any) -> int:
     """Return the largest capacity up to ``ceiling`` that the SKU accepts."""
     if not isinstance(config, dict):
-        raise ValueError("Azure did not report SKU capacity constraints")
+        raise Problem(
+            "Azure did not report SKU capacity constraints", Reason.MISSING_DATA
+        )
 
     minimum = max(1, whole(config.get("minimum", 1)))
     ceiling = min(ceiling, whole(config.get("maximum", ceiling)))
@@ -247,8 +293,16 @@ def largest_allowed(ceiling: int, config: Any) -> int:
         capacity = 0
 
     if not capacity:
-        raise ValueError(
+        # Below the minimum, quota or regional capacity is what runs short;
+        # otherwise the allowed values or step leave no valid size.
+        reasons = (
+            (Reason.EXHAUSTED_QUOTA, Reason.NO_CAPACITY)
+            if ceiling < minimum
+            else (Reason.INVALID_SIZING,)
+        )
+        raise Problem(
             "no valid capacity fits the quota and regional limit "
-            f"({ceiling} units available)"
+            f"({ceiling} units available)",
+            *reasons,
         )
     return capacity
