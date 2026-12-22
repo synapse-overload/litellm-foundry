@@ -584,4 +584,5 @@ and reports whatever still needs a manual change. `typecheck` runs
 arguments are passed to it. Both tools are configured in
 [`pyproject.toml`](pyproject.toml). Ruff and mypy target Python 3.13 rather than
 the project's Python 3.15 (3.15.2 or newer in that series), so that the Azure
-commands keep running on plain 3.13.
+commands keep running on plain 3.13. CI also runs their tests on a bare Python 3.13,
+with no packages installed.
