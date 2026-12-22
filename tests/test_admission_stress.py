@@ -9,6 +9,7 @@ every reservation ends.
 import asyncio
 from collections import Counter
 import random
+from typing import override
 import unittest
 
 from scripts.foundry_admission import (
@@ -31,6 +32,7 @@ class WatchedDeployment(Deployment):
     grants = 0
     passes_at: tuple[float, int] = (0.0, 0)
 
+    @override
     def _grant(self, waiter, forecast):
         now = self.clock.now()
         # A fresh look at the budget, not the forecast the scheduler used.
@@ -39,6 +41,7 @@ class WatchedDeployment(Deployment):
         self.grants += 1
         super()._grant(waiter, forecast)
 
+    @override
     def _pump(self, now=None):
         super()._pump(now)
         at, count = self.passes_at

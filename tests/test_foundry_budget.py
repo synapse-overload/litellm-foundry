@@ -413,9 +413,9 @@ class LearnedLimitTests(unittest.TestCase):
 
     def test_a_reduction_of_a_learned_limit_expires_like_any_other(self):
         b = budget(tpm=None, rpm=None, rpm_intervals=(), reduction_hold=120.0)
-        for seq, tpm, rpm in ((1, 5_000, 300), (2, 1_000, 60)):
-            headers = RateLimitHeaders(limit_tokens=tpm, limit_requests=rpm)
-            result = b.observe(headers, seq, 0.0)
+        b.observe(RateLimitHeaders(limit_tokens=5_000, limit_requests=300), 1, 0.0)
+        reduced = RateLimitHeaders(limit_tokens=1_000, limit_requests=60)
+        result = b.observe(reduced, 2, 0.0)
 
         self.assertTrue(result.reduction_started)
         self.assertEqual((b.effective_tpm(0.0), b.effective_rpm(0.0)), (1_000, 60))

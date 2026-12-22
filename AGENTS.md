@@ -45,7 +45,9 @@ uv run lint          # add --fix to repair and reformat
 uv run typecheck
 ```
 
-Run `test`, `lint` and `typecheck` before every commit.
+Run `test`, `lint` and `typecheck` before every commit. The full `test` run
+enforces a branch-coverage floor (`fail_under` in `pyproject.toml`): cover new
+code rather than lowering it, and raise it when coverage grows.
 
 ## Commits
 

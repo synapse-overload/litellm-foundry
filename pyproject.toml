@@ -4,7 +4,7 @@ version = "0.1.1"
 requires-python = ">=3.15.2,<3.16"
 dependencies = [
     "litellm[proxy]==1.113.3",
-    "pyyaml>=6,<7",
+    "pyyaml>=6.0.5,<7",
     "tomlkit>=0.15,<1",
 ]
 
@@ -16,7 +16,7 @@ lint = "scripts.dev_tools:lint"
 typecheck = "scripts.dev_tools:typecheck"
 
 [build-system]
-requires = ["uv_build>=0.13.15,<0.14"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -25,6 +25,7 @@ module-root = ""
 
 [dependency-groups]
 dev = [
+    "coverage>=7.10",
     "mypy>=2.4.1",
     "ruff>=0.17.6",
     "types-pyyaml>=6.0.12.20261206",
@@ -64,6 +65,24 @@ known-first-party = ["scripts"]
 [tool.ruff.format]
 line-ending = "lf"
 
+[tool.coverage.run]
+branch = true
+source = ["scripts"]
+# The runner starts coverage, so it cannot measure itself.
+omit = ["scripts/test_runner.py"]
+# Follow child Python processes, such as the LiteLLM runtime probe.
+patch = ["subprocess"]
+
+[tool.coverage.report]
+# A ratchet: raise it as tests are added, never lower it to let a change in.
+fail_under = 92
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    'if __name__ == "__main__":',
+]
+
 [tool.mypy]
 files = ["scripts", "tests"]
 # Name modules from the project root, so that the "tests.*" override matches.
@@ -71,6 +90,23 @@ explicit_package_bases = true
 mypy_path = "."
 python_version = "3.13"
 strict = true
+# Beyond strict: report code that can never run, a name a branch may leave
+# unassigned, conditions whose outcome the types already decide, and calls a
+# dependency has deprecated. @override is required, so that a LiteLLM hook
+# renamed upstream is an error rather than a callback that is never called.
+warn_unreachable = true
+enable_error_code = [
+    "deprecated",
+    "explicit-override",
+    "ignore-without-code",
+    "mutable-override",
+    "possibly-undefined",
+    "redundant-expr",
+    "redundant-self",
+    "truthy-bool",
+    "truthy-iterable",
+    "unused-awaitable",
+]
 # Tests read module attributes such as foundry.az in order to patch them.
 implicit_reexport = true
 
