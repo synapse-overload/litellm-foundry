@@ -1,7 +1,7 @@
 import base64
 import json
 import math
-from typing import Any
+from typing import Any, override
 import unittest
 
 from scripts import foundry_estimate as estimate_module
@@ -194,6 +194,7 @@ class MeasureTests(unittest.TestCase):
 
 
 class EstimatorTests(unittest.TestCase):
+    @override
     def setUp(self):
         self.estimator = TokenEstimator()
 

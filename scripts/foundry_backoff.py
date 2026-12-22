@@ -25,7 +25,7 @@ from functools import partial
 import logging
 import math
 import random
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 import weakref
 
 from litellm import RateLimitError, ServiceUnavailableError
@@ -216,6 +216,7 @@ class AdmissionError(ProxyException):
         self.detail = details
         self.rejected = rejected
 
+    @override
     def to_dict(self) -> dict[str, Any]:
         return {**super().to_dict(), "code": self.rejected.code}
 
@@ -815,6 +816,7 @@ class FoundryBackoff(CustomLogger):
 
     # --- LiteLLM callbacks ----------------------------------------------------
 
+    @override
     async def async_post_call_streaming_deployment_hook(
         self,
         request_data: Mapping[str, object],
@@ -850,6 +852,7 @@ class FoundryBackoff(CustomLogger):
         if reservation.trace:
             reservation.trace.content(response_chunk)
 
+    @override
     async def async_log_success_event(
         self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any
     ) -> None:
@@ -901,6 +904,7 @@ class FoundryBackoff(CustomLogger):
             from_azure=origin == "azure",
         )
 
+    @override
     async def async_log_failure_event(
         self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any
     ) -> None:
@@ -984,6 +988,7 @@ class FoundryBackoff(CustomLogger):
             return None
         return reservation
 
+    @override
     async def async_post_call_failure_hook(
         self,
         request_data: dict[str, object],
@@ -1338,7 +1343,8 @@ def canonical_response_id(response_id: str) -> str:
         from litellm.responses.utils import ResponsesAPIRequestUtils as Utils
 
         decode = Utils.decode_previous_response_id_to_original_previous_response_id
-        decoded = decode(response_id)
+        # Typed as str, but checked: a LiteLLM upgrade must not corrupt the id.
+        decoded: object = decode(response_id)
     except Exception:  # Not a LiteLLM-encoded id.
         return response_id
     return decoded if isinstance(decoded, str) and decoded else response_id

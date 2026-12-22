@@ -7,6 +7,7 @@ decides when a request's wait ends.
 import asyncio
 import threading
 from types import SimpleNamespace
+from typing import override
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -25,6 +26,7 @@ def answer():
 
 
 class CountingTests(unittest.IsolatedAsyncioTestCase):
+    @override
     def setUp(self):
         self.clock = FakeClock()
         self.gate = threading.Event()

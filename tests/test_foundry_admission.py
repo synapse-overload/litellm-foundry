@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import replace
-from typing import Any
+from typing import Any, override
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +36,7 @@ def estimate(
 
 
 class AdmissionTestCase(unittest.IsolatedAsyncioTestCase):
+    @override
     def setUp(self):
         # Exact one-minute windows keep the expected times readable; the guard
         # itself is tested with the budget.

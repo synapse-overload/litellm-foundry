@@ -1,6 +1,7 @@
 """A redirect must never carry Azure credentials to another origin."""
 
 from collections.abc import Callable
+from typing import override
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +44,7 @@ def redirected(client: httpx.Client, origin: str, location: str) -> httpx.Header
 
 
 class GuardTests(unittest.TestCase):
+    @override
     def setUp(self):
         self.enterContext(
             patch.object(
@@ -102,6 +104,7 @@ class GuardTests(unittest.TestCase):
 
 
 class InstallTests(unittest.TestCase):
+    @override
     def setUp(self):
         self.enterContext(
             patch.object(_client.BaseClient, "_redirect_headers", pristine())
