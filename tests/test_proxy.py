@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from typing import override
 import unittest
 from unittest.mock import Mock, patch
 
@@ -69,6 +70,7 @@ def mixed_deployments():
 
 
 class ProxyTests(unittest.TestCase):
+    @override
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -605,20 +607,20 @@ class ProxyTests(unittest.TestCase):
         endpoint = "https://test.example/openai/v1"
         self.seed_catalog(deployment("astra"), endpoint=endpoint)
 
-        for override in (
+        for configured in (
             "https://TEST.example:443",
             "https://test.example:443/openai/v1/",
         ):
             with (
-                self.subTest(endpoint=override),
+                self.subTest(endpoint=configured),
                 patch.dict(
-                    os.environ, {proxy.BASE_VAR: override, proxy.KEY_VAR: "test"}
+                    os.environ, {proxy.BASE_VAR: configured, proxy.KEY_VAR: "test"}
                 ),
             ):
                 self.assertEqual(proxy.azure_credentials()[0], endpoint)
                 self.assertEqual(proxy.catalog(), {"astra": "gpt-test"})
                 self.assertEqual(
-                    foundry_deployments.snapshot_path(self.directory, override),
+                    foundry_deployments.snapshot_path(self.directory, configured),
                     foundry_deployments.snapshot_path(self.directory, endpoint),
                 )
 

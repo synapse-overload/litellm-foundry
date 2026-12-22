@@ -1,3 +1,4 @@
+from typing import override
 import unittest
 from unittest import mock
 
@@ -5,6 +6,7 @@ from scripts import dev_tools
 
 
 class DevToolsTests(unittest.TestCase):
+    @override
     def setUp(self) -> None:
         self.subprocess_run = self.enterContext(
             mock.patch.object(dev_tools.subprocess, "run")

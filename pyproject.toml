@@ -89,6 +89,23 @@ explicit_package_bases = true
 mypy_path = "."
 python_version = "3.13"
 strict = true
+# Beyond strict: report code that can never run, a name a branch may leave
+# unassigned, conditions whose outcome the types already decide, and calls a
+# dependency has deprecated. @override is required, so that a LiteLLM hook
+# renamed upstream is an error rather than a callback that is never called.
+warn_unreachable = true
+enable_error_code = [
+    "deprecated",
+    "explicit-override",
+    "ignore-without-code",
+    "mutable-override",
+    "possibly-undefined",
+    "redundant-expr",
+    "redundant-self",
+    "truthy-bool",
+    "truthy-iterable",
+    "unused-awaitable",
+]
 # Tests read module attributes such as foundry.az in order to patch them.
 implicit_reexport = true
 

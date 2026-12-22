@@ -17,7 +17,7 @@ verified offline, so no link is generated. The advice gives navigation steps.
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 if TYPE_CHECKING or __package__:
     from .foundry_azure import AzureError, ErrorEntry, FoundryError
@@ -53,6 +53,7 @@ class Finding:
     reason: Reason
     code: str = ""
 
+    @override
     def __str__(self) -> str:
         label = self.reason.value
         return f"{self.code} ({label})" if self.code else label

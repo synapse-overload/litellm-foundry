@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import re
 import threading
-from typing import Any
+from typing import Any, override
 import unittest
 from unittest.mock import patch
 
@@ -63,6 +63,7 @@ class LoopbackAzure:
                 size = int(self.headers["Content-Length"])
                 outer.answer(self, json.loads(self.rfile.read(size)))
 
+            @override
             def log_message(self, *args: object) -> None:
                 pass
 
@@ -312,11 +313,13 @@ class ObservedBackoff(backoff.FoundryBackoff):
         self.trace = trace
         self.events: list[tuple[str, tuple[int, int] | None]] = []
 
+    @override
     def _dispatched(self, deployment, reservation, result):
         self.trace.append("handoff")
         self.events.append(("handoff", None))
         super()._dispatched(deployment, reservation, result)
 
+    @override
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         usage = backoff.usage_tokens(backoff._field(response_obj, "usage"))
         self.trace.append("callback:success")
@@ -325,6 +328,7 @@ class ObservedBackoff(backoff.FoundryBackoff):
             kwargs, response_obj, start_time, end_time
         )
 
+    @override
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         usage = backoff.usage_tokens(backoff._field(response_obj, "usage"))
         self.trace.append("callback:failure")
@@ -335,6 +339,7 @@ class ObservedBackoff(backoff.FoundryBackoff):
 
 
 class RouteCase(unittest.IsolatedAsyncioTestCase):
+    @override
     def setUp(self):
         self.azure = LoopbackAzure()
         self.addCleanup(self.azure.close)
@@ -423,6 +428,7 @@ ROUTES = ("responses", "converted", "native")
 
 
 class ProxyRouteCase(RouteCase):
+    @override
     def setUp(self):
         super().setUp()
         policy = Path(__file__).resolve().parents[1] / "litellm.policy.yaml"

@@ -7,7 +7,7 @@ import json
 import math
 from traceback import walk_tb
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, override
 import unittest
 from unittest.mock import AsyncMock, patch
 import uuid
@@ -118,6 +118,7 @@ class Stream:
 class BackoffTestCase(unittest.IsolatedAsyncioTestCase):
     auto_clock = True
 
+    @override
     def setUp(self):
         self.enterContext(patch.object(foundry_budget, "EXPIRY_GUARD_SECONDS", 0.0))
         self.clock = FakeClock(auto=self.auto_clock)
@@ -1948,6 +1949,7 @@ class ZeroWaitTests(BackoffTestCase):
         """Under a real clock every step takes a little time."""
 
         class Ticking(FakeClock):
+            @override
             def now(self):
                 self.time += 0.000_1
                 return self.time
@@ -1975,6 +1977,7 @@ class ZeroWaitTests(BackoffTestCase):
 class TokenizerTests(unittest.IsolatedAsyncioTestCase):
     """The bundled o200k_base vocabulary, through the proxy's own loader."""
 
+    @override
     def setUp(self):
         count = backoff.load_o200k()
         assert count is not None
@@ -2685,6 +2688,7 @@ class OutcomeRecordingTests(BackoffTestCase):
         """A real LiteLLM native Chat stream over a fixture Azure."""
 
         class Body(httpx.AsyncByteStream):
+            @override
             async def __aiter__(self):
                 for chunk in chunks:
                     yield chunk.encode()

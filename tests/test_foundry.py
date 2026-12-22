@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, override
 import unittest
 from unittest import mock
 
@@ -130,6 +130,7 @@ def parameter_file(command):
 
 
 class FoundryTests(unittest.TestCase):
+    @override
     def setUp(self):
         directory = self.enterContext(
             tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="tmp-foundry-")
@@ -1215,6 +1216,7 @@ class DiagnosticsTests(unittest.TestCase):
 class PreflightDiagnosticsTests(unittest.TestCase):
     """--max-quota failures, using the MaxQuotaAzure fake from this module."""
 
+    @override
     def setUp(self):
         manifest = Path(__file__).resolve().parents[1] / "foundry-models.json"
         directory = self.enterContext(
