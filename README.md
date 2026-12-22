@@ -576,6 +576,9 @@ when coverage drops below the `fail_under` floor in `pyproject.toml`. Python
 reports a broken call only when that line runs, so a path that no test reaches is
 one a dependency upgrade can break unnoticed. Raise the floor as tests are added.
 `uv run test tests.test_proxy` runs one module, without coverage.
+After a full run, `uv run coverage html` writes a line-by-line report to
+`htmlcov/index.html`. In CI the test job shows the coverage table on its
+summary page and keeps the same report as the `coverage-html` artifact.
 
 `lint` checks the [ruff](https://docs.astral.sh/ruff/) rules and formatting
 without changing files. `uv run lint --fix` applies the safe fixes, reformats,

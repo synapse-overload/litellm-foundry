@@ -31,6 +31,28 @@ jobs:
           enable-cache: false
       - run: uv sync --locked
       - run: uv run --locked ${{ matrix.check }}
+      # The report steps run even when the floor fails, so that the reason is
+      # visible. --fail-under=0: the test step above already enforces it.
+      - name: Summarize coverage
+        if: ${{ !cancelled() && matrix.check == 'test' }}
+        run: |
+          total=$(uv run --locked coverage report --format=total --precision=2 --fail-under=0)
+          {
+            echo "### Branch coverage: ${total}%"
+            echo
+            echo "Files with full coverage are left out. The line-by-line report is the coverage-html artifact."
+            echo
+            uv run --locked coverage report --format=markdown --fail-under=0
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Render the line-by-line coverage report
+        if: ${{ !cancelled() && matrix.check == 'test' }}
+        run: uv run --locked coverage html --fail-under=0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && matrix.check == 'test' }}
+        with:
+          name: coverage-html
+          path: htmlcov/
+          retention-days: 14
 
   python313:
     # The README promises that the Azure commands run on plain Python 3.13 with

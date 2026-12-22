@@ -31,3 +31,4 @@ __pycache__/
 # Coverage data from uv run test
 /.coverage
 /.coverage.*
+/htmlcov/
