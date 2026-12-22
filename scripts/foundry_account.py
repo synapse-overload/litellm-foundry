@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import string
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 from uuid import UUID
 
 if TYPE_CHECKING or __package__:
@@ -35,6 +35,7 @@ class Target:
     resource_group: str
     name: str
 
+    @override
     def __str__(self) -> str:
         return f"{self.subscription}/{self.resource_group}/{self.name}"
 

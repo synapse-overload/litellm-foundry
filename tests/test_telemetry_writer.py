@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 from threading import Event
 import time
+from typing import override
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -16,6 +17,7 @@ from scripts.foundry_outcomes import FailureClass, Outcome
 
 
 class TelemetryTests(unittest.TestCase):
+    @override
     def setUp(self):
         self.root = Path.cwd() / f".telemetry-test-{uuid4().hex}"
         self.root.mkdir(mode=0o700)

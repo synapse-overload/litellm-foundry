@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import Any, override
 import unittest
 from unittest import mock
 
@@ -105,6 +105,7 @@ class FakeAzure:
 
 
 class FirewallTests(unittest.TestCase):
+    @override
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.azure = FakeAzure(

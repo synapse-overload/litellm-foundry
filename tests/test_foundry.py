@@ -1,11 +1,12 @@
 import contextlib
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, override
 import unittest
 from unittest import mock
 
@@ -130,6 +131,7 @@ def parameter_file(command):
 
 
 class FoundryTests(unittest.TestCase):
+    @override
     def setUp(self):
         directory = self.enterContext(
             tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="tmp-foundry-")
@@ -271,6 +273,8 @@ class FoundryTests(unittest.TestCase):
         self.assertIn("will not resize", output)
         self.assertEqual(az.call_count, 3)
 
+    # The only Azure command that needs PyYAML, so plain Python 3.13 skips it.
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML is not installed")
     def test_render_config_exports_yaml_from_explicit_account_without_keys(self):
         import yaml
 
@@ -1215,6 +1219,7 @@ class DiagnosticsTests(unittest.TestCase):
 class PreflightDiagnosticsTests(unittest.TestCase):
     """--max-quota failures, using the MaxQuotaAzure fake from this module."""
 
+    @override
     def setUp(self):
         manifest = Path(__file__).resolve().parents[1] / "foundry-models.json"
         directory = self.enterContext(
