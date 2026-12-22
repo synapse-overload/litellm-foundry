@@ -1,4 +1,4 @@
-# Azure Foundry models in GitHub Copilot CLI
+# Azure Foundry models in GitHub Copilot CLI and Codex CLI
 
 Use one Copilot login and one `/model` picker. GitHub-hosted models use your
 Copilot plan; routes such as `litellm/astra` and `litellm/terra` use your Azure
@@ -6,10 +6,13 @@ deployments through an authenticated loopback proxy. A synced proxy only serves
 routes whose deployments are available. Selecting a Foundry model does not
 change your default model or subscription.
 
+For Codex CLI, use a [separate Foundry profile](#use-a-foundry-profile-in-codex-cli)
+with the same proxy and deployments. Plain `codex` keeps its usual provider.
+
 ## Bootstrap a fresh subscription
 
 From the checkout root, install Azure CLI with Bicep, [uv](https://docs.astral.sh/uv/)
-(0.13.15+), and GitHub Copilot CLI (tested with 1.0.125). Sign in to Azure CLI and
+(0.13.15+), and either GitHub Copilot CLI or Codex CLI. Sign in to Azure CLI and
 replace the placeholders below. Register the resource providers once if they are
 not already registered; this needs subscription-level permission.
 
@@ -44,7 +47,8 @@ capacity or supply the per-alias `modelCapacities` object in a parameters file.
 Account-only deployments in incremental mode leave existing models in place.
 
 Once the account has at least one healthy Azure OpenAI deployment with Responses
-API support, select it, then sync its catalog and launch Copilot:
+API support, select it, then sync its catalog. The last command launches Copilot;
+for Codex, skip that command and [configure the profile](#use-a-foundry-profile-in-codex-cli).
 
 ```sh
 uv run foundry target --subscription SUB --resource-group RG --name ACCOUNT
@@ -122,7 +126,54 @@ the key that an already-open session's provider reads, without creating or
 replacing it. `check` accepts the same option. Do **not** rerun `configure` or
 replace the key while that session is open.
 
-### How rate limiting works
+## Use a Foundry profile in Codex CLI
+
+Install Codex CLI (tested with 0.179.0) on `PATH`. With a
+[selected account](#optional-azure-operations) and a synced deployment
+snapshot, run from the checkout root:
+
+```sh
+uv run proxy configure --client codex
+uv run proxy start
+```
+
+In a second terminal, run `codex --profile foundry`. Codex may report that
+profiles use embedded mode rather than its shared background server. This
+does not affect the LiteLLM proxy.
+
+If the proxy is already running, skip `start`. For a non-default port, use
+the same `--port` on `configure`, `start` and `check`. For example, to use
+an existing proxy on `127.0.0.1:55555` and start on the `astra` deployment:
+
+```sh
+uv run proxy configure --client codex --port 55555 --default-model astra
+uv run proxy check --port 55555
+codex --profile foundry
+```
+
+Use `/model` to switch deployments, or `codex --profile foundry --model terra`
+to pick one for a session. Use the deployment alias, not `litellm/terra`.
+Without `--default-model`, configuration keeps the previous profile default
+if still available, otherwise it picks the first alias alphabetically.
+
+Codex loads a custom model catalog **instead of** its built-in list. To keep
+this change opt-in, `configure` writes `foundry.config.toml` and
+`foundry.models.json` under `CODEX_HOME` (default `~/.codex`), leaving
+`config.toml` and sign-in alone. The [provider's auth command](https://developers.openai.com/codex/config-advanced/#custom-model-providers)
+reads the local `.secrets/proxy.key` created by `start`. Neither key is copied
+into the profile. Configuration works offline: `codex debug models --bundled`
+supplies metadata for matching base models. Unrecognized models get basic
+settings and a warning.
+
+After a deployment sync, restart the proxy, rerun `configure --client codex`
+with your port, and reopen Codex. This refreshes the catalog, including
+removing retired aliases. Rerun configuration after moving the checkout or
+updating Codex, too. Refreshes preserve Codex's saved model choices and other
+settings. If the generated provider or catalog was edited or one file is
+missing, move both files aside before regenerating. `proxy launch` remains
+Copilot-only.
+
+## How rate limiting works
 
 With `uv run proxy start` or `uv run proxy launch`, an
 [admission controller](scripts/foundry_admission.py) decides when each
@@ -556,7 +607,8 @@ is saved under `.local/foundry-deployments` and applied when the proxy restarts.
   when multiple deployments use the same base model. Paused, deleted, unhealthy,
   and unsupported deployments are omitted. If no routes are available, startup
   fails. After syncing, restart the proxy and rerun `proxy configure` to add
-  newly discovered routes to Copilot CLI.
+  newly discovered routes to Copilot CLI or `proxy configure --client codex`
+  to refresh the Foundry profile.
 
 ## Source control and local checks
 
