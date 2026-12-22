@@ -116,7 +116,7 @@ async def probe(root, measure):
     from litellm.responses import streaming_iterator
 
     from scripts import foundry_backoff as backoff
-    from scripts import foundry_proxy_server, proxy
+    from scripts import foundry_proxy_server, foundry_redirects, proxy
     from scripts.foundry_deployments import effective_config, save_snapshot
     from tests.test_foundry_routes import LoopbackAzure, rate_limits
 
@@ -158,6 +158,7 @@ async def probe(root, measure):
             AZURE_API_KEY="test-only",
         )
         foundry_proxy_server.configure_logging()
+        foundry_redirects.install()
         backoff.handler.token_counter()
         foundry_proxy_server.install_status_route()
         common_request_processing.route_request = backoff.with_backoff(
@@ -189,6 +190,21 @@ async def probe(root, measure):
                     "enable_weighted_failover",
                     "enable_mid_stream_fallback_continuation",
                 )
+            }
+            policy = router.retry_policy
+            summary["retries"] = {
+                "router_budget": router.num_retries,
+                "policy": policy.model_dump() if policy is not None else None,
+                "group_policy": router.model_group_retry_policy or None,
+                "fallbacks": [
+                    router.fallbacks,
+                    router.context_window_fallbacks,
+                    router.content_policy_fallbacks,
+                ],
+                "route_budgets": {
+                    entry["model_name"]: entry["litellm_params"].get("num_retries")
+                    for entry in router.get_model_list() or []
+                },
             }
             summary["callbacks"] = [type(h).__name__ for h in litellm.callbacks]
             summary["message_logging_off"] = litellm.turn_off_message_logging
@@ -226,24 +242,64 @@ async def probe(root, measure):
                         "settled_success"
                     ]
                     summary["after_stream"] = names(pending() - before)
-                    upstream.failures[name] = [500]
-                    fallback = await client.post(
+                    admitted = controller.deployments[name].counters["admitted"]
+                    controls: dict[str, dict[str, object]] = {}
+                    # A request may try to bring LiteLLM's retries and fallbacks
+                    # back; none may reach the router or a second target.
+                    for label, extra, request_headers in (
+                        (
+                            "fallback",
+                            {"num_retries": 0, "fallbacks": [{name: [backup]}]},
+                            {},
+                        ),
+                        ("budget", {"num_retries": 5}, {}),
+                        ("header", {}, {"x-litellm-num-retries": "5"}),
+                        (
+                            "override",
+                            {
+                                "router_settings_override": {
+                                    "num_retries": 5,
+                                    "fallbacks": [{name: [backup]}],
+                                }
+                            },
+                            {},
+                        ),
+                    ):
+                        sent = len(upstream.bodies)
+                        upstream.failures[name] = [500] * 4
+                        failed = await client.post(
+                            "/v1/responses",
+                            headers={**headers, **request_headers},
+                            json={
+                                "model": name,
+                                "input": "audit-synthetic-body-marker",
+                                **extra,
+                            },
+                        )
+                        controls[label] = {
+                            "status": failed.status_code,
+                            "targets": [b["model"] for b in upstream.bodies[sent:]],
+                        }
+                    summary["controls"] = controls
+                    summary["controls_admissions"] = (
+                        controller.deployments[name].counters["admitted"] - admitted
+                    )
+                    summary["backup_admitted"] = backup in controller.deployments
+                    # A 503 before any stream is the controller's to resend, once.
+                    upstream.failures[name] = [503]
+                    upstream.headers[name] = {"retry-after-ms": "10"}
+                    sent = len(upstream.bodies)
+                    recovered = await client.post(
                         "/v1/responses",
                         headers=headers,
-                        json={
-                            "model": name,
-                            "input": "audit-synthetic-body-marker",
-                            "num_retries": 0,
-                            "fallbacks": [{name: [backup]}],
-                        },
+                        json={"model": name, "input": "audit-synthetic-503"},
                     )
-                    summary["fallback"] = {
-                        "status": fallback.status_code,
-                        "targets": [body["model"] for body in upstream.bodies[1:]],
-                        "total_admissions": {
-                            key: dep.counters["admitted"]
-                            for key, dep in controller.deployments.items()
-                        },
+                    summary["unavailable"] = {
+                        "status": recovered.status_code,
+                        "sends": len(upstream.bodies) - sent,
+                        "retries_503": controller.deployments[name].counters[
+                            "retries_503"
+                        ],
                     }
                 if measure:
                     async with asyncio.timeout(45):
@@ -310,6 +366,21 @@ def main() -> None:
                 summary["pool_closed"],
             ) != (200, 1, 1, True) or not all(t.done() for t in survivors):
                 raise RuntimeError("Unexpected proxy lifecycle result")
+            if (
+                summary["controls_admissions"],
+                summary["backup_admitted"],
+                [
+                    (c["status"], len(c["targets"]))
+                    for c in summary["controls"].values()
+                ],
+                summary["unavailable"],
+            ) != (
+                4,
+                False,
+                [(500, 1)] * 4,
+                {"status": 200, "sends": 2, "retries_503": 1},
+            ):
+                raise RuntimeError("A retry or fallback bypassed the controller")
         finally:
             os.chdir(original)
 

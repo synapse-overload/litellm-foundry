@@ -6,6 +6,8 @@ because the proxy depends on how the pinned version connects them.
 """
 
 import asyncio
+from collections.abc import Callable
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -47,6 +49,8 @@ class LoopbackAzure:
         self.headers: dict[str, dict[str, str]] = {}
         self.gates: dict[str, threading.Event] = {}
         self.bodies: list[dict[str, Any]] = []
+        self.targets: list[str] = []  # The deployment each send was addressed to.
+        self.header_names: list[frozenset[str]] = []  # Lowercase, never values.
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -73,8 +77,10 @@ class LoopbackAzure:
 
     def answer(self, http: BaseHTTPRequestHandler, body: dict[str, Any]) -> None:
         self.bodies.append(body)
+        self.header_names.append(frozenset(key.lower() for key in http.headers))
         name = http.path.partition("/deployments/")[2].partition("/")[0]
         name = name or body["model"]
+        self.targets.append(name)
         failures = self.failures.get(name)
         status = failures.pop(0) if failures else 200
         self.trace.append(f"send:{status}" if status else "send:stall")
@@ -293,7 +299,8 @@ class ObservedBackoff(backoff.FoundryBackoff):
     """Record the boundary events, never the request or response content."""
 
     def __init__(self, trace):
-        super().__init__(FakeClock(auto=True), jitter_ms=lambda: 0)
+        self.fake_clock = FakeClock(auto=True)
+        super().__init__(self.fake_clock, uniform=lambda: 0.0, jitter_ms=lambda: 0)
         self.trace = trace
         self.events: list[tuple[str, tuple[int, int] | None]] = []
 
@@ -324,8 +331,11 @@ class RouteCase(unittest.IsolatedAsyncioTestCase):
         self.azure = LoopbackAzure()
         self.addCleanup(self.azure.close)
         self.deployment_params: dict[str, object] = {}
+        # Whether generated routes keep their own ``num_retries: 0``.
+        self.route_budget = True
         self.trace = self.azure.trace
         self.handler = ObservedBackoff(self.trace)
+        self.clock = self.handler.fake_clock
         self.controller = self.handler.controller
         environment = {
             "FOUNDRY_BASE_URL": self.azure.url,
@@ -349,6 +359,8 @@ class RouteCase(unittest.IsolatedAsyncioTestCase):
             entry["litellm_params"].update(
                 api_base=self.azure.url, api_key="test-only", api_version="preview"
             )
+            if not self.route_budget:
+                entry["litellm_params"].pop("num_retries")
             entry["litellm_params"].update(self.deployment_params)
             if timeout is not None:
                 entry["litellm_params"]["timeout"] = timeout
@@ -470,14 +482,26 @@ class ProxyRouteCase(RouteCase):
 
         self.enterContext(patch.object(PythonHost, "sleep", sleep))
 
-    def configure(self, name, route, *, control=False, timeout=None):
+    def configure(self, name, route, *, legacy=False, timeout=None, extra=()):
+        """Generated routes under the shipped policy, or the one before stage 04.
+
+        ``legacy`` restores the router's own retries (budget two, only
+        rate limits excepted) without the route's budget or the controller's
+        removal of request keys. It measures what LiteLLM does when nothing is
+        controlled and is never a configuration.
+        ``extra`` names more routes, such as a fallback target.
+        """
         settings = self.settings.copy()
-        if control:
-            settings["num_retries"] = 0
+        if legacy:
+            settings.update(num_retries=2, retry_policy={"RateLimitErrorRetries": 0})
+            self.route_budget = False
+            self.enterContext(
+                patch.object(backoff, "own_retries", lambda body, **_: [])
+            )
         info = (
             {"mode": "chat", "base_model": "azure/gpt-4o"} if route == "native" else {}
         )
-        self.route(name, settings=settings, timeout=timeout, **info)
+        self.route(name, *extra, settings=settings, timeout=timeout, **info)
         self.handler.events.clear()
         self.attempts = 0
         self.azure.bodies.clear()
@@ -510,7 +534,9 @@ class ProxyRouteCase(RouteCase):
         self.enterContext(patch.object(self.router, method, routed))
         return deployment
 
-    async def post(self, name, route, *, stream=False, disconnect=None, **params):
+    async def post(
+        self, name, route, *, stream=False, disconnect=None, headers=None, **params
+    ):
         content: dict[str, Any]
         if route == "responses":
             path, content = "/v1/responses", {"input": "hello"}
@@ -556,7 +582,9 @@ class ProxyRouteCase(RouteCase):
         ):
             with patch.object(proxy_server, "llm_router", self.router):
                 return await client.post(
-                    path, json={"model": name, "stream": stream, **content, **params}
+                    path,
+                    headers=headers,
+                    json={"model": name, "stream": stream, **content, **params},
                 )
 
     def check_sends(self, deployment, route, admissions, max_attempts):
@@ -569,12 +597,20 @@ class ProxyRouteCase(RouteCase):
             self.assertIn("messages" if route == "native" else "input", body)
         self.assertFalse(self.controller.reservations)
 
-    def fail_before_content(self, name, route):
+    async def wait_for_waiter(self, deployment, task):
+        """The first attempt failed and its retry waits in the queue."""
+        await until(lambda: len(deployment.waiters) == 1 or task.done())
+
+    async def wait_for_sends(self, count):
+        await until(lambda: len(self.azure.bodies) >= count)
+
+    def fail_before_content(self, name, route, code="server_error"):
         if route == "native":
-            events = [{"error": {"code": "server_error", "message": "fixture"}}]
+            events = [{"error": {"code": code, "message": "fixture"}}]
         else:
             created, _, error = self.azure.terminal(name, "error")
             error["sequence_number"] = 1
+            error["code"] = code
             events = [created, error]
         self.azure.first_stream[name] = events
 
@@ -601,11 +637,12 @@ class LifecycleTests(ProxyRouteCase):
                     self.assertNotIn("timeout", self.azure.bodies[0])
                     self.assertNotIn("stream_timeout", self.azure.bodies[0])
 
-    async def test_zero_retry_control_stops_before_content_recovery(self):
+    async def test_a_stream_failing_before_content_is_never_replayed(self):
+        """The shipped policy: one send, and no replay after the handoff."""
         for route in ROUTES:
             with self.subTest(route):
                 name = f"{route}-early-control"
-                deployment = self.configure(name, route, control=True)
+                deployment = self.configure(name, route)
                 self.fail_before_content(name, route)
                 response = await self.post(name, route, stream=True)
                 await self.active(0)
@@ -619,19 +656,25 @@ class LifecycleTests(ProxyRouteCase):
                 else:
                     self.assertEqual(response.status_code, 500)
 
-    async def test_stream_recovery_never_replays_after_first_client_body(self):
+    async def test_the_former_router_policy_replayed_streams_after_handoff(self):
+        """Why the router may not retry: its replay bypassed the controller.
+
+        With the router's own budget, a Responses stream failing before its
+        first content was replayed after ``dispatch`` had returned it and
+        after its attempt was settled. Never replayed after a client body.
+        """
         for route in ROUTES:
             with self.subTest(route):
                 name = f"{route}-early"
-                deployment = self.configure(name, route)
+                deployment = self.configure(name, route, legacy=True)
                 self.fail_before_content(name, route)
                 response = await self.post(name, route, stream=True)
                 await self.active(0)
                 await until(lambda: "callback:failure" in self.trace)
-                if self.attempts > 1:
-                    await until(lambda: "callback:success" in self.trace)
-                    self.assertEqual(response.status_code, 200)
-                    self.assertIn(("success", (25, 7)), self.handler.events)
+                await until(lambda: "callback:success" in self.trace)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(("success", (25, 7)), self.handler.events)
+                self.assertEqual(self.attempts, 2)
                 self.check_sends(deployment, route, 1, 2)
                 after_body = self.trace[self.trace.index("client:first-body") :]
                 self.assertFalse(
@@ -657,17 +700,122 @@ class LifecycleTests(ProxyRouteCase):
         self.assertEqual(self.used(name), charged)
         self.assertFalse(self.controller.reservations)
 
-    async def test_request_can_lower_retry_budget_without_forwarding_it(self):
+    async def test_client_retry_and_fallback_keys_cannot_add_sends(self):
+        """A request, a header or an override may not make LiteLLM resend."""
+        backup = "backup-target"
+        controls: dict[str, Callable[[str], dict[str, Any]]] = {
+            "request budget": lambda name: {"num_retries": 5},
+            "request client budget": lambda name: {"max_retries": 5},
+            "request fallback": lambda name: {
+                "num_retries": 0,
+                "fallbacks": [{name: [backup]}],
+            },
+            "window fallback": lambda name: {
+                "context_window_fallbacks": [{name: [backup]}],
+                "content_policy_fallbacks": [{name: [backup]}],
+            },
+            "override": lambda name: {
+                "router_settings_override": {
+                    "num_retries": 5,
+                    "fallbacks": [{name: [backup]}],
+                    "model_group_retry_policy": {name: {"DefaultRetries": 5}},
+                }
+            },
+            "header": lambda name: {"headers": {"x-litellm-num-retries": "5"}},
+        }
+        for route in ROUTES:
+            for label, make in controls.items():
+                with self.subTest(route=route, control=label):
+                    name = f"{route}-keys-{label.replace(' ', '-')}"
+                    deployment = self.configure(name, route, extra=(backup,))
+                    self.azure.failures[name] = [500] * 8
+                    response = await self.post(name, route, **make(name))
+                    await until(lambda: "callback:failure" in self.trace)
+                    self.assertEqual(response.status_code, 500)
+                    self.check_sends(deployment, route, 1, 1)
+                    self.assertEqual(self.azure.targets, [name])
+                    self.assertNotIn(backup, self.controller.deployments)
+                    # The router's own keys never reach Azure, among them the
+                    # one that switches its fallbacks off.
+                    for forwarded in (
+                        "num_retries",
+                        "max_retries",
+                        "fallbacks",
+                        "disable_fallbacks",
+                        "router_settings_override",
+                    ):
+                        self.assertNotIn(forwarded, self.azure.bodies[0])
+                    self.azure.targets.clear()
+
+    async def test_a_failed_lookup_cannot_add_sends_either(self):
+        """The unadmitted branch still goes through the router, so keys go too."""
+        backup = "backup-lookup"
         for route in ROUTES:
             with self.subTest(route):
-                name = f"{route}-no-retry"
-                deployment = self.configure(name, route)
-                self.azure.failures[name] = [503]
-                response = await self.post(name, route, num_retries=0)
-                self.assertEqual(response.status_code, 503)
-                await until(lambda: "callback:failure" in self.trace)
-                self.check_sends(deployment, route, 1, 1)
-                self.assertNotIn("num_retries", self.azure.bodies[0])
+                name = f"{route}-lookup"
+                self.configure(name, route, extra=(backup,))
+                self.azure.failures[name] = [500] * 8
+                with patch.object(self.handler, "deployment_for", return_value=None):
+                    response = await self.post(
+                        name,
+                        route,
+                        num_retries=5,
+                        fallbacks=[{name: [backup]}],
+                        router_settings_override={"num_retries": 5},
+                    )
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(self.azure.targets, [name])
+                self.assertEqual(len(self.azure.bodies), 1)
+                self.assertNotIn("disable_fallbacks", self.azure.bodies[0])
+                self.azure.targets.clear()
+
+    async def test_a_list_of_models_is_refused_and_nothing_is_sent(self):
+        """LiteLLM would fan a comma-separated list out to every deployment."""
+        for route in ("responses", "native"):
+            for extra in ({}, {"fastest_response": True}, {"num_retries": 3}):
+                with self.subTest(route=route, extra=extra):
+                    first, second = f"{route}-list-a", f"{route}-list-b"
+                    deployment = self.configure(first, route, extra=(second,))
+                    response = await self.post(f"{first},{second}", route, **extra)
+                    self.assertEqual(response.status_code, 400)
+                    error = response.json()["error"]
+                    self.assertEqual(error["code"], "unsupported_model_list")
+                    self.assertEqual(self.azure.bodies, [])
+                    self.assertEqual(deployment.counters["admitted"], 0)
+                    self.assertFalse(self.controller.reservations)
+        self.assertGreaterEqual(
+            self.controller.counters["rejected_unsupported_model_list"], 6
+        )
+
+    async def test_without_the_controller_request_keys_would_reach_the_router(self):
+        """The control for the test above: the router honors these keys."""
+        backup = "backup-control"
+        for route in ROUTES:
+            with self.subTest(route):
+                name = f"{route}-keys-control"
+                self.configure(name, route, extra=(backup,))
+                self.azure.failures[name] = [500] * 8
+                call = (
+                    self.router.aresponses
+                    if route == "responses"
+                    else self.router.acompletion
+                )
+                content = (
+                    {"input": "hello"}
+                    if route == "responses"
+                    else {"messages": [{"role": "user", "content": "hello"}]}
+                )
+                # The policy beats a positive budget, so only the keys below,
+                # which switch it off or leave it, reach another target.
+                with self.assertRaises(Exception):  # noqa: B017 - any failure
+                    await call(model=name, num_retries=2, **content)
+                self.assertEqual(self.azure.targets, [name])
+                self.azure.targets.clear()
+                await call(
+                    model=name, num_retries=0, fallbacks=[{name: [backup]}], **content
+                )
+                self.assertEqual(self.azure.targets, [name, backup])
+                self.azure.targets.clear()
 
     async def test_content_gate_separates_handoff_from_usage_and_end(self):
         name = "gated-response"
@@ -710,35 +858,38 @@ class LifecycleTests(ProxyRouteCase):
         self.assertEqual(deployment.counters["cancelled_in_flight"], 1)
         self.assertGreater(self.used(name), deployment.settings.expected_output_tokens)
 
-    async def test_cancel_during_router_wait_stops_resend_and_keeps_charge(self):
-        name = "cancel-wait"
-        deployment = self.configure(name, "responses")
-        self.azure.failures[name] = [503]
-        self.azure.headers[name] = {"retry-after": "2"}
-        waiting = asyncio.Event()
-
-        async def pause(host, delay):
-            self.delays.append(delay)
-            waiting.set()
-            await asyncio.Event().wait()
-
-        with patch.object(PythonHost, "sleep", pause):
-            task = asyncio.create_task(self.post(name, "responses"))
-            try:
-                await until(lambda: waiting.is_set() or task.done())
-            finally:
-                task.cancel()
-                with self.assertRaises(asyncio.CancelledError):
-                    await task
-        self.assertGreaterEqual(self.delays[0], 2)
-        self.assertEqual(self.attempts, 1)
-        self.assertEqual(len(self.azure.bodies), 1)
-        self.assertEqual(deployment.counters["cancelled_in_flight"], 1)
-        self.assertGreater(self.used(name), deployment.settings.expected_output_tokens)
-        (reservation,) = self.controller.reservations.values()
-        self.assertEqual(reservation.state, "abandoned")
-        self.controller.expire_leases(reservation.lease_until)
-        self.assertFalse(self.controller.reservations)
+    async def test_cancel_during_the_503_wait_stops_the_resend(self):
+        for route in ROUTES:
+            with self.subTest(route):
+                name = f"{route}-cancel-wait"
+                deployment = self.configure(name, route)
+                self.clock.auto = False  # The retry now waits, visibly.
+                self.azure.failures[name] = [503]
+                self.azure.headers[name] = {"retry-after": "2"}
+                task = asyncio.create_task(self.post(name, route))
+                try:
+                    await self.wait_for_waiter(deployment, task)
+                    self.assertEqual(len(deployment.waiters), 1)
+                finally:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertEqual(len(self.azure.bodies), 1)
+                self.assertEqual(self.trace.count("send:503"), 1)
+                self.assertNotIn("router:wait", self.trace)
+                self.assertEqual(deployment.waiters, [])
+                self.assertEqual(self.controller.reservations, {})
+                self.assertEqual(deployment.counters["retries"], 0)
+                self.assertEqual(deployment.counters["cancelled_in_queue"], 1)
+                # The rejected send keeps its request slot, but not its tokens,
+                # and the 503 still holds back the next client.
+                self.assertEqual(self.used(name), 0)
+                self.assertGreater(
+                    deployment.budget.not_before, self.handler.clock.now()
+                )
+                self.azure.bodies.clear()
+                self.trace.clear()
+                self.clock.auto = True
 
     async def wait_for_successes(self, count):
         await until(lambda: self.trace.count("callback:success") >= count)
@@ -779,72 +930,316 @@ class LifecycleTests(ProxyRouteCase):
 
 
 class ProxyContractTests(ProxyRouteCase):
-    async def test_failure_sends_with_policy_and_without_router_retries(self):
+    async def test_shipped_policy_sends_once_per_admission(self):
         hints = {"retry-after": "300", "retry-after-ms": "300000"}
         for route in ROUTES:
-            for control in (True, False):
-                for status, hinted in (
-                    (400, False),
-                    (401, False),
-                    (403, False),
-                    (404, False),
-                    (429, True),
-                    (500, False),
-                    (503, False),
-                    (503, True),
-                    (0, False),
-                ):
-                    name = f"{route}-{status}-{int(hinted)}-{int(control)}"
-                    with self.subTest(name, control=control):
-                        deployment = self.configure(
-                            name,
-                            route,
-                            control=control,
-                            timeout=0.3 if not status else None,
-                        )
-                        limit = (
-                            1
-                            if control or status in (400, 401, 404, 429)
-                            else 1 + self.settings["num_retries"]
-                        )
-                        self.azure.failures[name] = [status] * limit
-                        self.azure.headers[name] = hints if hinted else {}
-                        response = await self.post(name, route)
-                        await until(lambda: self.handler.events)
-                        self.assertEqual(response.status_code, status or 408)
-                        self.assertEqual(self.handler.events, [("failure", None)])
-                        # Bound router attempts, but don't require it to replay a
-                        # possibly accepted request. Every send needs an attempt.
-                        self.check_sends(deployment, route, 1, limit)
-                        retry = {
-                            key: response.headers[key]
-                            for key in hints
-                            if key in response.headers
-                        }
-                        if status == 429:
-                            self.assertEqual(retry, hints)
-                            self.assertEqual(self.used(name), 0)
+            for status, hinted in (
+                (400, False),
+                (401, False),
+                (403, False),
+                (404, False),
+                (429, True),
+                (500, False),
+                (502, False),
+                (504, False),
+                (529, False),  # LiteLLM reports it as a 503, which it never was.
+                (0, False),
+            ):
+                name = f"{route}-{status}-{int(hinted)}"
+                with self.subTest(name):
+                    deployment = self.configure(
+                        name, route, timeout=0.3 if not status else None
+                    )
+                    self.azure.failures[name] = [status] * 3
+                    self.azure.headers[name] = hints if hinted else {}
+                    response = await self.post(name, route)
+                    await until(lambda: self.handler.events)
+                    reported = {0: 408, 529: 503}.get(status, status)
+                    self.assertEqual(response.status_code, reported)
+                    self.assertEqual(self.handler.events, [("failure", None)])
+                    self.check_sends(deployment, route, 1, 1)
+                    self.assertNotIn("router:wait", self.trace)
+                    retry = {
+                        key: response.headers[key]
+                        for key in hints
+                        if key in response.headers
+                    }
+                    if status == 429:
+                        self.assertEqual(retry, hints)
+                        self.assertEqual(self.used(name), 0)
+                    else:
+                        self.assertEqual(deployment.counters["settled_failed"], 1)
+                        self.assertEqual(retry, {})
+                        output = deployment.settings.expected_output_tokens
+                        self.assertGreater(self.used(name), 0)
+                        if status in (400, 401, 403, 404):
+                            self.assertLess(self.used(name), output)
                         else:
-                            self.assertEqual(deployment.counters["settled_failed"], 1)
-                            if hinted:
-                                for key, value in hints.items():
-                                    self.assertEqual(
-                                        response.headers[f"llm_provider-{key}"], value
-                                    )
-                            else:
-                                self.assertEqual(retry, {})
-                            output = deployment.settings.expected_output_tokens
-                            self.assertGreater(self.used(name), 0)
-                            if status in (400, 401, 403, 404):
-                                self.assertLess(self.used(name), output)
-                            else:
-                                self.assertGreater(self.used(name), output)
+                            self.assertGreater(self.used(name), output)
+
+    async def test_the_former_router_policy_resent_without_admission(self):
+        """What the router did, which the controller can no longer allow."""
+        for route in ROUTES:
+            for status in (403, 500, 502, 504, 529, 0):
+                name = f"{route}-{status}-legacy"
+                with self.subTest(name):
+                    deployment = self.configure(
+                        name, route, legacy=True, timeout=0.3 if not status else None
+                    )
+                    self.azure.failures[name] = [status] * 3
+                    response = await self.post(name, route)
+                    await until(lambda: self.handler.events)
+                    reported = {0: 408, 529: 503}.get(status, status)
+                    self.assertEqual(response.status_code, reported)
+                    self.check_sends(deployment, route, 1, 3)
+                    self.assertEqual(len(self.azure.bodies), 3)
+
+    async def test_each_router_control_alone_ends_the_default_retries(self):
+        """Which value the router really uses, for unary calls and for streams.
+
+        The controller's own removal of request keys is off here, so only the
+        configuration speaks. A positive request budget beats the route's and
+        the router's number, but not a retry policy field.
+        """
+        self.enterContext(patch.object(backoff, "own_retries", lambda body, **_: []))
+        fixed = {
+            key: value
+            for key, value in self.settings.items()
+            if key in ("router_general_settings", "ignore_invalid_deployments")
+        }
+        rate_limits_only = {"RateLimitErrorRetries": 0}
+        everything = {**rate_limits_only, "DefaultRetries": 0}
+        # Sends: default unary, request budget unary, default stream, request stream.
+        controls = {
+            "no control": (2, rate_limits_only, False, (3, 4, 2, 2)),
+            "route budget": (2, rate_limits_only, True, (1, 4, 1, 2)),
+            "router budget": (0, rate_limits_only, False, (1, 4, 1, 2)),
+            "retry policy": (2, everything, False, (1, 1, 1, 1)),
+        }
+        for label, (router, policy, route_budget, expected) in controls.items():
+            sends = []
+            for route in ROUTES:
+                with self.subTest(control=label, route=route):
+                    self.settings.clear()
+                    self.settings.update(fixed, num_retries=router, retry_policy=policy)
+                    self.route_budget = route_budget
+                    counts = []
+                    scenarios = ("unary", "request", "stream", "stream request")
+                    for scenario, wanted in zip(scenarios, expected, strict=True):
+                        name = f"{route}-{label}-{scenario}".replace(" ", "-")
+                        self.configure(name, route)
+                        self.route_budget = route_budget
+                        params = {"num_retries": 3} if "request" in scenario else {}
+                        if scenario.startswith("stream"):
+                            self.fail_before_content(name, route)
+                        else:
+                            self.azure.failures[name] = [500] * 8
+                        streaming = scenario.startswith("stream")
+                        await self.post(name, route, stream=streaming, **params)
+                        if streaming:  # A replay is background work.
+                            await self.wait_for_sends(wanted)
+                            await asyncio.sleep(0.05)
+                        counts.append(len(self.azure.bodies))
+                    self.assertEqual(tuple(counts), expected)
+                    sends.append(counts)
+            self.assertEqual(len({tuple(c) for c in sends}), 1, label)
+
+    async def test_two_retry_owners_would_multiply_the_sends_of_a_503(self):
+        """Why ownership moves atomically: the controller resends a 503 too."""
+        for route in ROUTES:
+            with self.subTest(route):
+                name = f"{route}-two-owners"
+                deployment = self.configure(name, route, legacy=True)
+                self.azure.failures[name] = [503] * 12
+                self.azure.headers[name] = {"retry-after": "1"}
+                response = await self.post(name, route)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(deployment.counters["admitted"], 3)
+                self.assertEqual(len(self.azure.bodies), 9)  # Three owners' worth.
+
+    async def test_a_503_before_any_stream_is_retried_and_then_settled(self):
+        for route in ROUTES:
+            for stream in (False, True):
+                name = f"{route}-503-recovery-{int(stream)}"
+                with self.subTest(route=route, stream=stream):
+                    deployment = self.configure(name, route)
+                    if route == "native" and not stream:
+                        self.azure.events[name] = self.azure.finished_chat(
+                            name, "stop", False
+                        )
+                    self.azure.failures[name] = [503]
+                    self.azure.headers[name] = {"retry-after": "1"}
+                    response = await self.post(name, route, stream=stream)
+                    self.assertEqual(response.status_code, 200)
+                    await self.active(0)
+                    await until(lambda: ("success", (25, 7)) in self.handler.events)
+                    self.check_sends(deployment, route, 2, 2)
+                    self.assertEqual(self.trace.count("send:503"), 1)
+                    self.assertNotIn("router:wait", self.trace)
+                    counters = deployment.counters
+                    self.assertEqual(counters["upstream_503"], 1)
+                    self.assertEqual(counters["upstream_429_capacity"], 0)
+                    self.assertEqual(counters["upstream_429_tpm"], 0)
+                    self.assertEqual(
+                        (counters["retries"], counters["retries_503"]), (1, 1)
+                    )
+                    self.assertEqual(counters["settled_success"], 1)
+                    self.assertEqual(counters["retries_exhausted"], 0)
+                    # Only the retry's usage is charged; both sends hold a slot.
+                    self.assertEqual(self.used(name), 32)
+                    now = self.handler.clock.now()
+                    self.assertEqual(deployment.budget.requests_used(now, 60), 2)
+                    self.assertEqual(self.clock.sleeps, [1.0])
+                    self.clock.sleeps.clear()
+                    self.azure.targets.clear()
+
+    async def test_a_third_503_is_not_retried_and_keeps_its_status_and_hint(self):
+        for route in ROUTES:
+            with self.subTest(route):
+                name = f"{route}-503-exhausted"
+                deployment = self.configure(name, route)
+                self.azure.failures[name] = [503] * 6
+                self.azure.headers[name] = {
+                    "X-MS-Retry-After-MS": "1500",
+                    "x-request-id": "request-1",
+                }
+                response = await self.post(name, route)
+                self.assertEqual(response.status_code, 503)
+                self.check_sends(deployment, route, 3, 3)
+                counters = deployment.counters
+                self.assertEqual(counters["retries"], 2)
+                self.assertEqual(counters["retries_503"], 2)
+                self.assertEqual(counters["upstream_503"], 3)
+                self.assertEqual(counters["retries_exhausted"], 1)
+                self.assertEqual(self.used(deployment.name), 0)
+                # Two waits, and no sleep after the last failure.
+                self.assertEqual(self.clock.sleeps, [1.5, 1.5])
+                hints = {
+                    key: value
+                    for key, value in response.headers.items()
+                    if "retry" in key.lower()
+                }
+                self.assertEqual(hints, {"retry-after-ms": "1500", "retry-after": "2"})
+                self.assertEqual(
+                    response.headers["llm_provider-x-request-id"], "request-1"
+                )
+                self.clock.sleeps.clear()
+                self.azure.targets.clear()
+
+    async def test_mixed_429_and_503_failures_share_one_retry_count(self):
+        for route in ROUTES:
+            with self.subTest(route):
+                name = f"{route}-mixed"
+                deployment = self.configure(name, route)
+                self.azure.failures[name] = [503, 429, 503, 503, 200]
+                self.azure.headers[name] = {"retry-after": "1"}
+                response = await self.post(name, route)
+                self.assertEqual(response.status_code, 503)
+                self.check_sends(deployment, route, 4, 4)
+                counters = deployment.counters
+                # Neither count restarted: three resends, two of them after a 503.
+                self.assertEqual((counters["retries"], counters["retries_503"]), (3, 2))
+                self.assertEqual(counters["upstream_503"], 3)
+                self.assertEqual(counters["upstream_429_other"], 1)
+                self.assertEqual(counters["retries_exhausted"], 1)
+                self.clock.sleeps.clear()
+
+    async def test_a_503_that_is_not_proven_pre_stream_is_never_replayed(self):
+        for route in ROUTES:
+            with self.subTest(route):
+                name = f"{route}-503-event"
+                deployment = self.configure(name, route)
+                self.fail_before_content(name, route, code="service_unavailable")
+                response = await self.post(name, route, stream=True)
+                await self.active(0)
+                await until(lambda: "callback:failure" in self.trace)
+                # A Responses stream reports its error in a 200 body.
+                expected = 200 if route == "responses" else 500
+                self.assertEqual(response.status_code, expected)
+                self.check_sends(deployment, route, 1, 1)
+                self.assertEqual(deployment.counters["upstream_503"], 0)
+                self.assertEqual(deployment.counters["retries"], 0)
+
+    @contextmanager
+    def watching(self):
+        """The errors the controller's attempts end with, as a list."""
+        seen: list[BaseException] = []
+        attempts = self.handler._attempts
+
+        async def spy(*args, **kwargs):
+            try:
+                return await attempts(*args, **kwargs)
+            except BaseException as error:
+                seen.append(error)
+                raise
+
+        with patch.object(self.handler, "_attempts", spy):
+            yield seen
+
+    def fail_with_status(self, name, route, carrier):
+        """A stream error before content that carries the number 503.
+
+        ``carrier`` names where it sits: the error's ``status`` and
+        ``status_code`` fields, or its ``code``, which LiteLLM reads as an HTTP
+        status when it is all digits.
+        """
+        code = (
+            {"code": "503", "message": "fixture"}
+            if carrier == "numeric code"
+            else {
+                "code": "service_unavailable",
+                "message": "fixture",
+                "status": 503,
+                "status_code": 503,
+            }
+        )
+        if route == "native":
+            top = {} if carrier == "numeric code" else {"status_code": 503}
+            self.azure.first_stream[name] = [{"error": code, **top}]
+        elif carrier == "failed event":
+            started, _, end = self.azure.terminal(name, "failed")
+            end["response"]["error"] = code
+            self.azure.first_stream[name] = [started, end]
+        else:
+            started, _, error = self.azure.terminal(name, "error")
+            error.update(code, sequence_number=1)
+            self.azure.first_stream[name] = [started, error]
+
+    async def test_a_numeric_503_inside_a_stream_error_is_never_replayed(self):
+        """A 503 number in a 200 stream is not Azure answering with HTTP 503.
+
+        The adapter turns an error event into an exception of its own. It keeps
+        a provider status only when it was a real number, so this checks what
+        reaches the controller for each way of carrying one.
+        """
+        carriers = {
+            "responses": ("error event", "failed event", "numeric code"),
+            "converted": ("error event", "failed event", "numeric code"),
+            "native": ("status fields", "numeric code"),
+        }
+        for route in ROUTES:
+            for carrier in carriers[route]:
+                with self.subTest(route=route, carrier=carrier):
+                    name = f"{route}-503-number-{carrier.replace(' ', '-')}"
+                    deployment = self.configure(name, route)
+                    self.fail_with_status(name, route, carrier)
+                    with self.watching() as seen:
+                        await self.post(name, route, stream=True)
+                        await self.active(0)
+                        await until(lambda: "callback:failure" in self.trace)
+                    for error in seen:
+                        self.assertFalse(backoff.rejected_before_stream(error))
+                    self.check_sends(deployment, route, 1, 1)
+                    self.assertNotIn("router:wait", self.trace)
+                    self.assertEqual(deployment.counters["upstream_503"], 0)
+                    self.assertEqual(deployment.counters["retries"], 0)
+                    self.assertFalse(self.clock.sleeps)
 
     async def test_throttling_stops_after_the_default_retries_with_one_hint(self):
         for route in ROUTES:
             with self.subTest(route):
                 name = f"{route}-exhausted"
-                deployment = self.configure(name, route, control=True)
+                deployment = self.configure(name, route)
                 self.azure.failures[name] = [429] * 8
                 self.azure.headers[name] = {
                     "X-MS-Retry-After-MS": "1000",

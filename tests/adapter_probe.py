@@ -13,16 +13,16 @@ from tests.test_foundry_routes import ROUTES, ProxyRouteCase
 class Probe(ProxyRouteCase):
     """One isolated loopback exchange per row, including real failure callbacks."""
 
-    def __init__(self, route: str, scenario: str, control: bool):
+    def __init__(self, route: str, scenario: str, legacy: bool):
         super().__init__("measure")
         self.route_kind = route
         self.scenario = scenario
-        self.control = control
+        self.legacy = legacy
         self.row: dict[str, object] = {}
 
     async def measure(self):
         route, case = self.route_kind, self.scenario
-        name = f"{route}-{case}-{int(self.control)}"
+        name = f"{route}-{case}-{int(self.legacy)}"
         if case == "group":
             self.settings["model_group_retry_policy"] = {name: {"DefaultRetries": 1}}
         elif case == "deployment":
@@ -30,7 +30,7 @@ class Probe(ProxyRouteCase):
         deployment = self.configure(
             name,
             route,
-            control=self.control,
+            legacy=self.legacy,
             timeout=0.3 if case == "timeout" else None,
         )
         params = {}
@@ -49,7 +49,7 @@ class Probe(ProxyRouteCase):
                 "server": 500,
                 "unavailable": 503,
             }[case]
-            self.azure.failures[name] = [status] * (1 + self.settings["num_retries"])
+            self.azure.failures[name] = [status] * 3
         elif case == "redirect":
             self.azure.failures[name] = [307]
             path = (
@@ -91,7 +91,7 @@ class Probe(ProxyRouteCase):
         self.row = {
             "route": route,
             "scenario": case,
-            "zero_router_default": self.control,
+            "former_router_policy": self.legacy,
             "status": response.status_code,
             "sends": len(sends),
             "admissions": deployment.counters["admitted"],
@@ -123,7 +123,7 @@ def differences(previous, current):
 
     def index(rows):
         return {
-            (row["route"], row["scenario"], row["zero_router_default"]): row
+            (row["route"], row["scenario"], row["former_router_policy"]): row
             for row in rows
         }
 
@@ -173,8 +173,8 @@ def main() -> None:
         if route != "native":
             cases.extend(["partial", "empty", "failed", "refusal"])
         for scenario in cases:
-            for control in (True, False):
-                probes.append(Probe(route, scenario, control))
+            for legacy in (False, True):
+                probes.append(Probe(route, scenario, legacy))
     result = unittest.TextTestRunner().run(unittest.TestSuite(probes))
     if not result.wasSuccessful():
         raise SystemExit(1)

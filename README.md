@@ -129,9 +129,12 @@ With `uv run proxy start` or `uv run proxy launch`, an
 Responses or Chat Completions request may be sent to Azure. Each deployment has
 its own budget, queue and counters, so one full queue never holds up another.
 [docs/admission-control.md](docs/admission-control.md) records the design, the
-facts it relies on, and its limitations. An admission is not a count of upstream
-sends: LiteLLM can retry internally, even while reading a returned stream.
-See the [integration contract and upgrade checks](docs/litellm-contract.md).
+facts it relies on, and its limitations. For these routes the controller is the
+only owner of retries: LiteLLM's own retries, stream replay and request-chosen
+fallbacks are switched off, so an admission is one send to Azure, except for
+transport-level resends such as a redirect (which never carries your key to
+another origin). See the
+[integration contract and upgrade checks](docs/litellm-contract.md).
 
 - **Budget.** The TPM and RPM limits in the deployment snapshot, lowered by any
   local cap, are the starting estimate. Usage is counted in sliding windows of
@@ -218,15 +221,29 @@ jitter, from one or two seconds up to a minute; 429s from one burst count as one
 step. The cooldown is shared by the deployment's requests, and the retried
 request keeps the priority it had earned by waiting.
 
+**Azure 503s.** A 503 that Azure itself returned before any stream started is
+sent again, after the same hints and cooldown as a 429 (without a hint, a short
+jittered backoff), at most twice per request and within `max_retries` and the
+wait limit. It is a capacity signal, never counted as token exhaustion
+(`upstream_503`). A timeout, a dropped connection, a 500, 502 or 504 and any
+error after a stream began are never resent, because the request may have run:
+the client sees the failure. LiteLLM used to resend those silently.
+
 A request is sent again at most `max_retries` times (five by default, so six
 sends in all), counting refusals that never reached Azure too, and never beyond
 the wait limit. When it runs out of retries, the client gets Azure's last error
 at once, after the cooldown was set and the attempt settled; `Retry-After` and
 `retry-after-ms` are the only retry hints it carries. The controller stops
-retrying when dispatch returns. The shipped router policy disables its own
-rate-limit retries, but that does not
-prevent [other resends](docs/litellm-contract.md#what-the-trace-disproved),
-including recovery before the first generated content and request-selected fallbacks.
+retrying when dispatch returns, because LiteLLM no longer replays a stream
+itself. Each generated route and the router policy set LiteLLM's retry budget
+to zero, the controller drops a request's `num_retries`, fallbacks and
+router-settings overrides, and the proxy refuses to start if the policy
+configures fallbacks or retries of its own. A same-origin redirect and
+connection recovery in LiteLLM's HTTP layer cannot be switched off and still
+resend [without a new admission](docs/litellm-contract.md#what-the-trace-disproved).
+A redirect to another origin is followed without any credential header
+(`api-key`, `Authorization`, `x-api-key`, `Ocp-Apim-Subscription-Key`), and the
+proxy refuses to start if the installed httpx no longer allows that guard.
 Launching an exported config with the stock `litellm` command does not install
 any of this behavior.
 
@@ -236,9 +253,16 @@ remaining capacity, queue depth and wait times, active reservations, estimator
 accuracy, and counters such as 429 kinds, cancellations and continuations. It
 accepts the same `--port` and `--existing-proxy-key` options as `check`. Local
 usage covers `window_seconds` (61), and `retries` counts controller redispatches,
-not every send to Azure: `retries_azure` follow an Azure 429 and `retries_unsent`
-follow a refusal that never left the proxy, which cost Azure nothing.
-`retries_exhausted` counts requests that used up `max_retries`. A local Chat
+not every send to Azure: `retries_azure` follow an Azure 429 or 503 (`retries_503`
+is the part that followed a 503) and `retries_unsent` follow a refusal that never
+left the proxy, which cost Azure nothing. `retries_exhausted` counts requests
+that used up `max_retries` or their two 503 retries, and
+`client_retry_controls_removed` counts requests whose own retry or fallback keys
+were dropped (`client_retry_controls_removed_unadmitted` counts those the router
+did not serve with one deployment). A `model` with a comma in it, which LiteLLM
+would send to every listed deployment at once, is refused with 400
+`unsupported_model_list` before anything is sent and counted in the status'
+top-level `rejected_unsupported_model_list`; send one request per model. A local Chat
 slot refusal can also appear as an upstream 429. The proxy logs refusals and
 429s as JSON on stderr. Set
 `FOUNDRY_ADMISSION_LOG_LEVEL` before starting it to log more: `INFO` adds
@@ -289,7 +313,7 @@ before changing policy.
 
 **Settings.** The optional `foundry_admission` section in
 [`litellm.policy.yaml`](litellm.policy.yaml) changes the wait limit, the retries
-after a 429 (`max_retries`, 0 to 100, default 5), queue size, output reservation
+after a 429 or 503 (`max_retries`, 0 to 100, default 5), queue size, output reservation
 policy (`observed`, `maximum` or `none`), safety margin, short RPM windows, and
 per-deployment context limits. The proxy validates it at
 startup. `max_wait_seconds: 0` sends what fits at once and refuses the rest;
@@ -324,6 +348,9 @@ API versions on the assumption that a different version guarantees one.
   and upstream key together in a private `foundry.json`. Older JSON files with just
   `endpoint` and `api_key` still work. After switching accounts or refreshing a key,
   restart the proxy. An explicit credentials file or environment override is not rewritten.
+- The upstream key is sent only to the endpoint's own origin: the proxy removes
+  `api-key`, `Authorization`, `x-api-key` and `Ocp-Apim-Subscription-Key` from a
+  request that an HTTP redirect would send to another scheme, host or port.
 - On first start the proxy generates a **separate local** `.secrets/proxy.key`.
   It reuses that key on restart. Copilot's provider configuration contains a
   command that reads only the local key, not the Azure key. Keep the checkout
