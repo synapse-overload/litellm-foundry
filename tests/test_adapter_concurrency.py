@@ -110,6 +110,12 @@ class ConcurrentStreamTests(ProxyRouteCase):
                 finally:
                     gate.set()
                 self.assertEqual(deployment.counters["cancelled_during_stream"], 1)
+                # A client that left is a result of its own, never a failure.
+                self.assertEqual(
+                    {k: v for k, v in deployment.counters.items() if "outcome_" in k},
+                    {"outcome_disconnected": 1},
+                )
+                self.assertNotIn("failure", str(dict(deployment.counters)))
                 retained = self.used(name)
                 self.assertGreaterEqual(
                     retained, deployment.settings.expected_output_tokens

@@ -13,8 +13,10 @@ import time
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING or __package__:
+    from .foundry_outcomes import FailureClass, Outcome, known_label
     from .private_files import atomic_write
 else:
+    from foundry_outcomes import FailureClass, Outcome, known_label
     from private_files import atomic_write
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -123,6 +125,29 @@ def _actual(row: Record, key: str) -> float | None:
     return _number(row, key)
 
 
+def _results(rows: list[Record]) -> list[str]:
+    """What the responses were, apart from settlement and usage source.
+
+    Records from before results were observed lack the field and are left out
+    of the count, not counted as unknown. Labels outside the fixed sets read
+    as ``unknown``, so a damaged or edited file cannot add text to a report.
+    """
+    seen = [r for r in rows if "result" in r]
+    if not seen:
+        return []
+    results = _counts([known_label(r["result"], Outcome) for r in seen])
+    line = f"Results {len(seen)}/{len(rows)}: {results}"
+    failures = [
+        known_label(r["failure"], FailureClass) for r in seen if r.get("failure")
+    ]
+    if failures:
+        line += f" | failure classes: {_counts(failures)}"
+    partial = sum(r.get("partial_output") is True for r in seen)
+    if partial:
+        line += f" | failed after output {partial}"
+    return [line]
+
+
 def _summary(events: list[Event]) -> list[str]:
     rows = [e.data for e in events if e.kind == "request_completed"]
     outcomes = _counts([_label(r.get("outcome")) for r in rows])
@@ -139,6 +164,7 @@ def _summary(events: list[Event]) -> list[str]:
         f"| throttled {throttles}",
         f"Usage sources: {sources}",
     ]
+    lines += _results(rows)
     for keys, reader in (
         (
             ("actual_input", "actual_output", "cached_input", "reasoning_tokens"),

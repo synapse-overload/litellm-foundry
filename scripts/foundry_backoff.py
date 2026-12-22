@@ -18,7 +18,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
 )
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -26,6 +26,7 @@ import logging
 import math
 import random
 from typing import TYPE_CHECKING, Any
+import weakref
 
 from litellm import RateLimitError, ServiceUnavailableError
 from litellm.integrations.custom_logger import CustomLogger
@@ -60,6 +61,7 @@ from scripts.foundry_estimate import (
     reasoning_tokens,
     usage_tokens,
 )
+from scripts.foundry_outcomes import Observation, Outcome, Seen, Verdict
 from scripts.foundry_ratelimit import (
     RateLimitHeaders,
     ThrottleKind,
@@ -73,10 +75,17 @@ from scripts.foundry_ratelimit import (
 )
 from scripts.foundry_response import (
     MAXIMUM_UNAVAILABLE_RETRIES,
+    Context,
     Failure,
     FailureAction,
+    chunk_seen,
+    classify_result,
     decide_failure,
+    failure_verdict,
+    reconcile,
+    redaction_applies,
     rejected_before_stream,
+    wrapper_seen,
 )
 
 if TYPE_CHECKING:
@@ -90,6 +99,10 @@ MAXIMUM_JITTER_MS = 1000
 # Where LiteLLM's callbacks find the attempt they belong to. LiteLLM passes a
 # request's ``model_call_details`` to them, and never sends it to the provider.
 TOKEN_KEY = "foundry_admission_token"
+# LiteLLM stamps each attempt it makes with the time it was sent. It is the one
+# thing in a callback's details that a later attempt does not overwrite in a
+# copy taken earlier, and LiteLLM itself tells attempts apart by it.
+ATTEMPT_MARKER_KEY = "current_attempt_api_call_start_time"
 # Converted Chat may consume the first delta before dispatch returns a stream.
 _DISPATCHING: ContextVar[str | None] = ContextVar("dispatching", default=None)
 
@@ -257,6 +270,8 @@ class FoundryBackoff(CustomLogger):
         self._load_tokenizer: Callable[[], TokenCounter | None] | None = tokenizer
         self.offload_text_bytes = offload_text_bytes
         self.counting = CountingPool(counting_workers)
+        # A stream that no callback ends gets its verdict when its lease does.
+        self.controller.on_expire = self._expired
 
     def token_counter(self) -> TokenCounter | None:
         """Load the tokenizer once, on first use or at startup."""
@@ -384,11 +399,19 @@ class FoundryBackoff(CustomLogger):
             if telemetry.writer.enabled()
             else None
         )
+        # One result for the request, however many attempts and late reports.
+        observation = Observation()
         try:
             return await self._attempts(
-                model, deployment, body, details, dispatch, trace
+                model, deployment, body, details, dispatch, trace, observation
             )
         except BaseException as error:
+            self._record(
+                deployment,
+                observation,
+                trace,
+                partial(_error_verdict, error, observation.seen),
+            )
             if trace:
                 if isinstance(error, AdmissionError):
                     trace.finish("refused", reason=error.rejected.code)
@@ -426,6 +449,7 @@ class FoundryBackoff(CustomLogger):
         details: MutableMapping[str, object] | None,
         dispatch: Callable[[], Awaitable[object]],
         trace: telemetry.Trace | None,
+        observation: Observation,
     ) -> object:
         # The wait starts now: measuring a large body is part of it.
         started = self.clock.now()
@@ -451,6 +475,7 @@ class FoundryBackoff(CustomLogger):
         flow = flow_key(body)
         call_id = body.get("litellm_call_id")
         errors: list[Failure] = []
+        markers: list[object] = []
         # One count for the whole request, whatever the errors were: the first
         # send is not a retry, and a change of error type never starts it over.
         # The 503 count is a part of it, never a second allowance.
@@ -496,18 +521,20 @@ class FoundryBackoff(CustomLogger):
             if trace:
                 reservation.trace = trace
                 trace.dispatch(reservation)
+            reservation.observation = observation
+            observation.seen = Seen.NONE
             reservation.earlier_errors = tuple(errors)
+            reservation.earlier_markers = tuple(markers)
             reservation.tagged = _tag(details, reservation.token)
             reservation.state = "dispatched"
             try:
-                if trace:
-                    context = _DISPATCHING.set(reservation.token)
-                    try:
-                        result = await dispatch()
-                    finally:
-                        _DISPATCHING.reset(context)
-                else:
+                # Converted Chat may relay output before dispatch returns, and
+                # observation must not depend on telemetry being enabled.
+                context = _DISPATCHING.set(reservation.token)
+                try:
                     result = await dispatch()
+                finally:
+                    _DISPATCHING.reset(context)
             except (
                 RateLimitError,
                 RouterRateLimitError,
@@ -525,6 +552,9 @@ class FoundryBackoff(CustomLogger):
                     )
                     raise
                 errors.append(error)
+                markers.append(details.get(ATTEMPT_MARKER_KEY) if details else None)
+                # Whatever that attempt relayed never reached the client.
+                observation.seen = Seen.NONE
                 last_unavailable = action is FailureAction.RETRY_UNAVAILABLE
                 try:
                     if last_unavailable:
@@ -734,16 +764,19 @@ class FoundryBackoff(CustomLogger):
         if streaming:
             # The success or failure callback settles it.
             reservation.state = "streaming"
+            reservation.relay_complete = _reports_every_chunk(result)
+            reservation.progress = _native_progress(result)
             own_details = _callback_details(getattr(result, "logging_obj", None))
             reservation.tagged |= _tag(own_details, reservation.token)
             reservation.usage_origin = _usage_origin(result)
-            if reservation.trace:
-                for layer in _stream_layers(result):
-                    request = getattr(layer, "request_data", None)
-                    if isinstance(request, MutableMapping) and isinstance(
-                        mark := request.get(_ESTIMATE_KEY), _EstimateMark
-                    ):
-                        mark.token = reservation.token
+            # The streaming hook finds the attempt through this mark. It serves
+            # the observation of outcomes as well as telemetry.
+            for layer in _stream_layers(result):
+                request = getattr(layer, "request_data", None)
+                if isinstance(request, MutableMapping) and isinstance(
+                    mark := request.get(_ESTIMATE_KEY), _EstimateMark
+                ):
+                    mark.token = reservation.token
 
         deployment.reset_backoff()
         headers = self._read_headers(upstream_headers(result))
@@ -753,6 +786,13 @@ class FoundryBackoff(CustomLogger):
             deployment.observe(headers, reservation)
             return
 
+        # Before settlement: the verdict is part of what the trace's end reports.
+        self._record(
+            deployment,
+            reservation.observation,
+            reservation.trace,
+            lambda: classify_result(result),
+        )
         usage_source = getattr(result, "usage", None)
         usage = usage_tokens(usage_source)
         is_chat = str(getattr(result, "object", "")).startswith("chat.completion")
@@ -781,8 +821,13 @@ class FoundryBackoff(CustomLogger):
         response_chunk: object,
         call_type: object,
     ) -> None:
-        if not telemetry.writer.enabled():
-            return
+        """Note, per attempt, which kinds of output pass; keep nothing of them.
+
+        Cheap and independent of telemetry: a few field lookups on the chunk,
+        no copy, no buffer. It never changes the chunk. LiteLLM must not be
+        given ``async_post_call_streaming_hook`` instead: that turns on its slow
+        relay path for every stream.
+        """
         mark = request_data.get(_ESTIMATE_KEY)
         token = (
             mark.token
@@ -790,7 +835,19 @@ class FoundryBackoff(CustomLogger):
             else request_data.get(TOKEN_KEY)
         )
         reservation = self.controller.find(token or _DISPATCHING.get(), None)
-        if reservation and reservation.trace:
+        if reservation is None:
+            return
+        with suppress(Exception):
+            kinds = chunk_seen(response_chunk)
+            if not reservation.relay_complete and reservation.progress is not None:
+                # Native Chat reports its final chunk only, and the wrapper may
+                # be gone by the time the success callback runs, so what it
+                # relayed is read now, while it is still the one asking.
+                kinds |= reservation.progress()
+            reservation.seen |= kinds
+            if reservation.observation is not None:
+                reservation.observation.seen |= kinds
+        if reservation.trace:
             reservation.trace.content(response_chunk)
 
     async def async_log_success_event(
@@ -801,10 +858,28 @@ class FoundryBackoff(CustomLogger):
         if reservation is None:
             return
 
+        deployment = reservation.deployment
+        disconnected = _client_disconnected(kwargs)
+
+        # The client leaving is not a failure, nor a finished response.
+        def verdict() -> Verdict:
+            if disconnected:
+                return Verdict(Outcome.DISCONNECTED)
+            relayed = reservation.relayed()
+            # With message logging off, the object's text is a constant: only
+            # its structure and what was relayed can say what it held.
+            context = Context(
+                redacted=redaction_applies(kwargs, response_obj),
+                relayed=relayed,
+                exact=reservation.relay_complete,
+            )
+            return reconcile(classify_result(response_obj, context), relayed)
+
+        self._record(deployment, reservation.observation, reservation.trace, verdict)
+
         usage_source = _field(response_obj, "usage")
         usage = usage_tokens(usage_source)
-        deployment = reservation.deployment
-        if _client_disconnected(kwargs):
+        if disconnected:
             deployment.settle_interrupted(reservation, usage)
             return
         if reservation.usage_origin is not None:
@@ -833,12 +908,70 @@ class FoundryBackoff(CustomLogger):
         reservation = self._awaiting_usage(kwargs)
         if reservation is None:
             return
-        if any(kwargs.get("exception") is e for e in reservation.earlier_errors):
+        if _reports_earlier_attempt(kwargs, reservation):
             return  # A late report of a 429 that was handled before this attempt.
+        self._record(
+            reservation.deployment,
+            reservation.observation,
+            reservation.trace,
+            lambda: _failure_verdict(kwargs, reservation.relayed()),
+        )
         if reservation.trace:
             reservation.trace.finish("failed")
         reservation.deployment.count("stream_failed")
         reservation.deployment.settle_without_usage(reservation)
+
+    def _record(
+        self,
+        deployment: Deployment,
+        observation: Observation | None,
+        trace: telemetry.Trace | None,
+        read: Callable[[], Verdict | None],
+    ) -> None:
+        """Count one request's result, once; nothing here can fail the request.
+
+        The counters show on the status route with telemetry off. The labels
+        are fixed sets, so the counters stay bounded whatever Azure sends. A
+        failure after output was relayed is also counted on its own, because
+        that partial output may be all a client has. A verdict says so itself.
+        """
+        if observation is None or observation.verdict is not None:
+            return
+        try:
+            verdict = read()
+            if verdict is None or not observation.record(verdict):
+                return
+            deployment.count(f"outcome_{verdict.outcome}")
+            if verdict.failure is not None:
+                deployment.count(f"failure_{verdict.failure}")
+            partial = verdict.after_output
+            if partial:
+                deployment.count("failed_after_output")
+            if trace:
+                failure = verdict.failure
+                trace.result(
+                    str(verdict.outcome),
+                    None if failure is None else str(failure),
+                    partial,
+                )
+        except Exception as error:  # Observation never costs a request.
+            event(logging.ERROR, "outcome_failed", error=type(error).__name__)
+
+    def _expired(self, reservation: Reservation) -> None:
+        """A stream no callback ever ended: its result is not known.
+
+        LiteLLM reports nothing when the client leaves before the first chunk
+        (the proxy only closes the stream), nor when a stream is dropped
+        unread. The lease ends such a reservation; without this it would also
+        be the one request with no result at all. A request that already has
+        one, such as a cancelled one, keeps it.
+        """
+        self._record(
+            reservation.deployment,
+            reservation.observation,
+            reservation.trace,
+            lambda: Verdict(Outcome.UNKNOWN),
+        )
 
     def _awaiting_usage(self, kwargs: Any) -> Reservation | None:
         """The reservation a callback settles; None when ``run`` handles it."""
@@ -968,6 +1101,48 @@ def with_estimate_mark(estimate: Callable[..., Any]) -> Callable[..., Any]:
     return estimate_usage
 
 
+def _reports_every_chunk(result: object) -> bool:
+    """Whether LiteLLM reports each chunk of this stream to the streaming hook.
+
+    A Responses stream does, and so does a Chat stream converted from one,
+    which wraps it. A native Chat stream reports its final chunk only.
+    """
+    return any(
+        hasattr(layer, "completed_response")
+        and isinstance(getattr(layer, "request_data", None), MutableMapping)
+        for layer in _stream_layers(result)
+    )
+
+
+def _native_progress(result: object) -> Callable[[], Seen] | None:
+    """A way to read what the Chat stream wrappers have relayed, once it is asked.
+
+    A stream served through the router is a wrapper around the one that does the
+    reading (``_source_stream``), and only the inner one accumulates what was
+    relayed, so every layer that has LiteLLM's ``response_uptil_now`` is asked
+    and the answers are joined. They are held weakly, so a stream whose end is
+    never reported is not kept alive by its reservation.
+    """
+    references: list[weakref.ref[object]] = []
+    for layer in _stream_layers(result):
+        if hasattr(layer, "response_uptil_now") and hasattr(layer, "sent_first_chunk"):
+            try:
+                references.append(weakref.ref(layer))
+            except TypeError:
+                continue
+    if not references:
+        return None
+
+    def read() -> Seen:
+        seen = Seen.NONE
+        for reference in references:
+            if (alive := reference()) is not None:
+                seen |= wrapper_seen(alive)
+        return seen
+
+    return read
+
+
 def _usage_origin(stream: object) -> Callable[[], UsageOrigin] | None:
     """A way to tell, once ``stream`` has ended, who counted its usage.
 
@@ -1060,6 +1235,71 @@ def _stream_layers(result: object) -> Iterator[object]:
         layer = next((value for value in inner if value is not None), None)
         if layer is None:
             return
+
+
+def _error_verdict(error: BaseException, seen: Seen = Seen.NONE) -> Verdict | None:
+    """The verdict on an error that ended a request before any stream existed.
+
+    A local refusal is not a result from Azure, and an interpreter exit is not
+    one at all: both are left to their own counters.
+    """
+    if isinstance(error, AdmissionError):
+        return None
+    if isinstance(error, asyncio.CancelledError):
+        return Verdict(Outcome.CANCELLED)
+    if isinstance(error, Exception):
+        return failure_verdict(error, seen)
+    return None
+
+
+def _failure_verdict(kwargs: Mapping[str, object], seen: Seen) -> Verdict:
+    """The verdict on a stream that failed after LiteLLM handed it over."""
+    if _client_disconnected(kwargs):
+        return Verdict(Outcome.DISCONNECTED)
+    return failure_verdict(kwargs.get("exception"), seen)
+
+
+def _causes(error: object) -> Iterator[object]:
+    """An error and what it wraps: its explicit cause and LiteLLM's original."""
+    seen: set[int] = set()
+    pending = [error]
+    while pending and len(seen) < 16:
+        link = pending.pop()
+        if link is None or id(link) in seen:
+            continue
+        seen.add(id(link))
+        yield link
+        pending += [
+            getattr(link, "__cause__", None),
+            getattr(link, "original_exception", None),
+        ]
+
+
+def _reports_earlier_attempt(
+    kwargs: Mapping[str, object], current: Reservation
+) -> bool:
+    """Whether a failure callback is the late report of an attempt already handled.
+
+    LiteLLM hands every callback of one request the same details, and this
+    proxy retags them with each new attempt's token, so a callback that runs
+    late for an earlier attempt can carry the current token. Two things still
+    say whose it is: the error, which is the very object dispatch raised, or
+    the one it was mapped from or wrapped around; and LiteLLM's own marker of
+    the attempt. A failure callback of a stream's own attempt copies the
+    details when it is raised, so it carries its own marker and token.
+    """
+    error = kwargs.get("exception")
+    if error is not None:
+        chain = list(_causes(error))
+        for earlier in current.earlier_errors:
+            if any(link is earlier for link in chain) or any(
+                link is error for link in _causes(earlier)
+            ):
+                return True
+    marker = kwargs.get(ATTEMPT_MARKER_KEY)
+    return marker is not None and any(
+        marker == earlier for earlier in current.earlier_markers if earlier is not None
+    )
 
 
 def _client_disconnected(kwargs: Mapping[str, object]) -> bool:

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from scripts import proxy
 from scripts import telemetry_writer as writer
 from scripts.telemetry_replay import Request, simulate
-from scripts.telemetry_report import Event, _budget, _timeline
+from scripts.telemetry_report import Event, _budget, _summary, _timeline
 
 
 class ReportTests(unittest.TestCase):
@@ -107,3 +107,92 @@ class ReportTests(unittest.TestCase):
         trace = [Request(0, 5, 80, 30, 50, 30, 5), Request(1, 1, 40, 20, 20, 20, 2)]
         self.assertEqual(simulate(trace, 100, None), ([0, 4], 6, 0))
         self.assertEqual(simulate(trace, 100, None, 0, 0), ([0, 0], 5, 0))
+
+    def completed(self, **fields):
+        data = {
+            "source": "azure",
+            "outcome": "success",
+            "attempt": 1,
+            "total_ms": 1000,
+            "dispatch_ms": 100,
+            "actual_input": 8,
+            "actual_output": 2,
+            "estimated_input": 9,
+            "cost": 12,
+            "reserved_output": 2,
+            "configured_tpm": 1000,
+            "configured_rpm": 600,
+            **fields,
+        }
+        return Event(10, "run", "model", "request_completed", data)
+
+    def test_results_summarize_new_records_and_leave_old_ones_alone(self):
+        old = self.completed()
+        # A record from before results were observed has neither new key.
+        self.assertNotIn("result", old.data)
+        text = "\n".join(_summary([old, old]))
+        self.assertNotIn("Results", text)
+        self.assertIn("Completed 2: success=2", text)
+
+        events = [
+            old,
+            self.completed(result="completed"),
+            self.completed(result="truncated"),
+            self.completed(
+                outcome="missing_usage",
+                result="failed",
+                failure="server",
+                partial_output=True,
+            ),
+        ]
+        text = "\n".join(_summary(events))
+        self.assertIn("Results 3/4: completed=1, truncated=1, failed=1", text)
+        self.assertIn("failure classes: server=1", text)
+        self.assertIn("failed after output 1", text)
+        # Settlement and usage source are separate facts and still reported.
+        self.assertIn("Completed 4: success=3, missing_usage=1", text)
+        self.assertIn("Usage sources: azure=4", text)
+
+    def test_labels_outside_the_fixed_sets_never_reach_a_report(self):
+        hostile = "SECRET prompt text <script>"
+        events = [
+            self.completed(result=hostile, failure="req-SECRET-1"),
+            self.completed(result={"nested": hostile}, failure=hostile),
+            self.completed(result="failed", failure=hostile, partial_output="yes"),
+        ]
+        text = "\n".join(_summary(events))
+        self.assertIn("Results 3/3: unknown=2, failed=1", text)
+        self.assertIn("failure classes: unknown=3", text)
+        self.assertNotIn("failed after output", text)
+        self.assertNotIn("SECRET", text)
+
+    def test_old_and_new_records_share_a_file_and_commands_read_both(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(writer, "ROOT", root))
+        self.enterContext(patch.dict("os.environ", FOUNDRY_TELEMETRY="1"))
+        writer.start()
+        try:
+            base = self.completed().data
+            writer.emit("request_completed", deployment="test", **base)
+            writer.emit(
+                "request_completed",
+                deployment="test",
+                **base,
+                result="refused",
+                message="SECRET message text",
+                request_id_from_provider="apim-SECRET-2",
+            )
+        finally:
+            writer.stop()
+        page = root / "report.html"
+        output = StringIO()
+        with redirect_stdout(output):
+            for cmd in (
+                ["stats", "--by-deployment"],
+                ["report", "--output", str(page)],
+                ["replay"],
+            ):
+                self.assertEqual(proxy.main([*cmd, "--directory", str(root)]), 0)
+        shown = output.getvalue() + page.read_text(encoding="utf-8")
+        self.assertIn("Results 1/2: refused=1", shown)
+        self.assertNotIn("SECRET", shown)

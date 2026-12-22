@@ -7,10 +7,12 @@ because the proxy depends on how the pinned version connects them.
 
 import asyncio
 from collections.abc import Callable
+import contextlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Any
 import unittest
@@ -26,6 +28,7 @@ with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
 
     from scripts import foundry_backoff as backoff
     from scripts.foundry_admission import AdmissionSettings
+    from scripts.foundry_outcomes import Seen
 
 from scripts.foundry_deployments import _route, load_policy
 from tests.fakes import FakeClock, until
@@ -40,6 +43,8 @@ class LoopbackAzure:
     def __init__(self) -> None:
         self.trace: list[str] = []
         self.failures: dict[str, list[int]] = {}
+        # The error document to send with a failure status, by deployment.
+        self.error_bodies: dict[str, dict[str, Any]] = {}
         self.first_stream: dict[str, list[dict[str, Any]]] = {}
         self.events: dict[str, list[dict[str, Any]]] = {}
         self.finished = threading.Event()
@@ -96,7 +101,10 @@ class LoopbackAzure:
             http.send_header(key, value)
         http.end_headers()
         if status != 200:
-            http.wfile.write(b'{"error":{"message":"fixture","code":"fixture"}}')
+            document = self.error_bodies.get(name) or {
+                "error": {"message": "fixture", "code": "fixture"}
+            }
+            http.wfile.write(json.dumps(document).encode())
             return
 
         is_chat = "/chat/completions" in http.path
@@ -1588,3 +1596,328 @@ class GeneratedRouteTests(RouteCase):
         self.assertEqual(len(self.azure.bodies) - sends, 1)
         self.assertEqual(self.used(name), reserved)
         self.assertEqual(self.controller.estimator.calibration(name).samples, 0)
+
+
+def results(deployment):
+    """The deployment's result counters, which hold only bounded labels."""
+    return {
+        key: count
+        for key, count in deployment.counters.items()
+        if key.startswith(("outcome_", "failure_", "failed_after"))
+    }
+
+
+class OutcomeTests(ProxyRouteCase):
+    """The semantic result of each route, observed beside settlement."""
+
+    async def finish(self, route, case, stream, name=None):
+        """One request to a configured route; returns it once settled."""
+        name = name or f"{route}-{case}-{int(stream)}"
+        deployment = self.configure(name, route)
+        if route == "native":
+            self.azure.events[name] = self.azure.finished_chat(name, case, stream)
+        elif case != "ok":
+            self.azure.events[name] = self.azure.terminal(name, case)
+        response = await self.post(name, route, stream=stream)
+        await self.active(0)
+        return deployment, response
+
+    async def test_every_terminal_state_has_one_label_on_every_route(self):
+        completed = ("completed", "completed")
+        expected = {
+            "responses": {
+                "ok": completed,
+                "incomplete": ("truncated", "truncated"),
+                "empty": ("empty", "empty"),
+                "refusal": ("refused", "refused"),
+                "tool": ("tool_call", "tool_call"),
+            },
+            "converted": {
+                "ok": completed,
+                "incomplete": ("truncated", "truncated"),
+                # A refusal reaches Chat Completions without its text, or as
+                # plain text. The Responses events tell the stream apart.
+                "refusal": ("empty", "refused"),
+                "tool": ("tool_call", "tool_call"),
+            },
+            "native": {
+                "stop": completed,
+                "length": ("truncated", "truncated"),
+                "content_filter": ("filtered", "filtered"),
+                "refusal": ("refused", "refused"),
+                "tool": ("tool_call", "tool_call"),
+                # Redacted (the shipped policy), an empty string looks like text
+                # and a native stream cannot prove nothing was relayed.
+                "empty": ("empty", "unknown"),
+            },
+        }
+        for route, cases in expected.items():
+            for case, labels in cases.items():
+                for stream, label in zip((False, True), labels, strict=True):
+                    with self.subTest(route=route, case=case, stream=stream):
+                        deployment, response = await self.finish(route, case, stream)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(results(deployment), {f"outcome_{label}": 1})
+
+    async def test_upstream_failures_are_classified_by_codes_not_words(self):
+        def document(code, **fields):
+            return {"error": {"code": code, "message": "SECRET-WORDS", **fields}}
+
+        blocked = document(
+            "content_filter", innererror={"code": "ResponsibleAIPolicyViolation"}
+        )
+        tools = document("invalid_function_parameters", param="tools[0].function")
+        cases = {
+            "blocked_prompt": [(400, blocked)],
+            "too_large": [
+                (400, document("context_length_exceeded", param="messages")),
+                (413, document("fixture")),
+            ],
+            "unsupported_tools": [(400, tools)],
+            "validation": [
+                (400, document("invalid_value", param="temperature")),
+                (422, document("fixture")),
+            ],
+            "auth": [(401, document("fixture")), (403, document("AccessDenied"))],
+            "not_found": [(404, document("DeploymentNotFound"))],
+            "conflict": [(409, document("fixture"))],
+            "timeout": [(408, document("fixture")), (504, document("fixture"))],
+            "server": [(500, document("fixture")), (502, document("fixture"))],
+        }
+        for route in ROUTES:
+            for label, failures in cases.items():
+                for status, body in failures:
+                    with self.subTest(route=route, label=label, status=status):
+                        name = f"{route}-{label}-{status}"
+                        deployment = self.configure(name, route)
+                        self.azure.failures[name] = [status]
+                        self.azure.error_bodies[name] = body
+                        response = await self.post(name, route)
+                        self.assertGreaterEqual(response.status_code, 400)
+                        self.assertEqual(
+                            results(deployment),
+                            {"outcome_failed": 1, f"failure_{label}": 1},
+                        )
+
+    async def test_final_throttling_is_one_result_after_all_the_retries(self):
+        for route in ROUTES:
+            with self.subTest(route=route):
+                name = f"{route}-throttled"
+                deployment = self.configure(name, route)
+                self.azure.failures[name] = [429] * 8
+                self.azure.headers[name] = {"retry-after-ms": "1000"}
+                await self.post(name, route)
+                self.assertEqual(deployment.counters["admitted"], 6)
+                self.assertEqual(
+                    results(deployment), {"outcome_failed": 1, "failure_throttled": 1}
+                )
+
+                name = f"{route}-unavailable"
+                deployment = self.configure(name, route)
+                self.azure.failures[name] = [503] * 6
+                await self.post(name, route)
+                self.assertEqual(deployment.counters["admitted"], 3)
+                self.assertEqual(
+                    results(deployment), {"outcome_failed": 1, "failure_server": 1}
+                )
+
+    async def test_a_retried_request_reports_only_its_final_result(self):
+        for route in ROUTES:
+            for stream in (False, True):
+                with self.subTest(route=route, stream=stream):
+                    name = f"{route}-recovered-{int(stream)}"
+                    deployment = self.configure(name, route)
+                    if route == "native":
+                        self.azure.events[name] = self.azure.finished_chat(
+                            name, "stop", stream
+                        )
+                    self.azure.failures[name] = [429, 503]
+                    self.azure.headers[name] = {"retry-after": "1"}
+                    response = await self.post(name, route, stream=stream)
+                    await self.active(0)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(deployment.counters["admitted"], 3)
+                    self.assertEqual(results(deployment), {"outcome_completed": 1})
+
+    async def test_errors_inside_a_stream_keep_the_output_that_came_first(self):
+        for route in ("responses", "converted"):
+            for case in ("error", "failed"):
+                with self.subTest(route=route, case=case):
+                    deployment, _ = await self.finish(route, case, True)
+                    self.assertEqual(
+                        results(deployment),
+                        {
+                            "outcome_failed": 1,
+                            "failure_server": 1,
+                            "failed_after_output": 1,
+                        },
+                    )
+
+    async def test_a_stream_failing_before_output_is_not_partial(self):
+        for route in ROUTES:
+            with self.subTest(route=route):
+                name = f"{route}-early-failure"
+                deployment = self.configure(name, route)
+                self.fail_before_content(name, route, code="server_error")
+                await self.post(name, route, stream=True)
+                await self.active(0)
+                await until(lambda: "callback:failure" in self.trace)
+                # Native Chat: LiteLLM builds a 500 from the error event and
+                # keeps neither its code nor a provider status, so nothing says
+                # the provider sent it. It is LiteLLM's own, not a `server`.
+                failure = "adapter" if route == "native" else "server"
+                self.assertEqual(
+                    results(deployment),
+                    {"outcome_failed": 1, f"failure_{failure}": 1},
+                )
+
+    async def test_a_cancelled_request_is_neither_a_failure_nor_a_result(self):
+        name = "cancelled"
+        deployment = self.configure(name, "responses")
+        self.azure.failures[name] = [0]
+        task = asyncio.create_task(self.post(name, "responses"))
+        await until(lambda: len(self.azure.bodies) == 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await until(lambda: "outcome_cancelled" in deployment.counters)
+        self.assertEqual(results(deployment), {"outcome_cancelled": 1})
+
+    def identical(self, text, name):
+        """A response with the random parts of its ids and times removed."""
+        text = text.replace(name, "NAME")
+        text = re.sub(r"(resp|chatcmpl|msg|fc|call)_[A-Za-z0-9+/=_-]+", r"\1_ID", text)
+        return re.sub(r'"(created|created_at)": ?\d+', r'"\1": N', text)
+
+    async def scenario(self, route, case, stream, observing):
+        """What a client gets and what is charged, with observation on or off."""
+        name = f"{route}-{case}-{int(stream)}-{'on' if observing else 'off'}"
+        with contextlib.ExitStack() as stack:
+            if not observing:
+                stack.enter_context(
+                    patch.object(
+                        backoff.FoundryBackoff, "_record", lambda *a, **k: None
+                    )
+                )
+                stack.enter_context(
+                    patch.object(backoff, "chunk_seen", lambda chunk: Seen.NONE)
+                )
+            if case == "blocked":
+                deployment = self.configure(name, route)
+                self.azure.failures[name] = [400]
+                self.azure.error_bodies[name] = {
+                    "error": {"code": "content_filter", "message": "fixture"}
+                }
+                response = await self.post(name, route, stream=stream)
+            else:
+                deployment, response = await self.finish(route, case, stream, name)
+            await self.active(0)
+        counters = {
+            key: count
+            for key, count in deployment.counters.items()
+            if not key.startswith(("outcome_", "failure_", "failed_after"))
+        }
+        self.assertEqual(bool(results(deployment)), observing)
+        return (
+            response.status_code,
+            self.identical(response.text, name),
+            counters,
+            self.used(name),
+        )
+
+    async def test_observation_changes_neither_the_client_nor_the_charge(self):
+        cases = {
+            "responses": (
+                "ok",
+                "incomplete",
+                "empty",
+                "refusal",
+                "tool",
+                "failed",
+                "error",
+            ),
+            "converted": (
+                "ok",
+                "incomplete",
+                "refusal",
+                "tool",
+                "failed",
+                "error",
+                "blocked",
+            ),
+            "native": ("stop", "length", "content_filter", "refusal", "tool", "empty"),
+        }
+        for route, names in cases.items():
+            for case in names:
+                for stream in (False, True):
+                    with self.subTest(route=route, case=case, stream=stream):
+                        off = await self.scenario(route, case, stream, False)
+                        on = await self.scenario(route, case, stream, True)
+                        self.assertEqual(on, off)
+
+    async def test_telemetry_carries_labels_but_no_text_or_provider_ids(self):
+        writer = backoff.telemetry.writer
+        self.enterContext(patch.object(writer, "enabled", return_value=True))
+        recorded = self.enterContext(patch.object(writer, "emit"))
+        provider_ids = {
+            "x-request-id": "req-SECRET-1",
+            "apim-request-id": "apim-SECRET-2",
+            "x-ms-request-id": "ms-SECRET-3",
+        }
+        cases = [
+            ("converted", "refusal", True, "refused", None, False),
+            ("responses", "error", True, "failed", "server", True),
+            ("native", "length", False, "truncated", None, False),
+            ("responses", "blocked", False, "failed", "blocked_prompt", False),
+        ]
+        expected = {}
+        for route, case, stream, outcome, failure, partial in cases:
+            name = f"{route}-{case}"
+            if case == "blocked":
+                self.configure(name, route)
+                self.azure.failures[name] = [400]
+                self.azure.error_bodies[name] = {
+                    "error": {"code": "content_filter", "message": "SECRET-WORDS"}
+                }
+                self.azure.headers[name].update(provider_ids)
+                await self.post(name, route, stream=stream)
+            else:
+                self.configure(name, route)
+                self.azure.headers[name].update(provider_ids)
+                self.azure.events[name] = (
+                    self.azure.finished_chat(name, case, stream)
+                    if route == "native"
+                    else self.azure.terminal(name, case)
+                )
+                await self.post(name, route, stream=stream)
+            await self.active(0)
+            expected[name] = (outcome, failure, partial)
+
+        await until(
+            lambda: (
+                len(
+                    [
+                        c
+                        for c in recorded.call_args_list
+                        if c.args == ("request_completed",)
+                    ]
+                )
+                == len(cases)
+            )
+        )
+        rows = {
+            c.kwargs["deployment"]: c.kwargs
+            for c in recorded.call_args_list
+            if c.args == ("request_completed",)
+        }
+        for name, (outcome, failure, partial) in expected.items():
+            with self.subTest(name):
+                row = rows[name]
+                self.assertEqual(row["result"], outcome)
+                self.assertEqual(row.get("failure"), failure)
+                self.assertEqual(row.get("partial_output", False), partial)
+                # Beside, not instead of, the settlement and the usage source.
+                self.assertIn("outcome", row)
+                self.assertIn("source", row)
+        self.assertNotIn("SECRET", str(recorded.call_args_list))
+        self.assertNotIn("SECRET", json.dumps(await backoff.admission_status()))

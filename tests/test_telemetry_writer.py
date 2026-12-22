@@ -12,6 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts import telemetry_writer as writer
+from scripts.foundry_outcomes import FailureClass, Outcome
 
 
 class TelemetryTests(unittest.TestCase):
@@ -73,6 +74,27 @@ class TelemetryTests(unittest.TestCase):
             for path in files:
                 self.assertEqual(path.stat().st_mode & 0o077, 0)
                 self.assertEqual(path.parent.stat().st_mode & 0o077, 0)
+
+    def test_result_labels_are_plain_strings_beside_the_old_fields(self):
+        writer.start()
+        writer.emit(
+            "request_completed",
+            outcome="missing_usage",
+            source="unknown",
+            result=Outcome.FAILED,
+            failure=FailureClass.SERVER,
+            partial_output=True,
+        )
+        writer.emit("request_completed", outcome="success", source="azure")
+        writer.stop()
+        _, new, old, _ = self.records()
+        self.assertEqual(
+            (new["result"], new["failure"], new["partial_output"]),
+            ("failed", "server", True),
+        )
+        # A record that predates results is still a valid record without them.
+        self.assertEqual(old["schema_version"], 1)
+        self.assertNotIn("result", old)
 
     def test_full_queue_drops_without_waiting_and_still_drains(self):
         entered = Event()
