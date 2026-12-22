@@ -24,6 +24,7 @@ module-root = ""
 
 [dependency-groups]
 dev = [
+    "coverage>=7.10",
     "mypy>=2.4.1",
     "ruff>=0.17.6",
     "types-pyyaml>=6.0.12.20261206",
@@ -62,6 +63,24 @@ known-first-party = ["scripts"]
 
 [tool.ruff.format]
 line-ending = "lf"
+
+[tool.coverage.run]
+branch = true
+source = ["scripts"]
+# The runner starts coverage, so it cannot measure itself.
+omit = ["scripts/test_runner.py"]
+# Follow child Python processes, such as the LiteLLM runtime probe.
+patch = ["subprocess"]
+
+[tool.coverage.report]
+# A ratchet: raise it as tests are added, never lower it to let a change in.
+fail_under = 92
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    'if __name__ == "__main__":',
+]
 
 [tool.mypy]
 files = ["scripts", "tests"]

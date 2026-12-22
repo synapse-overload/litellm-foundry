@@ -570,6 +570,13 @@ uv run lint
 uv run typecheck
 ```
 
+`test` runs the whole suite under branch
+[coverage](https://coverage.readthedocs.io/), child processes included, and fails
+when coverage drops below the `fail_under` floor in `pyproject.toml`. Python
+reports a broken call only when that line runs, so a path that no test reaches is
+one a dependency upgrade can break unnoticed. Raise the floor as tests are added.
+`uv run test tests.test_proxy` runs one module, without coverage.
+
 `lint` checks the [ruff](https://docs.astral.sh/ruff/) rules and formatting
 without changing files. `uv run lint --fix` applies the safe fixes, reformats,
 and reports whatever still needs a manual change. `typecheck` runs
