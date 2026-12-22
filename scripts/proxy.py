@@ -200,7 +200,10 @@ def configure(
     *,
     client: str = "copilot",
     default_model: str | None = None,
+    existing_key: Path | None = None,
 ) -> None:
+    key_path = _configured_key_path(existing_key)
+
     if client == "codex":
         if path is not None:
             raise ValueError("--providers-file is only for Copilot.")
@@ -212,7 +215,23 @@ def configure(
             raise ValueError("--default-model requires --client codex.")
         configurator = CopilotConfigurator(path or providers_path())
 
-    configurator.configure(base_url(port), key_argv(PROXY_KEY), catalog(credentials))
+    configurator.configure(base_url(port), key_argv(key_path), catalog(credentials))
+
+
+def _configured_key_path(existing_key: Path | None) -> Path:
+    """Point clients at the key file the proxy serves with.
+
+    The default key may not exist until the first ``start``. A key file passed
+    explicitly must already hold a valid key, so a typo fails here instead of
+    on every request. Clients run the read command from any directory, so the
+    path must be absolute.
+    """
+    if existing_key is None:
+        return PROXY_KEY
+
+    path = existing_key.expanduser().absolute()
+    proxy_key(path)
+    return path
 
 
 # --- Copilot provider configuration -------------------------------------------
@@ -728,7 +747,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--credentials", type=Path, help="use this file instead of auto-discovery"
         )
-    for command in (serve, probe, report):
+    for command in (setup, serve, probe, report):
         command.add_argument(
             "--existing-proxy-key",
             type=Path,
@@ -773,6 +792,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.credentials,
                 client=args.client,
                 default_model=args.default_model,
+                existing_key=args.existing_proxy_key,
             )
         elif args.command == "status":
             status(args.port, args.existing_proxy_key)

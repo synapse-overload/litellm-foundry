@@ -123,8 +123,8 @@ default is `127.0.0.1:4000`.
 
 **Reusing an existing local key:** `start --existing-proxy-key FILE` serves with
 the key that an already-open session's provider reads, without creating or
-replacing it. `check` accepts the same option. Do **not** rerun `configure` or
-replace the key while that session is open.
+replacing it. `check` and `configure` accept the same option. Do **not**
+rerun `configure` without it, or replace the key, while that session is open.
 
 ## Use a Foundry profile in Codex CLI
 
@@ -160,11 +160,12 @@ Codex loads a custom model catalog **instead of** its built-in list. To keep
 this change opt-in, `configure` writes `foundry.config.toml` and
 `foundry.models.json` under `CODEX_HOME` (default `~/.codex`), leaving
 `config.toml` and sign-in alone. The [provider's auth command](https://developers.openai.com/codex/config-advanced/#custom-model-providers)
-reads the local `.secrets/proxy.key` created by `start`. Neither key is copied
-into the profile. `CODEX_HOME` may be a symbolic link, but the two generated
-files may not. Configuration works offline: `codex debug models --bundled`
-supplies metadata for matching base models. Unrecognized models get basic
-settings and a warning.
+reads the local `.secrets/proxy.key` created by `start`, or the file passed
+to `configure --existing-proxy-key` if the proxy serves another key. Neither
+key is copied into the profile. `CODEX_HOME` may be a symbolic link, but the
+two generated files may not. Configuration works offline:
+`codex debug models --bundled` supplies metadata for matching base models.
+Unrecognized models get basic settings and a warning.
 
 After a deployment sync, restart the proxy, rerun `configure --client codex`
 with your port, and reopen Codex. This refreshes the catalog, including

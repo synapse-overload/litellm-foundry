@@ -204,6 +204,50 @@ class ProxyTests(unittest.TestCase):
         self.assertIn("Refusing symbolic link", self.stderr.getvalue())
         self.assertEqual((profile.read_bytes(), moved.read_bytes()), before)
 
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_configure_reads_an_existing_proxy_key_from_any_directory(self, _):
+        profile, _catalog = self.codex_files()
+        self.seed_catalog(deployment("astra"))
+        shared = self.directory / "session" / "proxy.key"
+        token = proxy.proxy_key(shared, create=True)
+        os.environ["COPILOT_PROVIDERS_CONFIG"] = str(self.directory / "p.json")
+
+        with contextlib.chdir(self.directory):
+            relative = str(shared.relative_to(self.directory))
+            for client in ("codex", "copilot"):
+                args = ["configure", "--client", client]
+                self.assertEqual(
+                    proxy.main([*args, "--existing-proxy-key", relative]),
+                    0,
+                    self.stderr.getvalue(),
+                )
+
+        auth = tomllib.loads(profile.read_text(encoding="utf-8"))["model_providers"][
+            proxy_codex.PROVIDER
+        ]["auth"]
+        codex_output = subprocess.check_output(
+            [auth["command"], *auth["args"]], cwd=self.directory / "session", text=True
+        )
+        self.assertEqual(codex_output.strip(), token)
+
+        providers = json.loads((self.directory / "p.json").read_bytes())
+        command = providers["providers"][0]["apiKeyCommand"]
+        copilot_output = subprocess.check_output(
+            command, shell=True, cwd=self.directory / "session", text=True
+        )
+        self.assertEqual(copilot_output.strip(), token)
+        self.assertFalse(self.key.exists())
+
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_configure_refuses_a_missing_existing_proxy_key(self, _):
+        profile, catalog = self.codex_files()
+        self.seed_catalog(deployment("astra"))
+        missing = self.directory / "missing.key"
+        args = ["configure", "--client", "codex", "--existing-proxy-key", str(missing)]
+
+        self.assertEqual(proxy.main(args), 1)
+        self.assertFalse(profile.exists() or catalog.exists() or missing.exists())
+
     def test_codex_profile_uses_only_served_aliases_and_reads_the_local_key(self):
         profile, catalog = self.codex_files()
         profile.parent.mkdir()
