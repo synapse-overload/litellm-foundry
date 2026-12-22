@@ -6,14 +6,15 @@ Guidance for AI (artificial intelligence) coding agents and human contributors.
 ## What this is
 
 A local, authenticated LiteLLM proxy that makes Azure AI Foundry model
-deployments selectable in GitHub Copilot CLI (command-line interface), plus
+deployments selectable in GitHub Copilot CLI and Codex CLI, plus
 commands that manage the Azure account behind it. See [README.md](README.md).
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `scripts/proxy.py` | `proxy` command: configure Copilot, run and check the proxy, launch sessions |
+| `scripts/proxy.py` | `proxy` command: configure clients, run and check the proxy, launch Copilot |
+| `scripts/proxy_codex.py` | opt-in Codex profile and deployment catalog |
 | `scripts/foundry.py` | `foundry` command line: argument parsing and dispatch |
 | `scripts/foundry_account.py` | selected account and Azure identity, shared by the commands |
 | `scripts/foundry_{deploy,keys,quotas,sync}.py` | one command group each |

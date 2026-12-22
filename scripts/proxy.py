@@ -1,9 +1,10 @@
-"""Configure Copilot, serve LiteLLM on loopback, or check its local model catalog."""
+"""Configure Copilot or Codex, serve LiteLLM on loopback, or check its catalog."""
 
 import argparse
 import base64
 from collections.abc import Set
 from contextlib import suppress
+from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 import json
 import os
@@ -26,6 +27,7 @@ if TYPE_CHECKING or __package__:
     from .foundry_deployments import effective_config
     from .foundry_proxy_server import STATUS_PATH
     from .private_files import _reject_links, atomic_write
+    from .proxy_codex import CodexConfigurator
     from .upstream_credentials import (
         BASE_VAR,
         KEY_VAR,
@@ -37,6 +39,7 @@ else:
     from foundry_deployments import effective_config
     from foundry_proxy_server import STATUS_PATH
     from private_files import _reject_links, atomic_write
+    from proxy_codex import CodexConfigurator
     from upstream_credentials import BASE_VAR, KEY_VAR, legacy_pair, responses_endpoint
 
 
@@ -150,16 +153,22 @@ def proxy_key(path: Path, *, create: bool = False) -> str:
     return key
 
 
-def key_command(path: Path) -> str:
-    """Return the shell command Copilot runs to read the local key."""
+def key_argv(path: Path) -> list[str]:
+    """Codex takes an argument vector; only Copilot needs shell quoting."""
     if os.name != "nt":
-        return f"/bin/cat -- {shlex.quote(str(path))}"
+        return ["/bin/cat", "--", str(path)]
 
     # EncodedCommand keeps arbitrary checkout names out of cmd.exe expansion.
     literal = str(path).replace("'", "''")
     command = f"[Console]::Write([IO.File]::ReadAllText('{literal}').Trim())"
     encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
-    return f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}"
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        encoded,
+    ]
 
 
 # --- Model catalog ------------------------------------------------------------
@@ -180,6 +189,51 @@ def catalog(credentials: Path | None = None) -> dict[str, str]:
     return models_for(config)
 
 
+def base_url(port: int) -> str:
+    return f"http://{HOST}:{port}/v1"
+
+
+def configure(
+    path: Path | None,
+    port: int,
+    credentials: Path | None = None,
+    *,
+    client: str = "copilot",
+    default_model: str | None = None,
+    existing_key: Path | None = None,
+) -> None:
+    key_path = _configured_key_path(existing_key)
+
+    if client == "codex":
+        if path is not None:
+            raise ValueError("--providers-file is only for Copilot.")
+        configurator: CodexConfigurator | CopilotConfigurator = CodexConfigurator(
+            default_model
+        )
+    else:
+        if default_model is not None:
+            raise ValueError("--default-model requires --client codex.")
+        configurator = CopilotConfigurator(path or providers_path())
+
+    configurator.configure(base_url(port), key_argv(key_path), catalog(credentials))
+
+
+def _configured_key_path(existing_key: Path | None) -> Path:
+    """Point clients at the key file the proxy serves with.
+
+    The default key may not exist until the first ``start``. A key file passed
+    explicitly must already hold a valid key, so a typo fails here instead of
+    on every request. Clients run the read command from any directory, so the
+    path must be absolute.
+    """
+    if existing_key is None:
+        return PROXY_KEY
+
+    path = existing_key.expanduser().absolute()
+    proxy_key(path)
+    return path
+
+
 # --- Copilot provider configuration -------------------------------------------
 
 
@@ -191,15 +245,15 @@ def providers_path() -> Path:
 
 
 def provider_entries(
-    port: int, key_path: Path, models_by_alias: dict[str, str]
+    url: str, key: list[str], models_by_alias: dict[str, str]
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Build the provider and model entries Copilot needs for this proxy."""
     provider = {
         "name": PROVIDER,
         "type": "openai",
-        "baseUrl": f"http://{HOST}:{port}/v1",
+        "baseUrl": url,
         "wireApi": "responses",
-        "apiKeyCommand": key_command(key_path),
+        "apiKeyCommand": " ".join(key) if os.name == "nt" else shlex.join(key),
     }
 
     models = []
@@ -222,14 +276,25 @@ def provider_entries(
     return provider, models
 
 
-def configure(path: Path, port: int, credentials: Path | None = None) -> None:
+@dataclass
+class CopilotConfigurator:
+    path: Path
+
+    def configure(
+        self, url: str, key: list[str], models_by_alias: dict[str, str]
+    ) -> None:
+        provider, models = provider_entries(url, key, models_by_alias)
+        _merge_providers(self.path, provider, models)
+
+
+def _merge_providers(
+    path: Path, provider: dict[str, str], models: list[dict[str, Any]]
+) -> None:
     """Add this proxy's entries to providers.json without changing existing ones."""
     original = path.read_bytes() if path.exists() else None
     document = json.loads(original) if original is not None else {}
     if not isinstance(document, dict):
         raise ValueError("Expected an object in providers.json; file left unchanged.")
-
-    provider, models = provider_entries(port, PROXY_KEY, catalog(credentials))
 
     added_providers = _add_entries(
         document, "providers", [provider], identity=("name",), path=path
@@ -446,7 +511,9 @@ def launch(
         token = proxy_key(key_path, create=True)
         config_path = write_config(runtime, config)
 
-        provider, models = provider_entries(port, key_path, models_by_alias)
+        provider, models = provider_entries(
+            base_url(port), key_argv(key_path), models_by_alias
+        )
         providers_file = runtime / "providers.json"
         document = {"providers": [provider], "models": models}
         atomic_write(providers_file, json.dumps(document) + "\n")
@@ -641,7 +708,11 @@ def _parser() -> argparse.ArgumentParser:
     setup = commands.add_parser(
         "configure", help="add models without changing login or defaults"
     )
-    setup.add_argument("--providers-file", type=Path, default=providers_path())
+    setup.add_argument("--client", choices=("copilot", "codex"), default="copilot")
+    setup.add_argument(
+        "--providers-file", type=Path, help="Copilot providers.json path"
+    )
+    setup.add_argument("--default-model", help="deployment alias for the Codex profile")
 
     serve = commands.add_parser(
         "start", help="run the authenticated proxy in the foreground"
@@ -676,7 +747,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--credentials", type=Path, help="use this file instead of auto-discovery"
         )
-    for command in (serve, probe, report):
+    for command in (setup, serve, probe, report):
         command.add_argument(
             "--existing-proxy-key",
             type=Path,
@@ -715,7 +786,14 @@ def main(argv: list[str] | None = None) -> int:
             return launch(args.home, args.port, args.credentials, copilot_args)
 
         if args.command == "configure":
-            configure(args.providers_file, args.port, args.credentials)
+            configure(
+                args.providers_file,
+                args.port,
+                args.credentials,
+                client=args.client,
+                default_model=args.default_model,
+                existing_key=args.existing_proxy_key,
+            )
         elif args.command == "status":
             status(args.port, args.existing_proxy_key)
         else:

@@ -4,15 +4,17 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
+import tomllib
 from typing import override
 import unittest
 from unittest.mock import Mock, patch
 
 import yaml
 
-from scripts import foundry_deployments, foundry_proxy_server, proxy
+from scripts import foundry_deployments, foundry_proxy_server, proxy, proxy_codex
 
 
 def deployment(
@@ -131,7 +133,9 @@ class ProxyTests(unittest.TestCase):
 
     def test_provider_models_advertise_known_responses_capabilities(self):
         provider, models = proxy.provider_entries(
-            4000, self.key, {"sol": "gpt-6.2", "terra": "gpt-6.1", "other": "gpt-test"}
+            proxy.base_url(4000),
+            proxy.key_argv(self.key),
+            {"sol": "gpt-6.2", "terra": "gpt-6.1", "other": "gpt-test"},
         )
 
         self.assertEqual(provider["wireApi"], "responses")
@@ -170,6 +174,247 @@ class ProxyTests(unittest.TestCase):
                     proxy.configure(path, 4000)
 
                 self.assertEqual(path.read_bytes(), original.encode())
+
+    def codex_files(self):
+        # The profile stores resolved paths; macOS temporary folders are links.
+        home = self.directory.resolve() / "Codex & O'Brien"
+        os.environ["CODEX_HOME"] = str(home)
+        return home / "foundry.config.toml", home / "foundry.models.json"
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need privileges on Windows")
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_codex_follows_a_linked_home_but_refuses_linked_files(self, _):
+        real = self.directory.resolve() / "dotfiles" / "codex"
+        real.mkdir(parents=True)
+        linked = self.directory / "linked-codex"
+        linked.symlink_to(real, target_is_directory=True)
+        os.environ["CODEX_HOME"] = str(linked)
+        self.seed_catalog(deployment("astra"))
+        args = ["configure", "--client", "codex"]
+
+        self.assertEqual(proxy.main(args), 0, self.stderr.getvalue())
+        profile, catalog = real / "foundry.config.toml", real / "foundry.models.json"
+        config = tomllib.loads(profile.read_text(encoding="utf-8"))
+        self.assertEqual(Path(config["model_catalog_json"]), catalog)
+
+        moved = real / "elsewhere.json"
+        catalog.rename(moved)
+        catalog.symlink_to(moved)
+        before = profile.read_bytes(), moved.read_bytes()
+        self.seed_catalog(deployment("terra"))
+        self.assertEqual(proxy.main(args), 1)
+        self.assertIn("Refusing symbolic link", self.stderr.getvalue())
+        self.assertEqual((profile.read_bytes(), moved.read_bytes()), before)
+
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_configure_reads_an_existing_proxy_key_from_any_directory(self, _):
+        profile, _catalog = self.codex_files()
+        self.seed_catalog(deployment("astra"))
+        shared = self.directory / "session" / "proxy.key"
+        token = proxy.proxy_key(shared, create=True)
+        os.environ["COPILOT_PROVIDERS_CONFIG"] = str(self.directory / "p.json")
+
+        with contextlib.chdir(self.directory):
+            relative = str(shared.relative_to(self.directory))
+            for client in ("codex", "copilot"):
+                args = ["configure", "--client", client]
+                self.assertEqual(
+                    proxy.main([*args, "--existing-proxy-key", relative]),
+                    0,
+                    self.stderr.getvalue(),
+                )
+
+        auth = tomllib.loads(profile.read_text(encoding="utf-8"))["model_providers"][
+            proxy_codex.PROVIDER
+        ]["auth"]
+        codex_output = subprocess.check_output(
+            [auth["command"], *auth["args"]], cwd=self.directory / "session", text=True
+        )
+        self.assertEqual(codex_output.strip(), token)
+
+        providers = json.loads((self.directory / "p.json").read_bytes())
+        command = providers["providers"][0]["apiKeyCommand"]
+        copilot_output = subprocess.check_output(
+            command, shell=True, cwd=self.directory / "session", text=True
+        )
+        self.assertEqual(copilot_output.strip(), token)
+        self.assertFalse(self.key.exists())
+
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_configure_refuses_a_missing_existing_proxy_key(self, _):
+        profile, catalog = self.codex_files()
+        self.seed_catalog(deployment("astra"))
+        missing = self.directory / "missing.key"
+        args = ["configure", "--client", "codex", "--existing-proxy-key", str(missing)]
+
+        self.assertEqual(proxy.main(args), 1)
+        self.assertFalse(profile.exists() or catalog.exists() or missing.exists())
+
+    def test_codex_profile_uses_only_served_aliases_and_reads_the_local_key(self):
+        profile, catalog = self.codex_files()
+        profile.parent.mkdir()
+        base = profile.parent / "config.toml"
+        base.write_text('model = "keep-me"\n')
+        credentials = self.seed_catalog(*mixed_deployments(), deployment("unknown"))
+        bundled = {
+            "slug": "updated-astra",
+            "context_window": 123456,
+            "upgrade": {"model": "elsewhere"},
+            "supported_reasoning_levels": [{"effort": "high"}],
+        }
+        with (
+            patch.object(shutil, "which", return_value="codex"),
+            patch.object(subprocess, "run") as run,
+        ):
+            run.return_value.stdout = json.dumps({"models": [bundled]}).encode()
+            code = proxy.main(
+                [
+                    "configure",
+                    "--client",
+                    "codex",
+                    "--port",
+                    "4011",
+                    "--credentials",
+                    str(credentials),
+                    "--default-model",
+                    "Second-Astra",
+                ]
+            )
+            self.assertEqual(code, 0, self.stderr.getvalue())
+            self.assertEqual(
+                run.call_args.args[0], ["codex", "debug", "models", "--bundled"]
+            )
+
+        self.assertFalse(self.key.exists())
+        self.assertEqual(base.read_text(), 'model = "keep-me"\n')
+        config = tomllib.loads(profile.read_text(encoding="utf-8"))
+        self.assertEqual(config["model"], "Second-Astra")
+        self.assertEqual(Path(config["model_catalog_json"]), catalog)
+        provider = config["model_providers"][config["model_provider"]]
+        self.assertEqual(provider["base_url"], "http://127.0.0.1:4011/v1")
+        self.assertEqual(provider["wire_api"], "responses")
+        auth = provider["auth"]
+        command = [auth["command"], *auth["args"]]
+        for _ in range(2):
+            token = proxy.proxy_key(self.key, create=True)
+            output = subprocess.check_output(command, cwd=self.directory, text=True)
+            self.assertTrue(output.strip() == token)
+            self.key.unlink()
+
+        entries = json.loads(catalog.read_bytes())["models"]
+        self.assertEqual(
+            [m["slug"] for m in entries], ["astra", "Second-Astra", "unknown"]
+        )
+        for entry in entries[:2]:
+            self.assertIn(entry["slug"], entry["display_name"])
+            self.assertEqual(entry["context_window"], 123456)
+            self.assertEqual(
+                entry["supported_reasoning_levels"],
+                bundled["supported_reasoning_levels"],
+            )
+            self.assertIsNone(entry["upgrade"])
+        self.assertEqual(entries[2]["supported_reasoning_levels"], [])
+        self.assertIn("basic settings for unknown", self.stderr.getvalue())
+
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_codex_refresh_preserves_a_live_default_and_removes_retired_routes(self, _):
+        profile, catalog = self.codex_files()
+        self.seed_catalog(deployment("astra"), deployment("terra"))
+        args = ["configure", "--client", "codex"]
+        self.assertEqual(proxy.main([*args, "--default-model", "terra"]), 0)
+        with patch.object(proxy_codex, "atomic_write") as write:
+            self.assertEqual(proxy.main(args), 0)
+            write.assert_not_called()
+
+        self.seed_catalog(deployment("sol"), deployment("terra"))
+        self.assertEqual(proxy.main([*args, "--port", "4444"]), 0)
+        config = tomllib.loads(profile.read_text(encoding="utf-8"))
+        self.assertEqual(config["model"], "terra")
+        self.assertIn(
+            ":4444/v1", config["model_providers"][config["model_provider"]]["base_url"]
+        )
+        self.assertEqual(
+            [m["slug"] for m in json.loads(catalog.read_bytes())["models"]],
+            ["sol", "terra"],
+        )
+
+        self.seed_catalog(deployment("sol"))
+        self.assertEqual(proxy.main(args), 0)
+        self.assertEqual(
+            tomllib.loads(profile.read_text(encoding="utf-8"))["model"], "sol"
+        )
+
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_codex_keeps_picker_and_project_settings_when_the_port_changes(self, _):
+        profile, _catalog = self.codex_files()
+        self.seed_catalog(deployment("astra"), deployment("terra"))
+        args = ["configure", "--client", "codex"]
+        self.assertEqual(proxy.main(args), 0)
+        text = profile.read_text(encoding="utf-8").replace(
+            'model = "astra"', 'model = "terra"\nmodel_reasoning_effort = "low"'
+        )
+        settings = '\n[projects."example"]\ntrust_level = "trusted" # keep\n'
+        profile.write_text(text + settings, encoding="utf-8")
+        self.assertEqual(proxy.main([*args, "--port", "4555"]), 0)
+        updated = profile.read_text(encoding="utf-8")
+        config = tomllib.loads(updated)
+        self.assertEqual(config["model"], "terra")
+        self.assertEqual(config["model_reasoning_effort"], "low")
+        self.assertIn(":4555/v1", updated)
+        self.assertIn(settings, updated)
+
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_codex_refuses_edits_to_either_file(self, _):
+        profile, catalog = self.codex_files()
+        self.seed_catalog(deployment("astra"))
+        args = ["configure", "--client", "codex"]
+        self.assertEqual(proxy.main(args), 0)
+        for path in (profile, catalog):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                changed = (
+                    original.replace(b":4000/v1", b":4010/v1")
+                    if path == profile
+                    else original + b"\n"
+                )
+                path.write_bytes(changed)
+                before = profile.read_bytes(), catalog.read_bytes()
+                self.assertEqual(proxy.main([*args, "--port", "4011"]), 1)
+                self.assertEqual((profile.read_bytes(), catalog.read_bytes()), before)
+                path.write_bytes(original)
+
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_codex_failed_profile_write_restores_the_previous_catalog(self, _):
+        profile, catalog = self.codex_files()
+        self.seed_catalog(deployment("astra"))
+        args = ["configure", "--client", "codex"]
+        self.assertEqual(proxy.main(args), 0)
+        before = profile.read_bytes(), catalog.read_bytes()
+        self.seed_catalog(deployment("terra"))
+
+        def write(path, text, *, replace=True):
+            if path == profile:
+                raise OSError("profile is read-only")
+            proxy.atomic_write(path, text, replace=replace)
+
+        with patch.object(proxy_codex, "atomic_write", side_effect=write):
+            self.assertEqual(proxy.main(args), 1)
+        self.assertEqual((profile.read_bytes(), catalog.read_bytes()), before)
+
+    def test_codex_invalid_options_or_unavailable_cli_do_not_publish_files(self):
+        profile, catalog = self.codex_files()
+        self.seed_catalog(deployment("astra"))
+        providers = self.directory / "providers.json"
+        os.environ["COPILOT_PROVIDERS_CONFIG"] = str(providers)
+        args = ["configure", "--client", "codex"]
+        with patch.object(shutil, "which", return_value=None):
+            self.assertEqual(proxy.main([*args, "--default-model", "missing"]), 1)
+            self.assertIn("Unknown deployment", self.stderr.getvalue())
+            self.assertEqual(proxy.main([*args, "--providers-file", str(providers)]), 1)
+            self.assertEqual(proxy.main(["configure", "--default-model", "astra"]), 1)
+            self.assertEqual(proxy.main(args), 1)
+            self.assertIn("Codex CLI was not found", self.stderr.getvalue())
+        self.assertFalse(any(path.exists() for path in (profile, catalog, providers)))
 
     def test_existing_legacy_files_are_data_not_shell_programs(self):
         endpoint = "https://sample.openai.azure.com/openai/v1"
@@ -213,11 +458,14 @@ class ProxyTests(unittest.TestCase):
 
     def test_proxy_key_is_stable_and_resolves_from_another_cwd(self):
         token = proxy.proxy_key(self.key, create=True)
+        provider, _ = proxy.provider_entries(
+            proxy.base_url(4000), proxy.key_argv(self.key), {}
+        )
 
         self.assertEqual(proxy.proxy_key(self.key, create=True), token)
         self.assertEqual(
             subprocess.check_output(
-                proxy.key_command(self.key), shell=True, cwd=self.directory, text=True
+                provider["apiKeyCommand"], shell=True, cwd=self.directory, text=True
             ).strip(),
             token,
         )

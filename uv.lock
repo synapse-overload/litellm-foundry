@@ -637,6 +637,7 @@ source = { editable = "." }
 dependencies = [
     { name = "litellm", extra = ["proxy"] },
     { name = "pyyaml" },
+    { name = "tomlkit" },
 ]
 
 [package.dev-dependencies]
@@ -651,6 +652,7 @@ dev = [
 requires-dist = [
     { name = "litellm", extras = ["proxy"], specifier = "==1.113.3" },
     { name = "pyyaml", specifier = ">=6.0.5,<7" },
+    { name = "tomlkit", specifier = ">=0.15,<1" },
 ]
 
 [package.metadata.requires-dev]
