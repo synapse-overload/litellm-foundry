@@ -178,6 +178,17 @@ def _publish(
         raise
 
 
+def _codex_home() -> Path:
+    """Resolve the user's chosen Codex folder once, following its links.
+
+    Dotfile managers often link ~/.codex, and macOS links /tmp and /var. The
+    link checks then apply only to the files we write inside the folder, which
+    must not be links.
+    """
+    home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+    return home.expanduser().resolve()
+
+
 @dataclass
 class CodexConfigurator:
     default_model: str | None = None
@@ -190,8 +201,7 @@ class CodexConfigurator:
                 f"Unknown deployment {self.default_model!r}. "
                 f"Choose one of: {', '.join(models_by_alias)}."
             )
-        home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
-        home = home.expanduser().absolute()
+        home = _codex_home()
         profile = home / "foundry.config.toml"
         catalog = home / "foundry.models.json"
         with exclusive_lock(home / ".foundry-config.lock"):

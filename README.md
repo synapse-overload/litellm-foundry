@@ -161,7 +161,8 @@ this change opt-in, `configure` writes `foundry.config.toml` and
 `foundry.models.json` under `CODEX_HOME` (default `~/.codex`), leaving
 `config.toml` and sign-in alone. The [provider's auth command](https://developers.openai.com/codex/config-advanced/#custom-model-providers)
 reads the local `.secrets/proxy.key` created by `start`. Neither key is copied
-into the profile. Configuration works offline: `codex debug models --bundled`
+into the profile. `CODEX_HOME` may be a symbolic link, but the two generated
+files may not. Configuration works offline: `codex debug models --bundled`
 supplies metadata for matching base models. Unrecognized models get basic
 settings and a warning.
 

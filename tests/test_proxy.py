@@ -174,9 +174,35 @@ class ProxyTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), original.encode())
 
     def codex_files(self):
-        home = self.directory / "Codex & O'Brien"
+        # The profile stores resolved paths; macOS temporary folders are links.
+        home = self.directory.resolve() / "Codex & O'Brien"
         os.environ["CODEX_HOME"] = str(home)
         return home / "foundry.config.toml", home / "foundry.models.json"
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need privileges on Windows")
+    @patch.object(proxy_codex, "_bundled_models", return_value={})
+    def test_codex_follows_a_linked_home_but_refuses_linked_files(self, _):
+        real = self.directory.resolve() / "dotfiles" / "codex"
+        real.mkdir(parents=True)
+        linked = self.directory / "linked-codex"
+        linked.symlink_to(real, target_is_directory=True)
+        os.environ["CODEX_HOME"] = str(linked)
+        self.seed_catalog(deployment("astra"))
+        args = ["configure", "--client", "codex"]
+
+        self.assertEqual(proxy.main(args), 0, self.stderr.getvalue())
+        profile, catalog = real / "foundry.config.toml", real / "foundry.models.json"
+        config = tomllib.loads(profile.read_text(encoding="utf-8"))
+        self.assertEqual(Path(config["model_catalog_json"]), catalog)
+
+        moved = real / "elsewhere.json"
+        catalog.rename(moved)
+        catalog.symlink_to(moved)
+        before = profile.read_bytes(), moved.read_bytes()
+        self.seed_catalog(deployment("terra"))
+        self.assertEqual(proxy.main(args), 1)
+        self.assertIn("Refusing symbolic link", self.stderr.getvalue())
+        self.assertEqual((profile.read_bytes(), moved.read_bytes()), before)
 
     def test_codex_profile_uses_only_served_aliases_and_reads_the_local_key(self):
         profile, catalog = self.codex_files()
