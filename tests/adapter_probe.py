@@ -7,7 +7,7 @@ from pathlib import Path
 import unittest
 
 from tests.fakes import until
-from tests.test_foundry_routes import ROUTES, ProxyRouteCase
+from tests.test_foundry_routes import ROUTES, STALL_TIMEOUT, ProxyRouteCase
 
 
 class Probe(ProxyRouteCase):
@@ -31,7 +31,7 @@ class Probe(ProxyRouteCase):
             name,
             route,
             legacy=self.legacy,
-            timeout=0.3 if case == "timeout" else None,
+            timeout=STALL_TIMEOUT if case == "timeout" else None,
         )
         params = {}
         stream = case in ("early", "partial", "success", "throttle")

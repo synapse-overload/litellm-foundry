@@ -617,9 +617,24 @@ is saved under `.local/foundry-deployments` and applied when the proxy restarts.
 
 ## Where files are kept
 
-In a checkout, keys are in `.secrets`, and snapshots, firewall journals and
-telemetry are in `.local`. A copy installed from the wheel never writes next to
-its code, which an upgrade replaces. It keeps the same two directories under:
+| What | Flag | Environment variable | Default |
+| --- | --- | --- | --- |
+| **State:** keys, the selected account, snapshots, firewall journals, telemetry | `--state-dir DIR` on every command | `FOUNDRY_PROXY_STATE_DIR` | see below |
+| **Runtime:** the generated LiteLLM configuration and deployment parameters, deleted on exit | `--runtime-dir DIR` on `proxy start` and `foundry deploy` | `FOUNDRY_PROXY_RUNTIME_DIR` | the system's temporary directory |
+| **Copilot's provider list** | `proxy configure --providers-file FILE` | `COPILOT_PROVIDERS_CONFIG`, `COPILOT_HOME` | `~/.copilot` |
+| **Codex profile and catalog** | | `CODEX_HOME` | `~/.codex` |
+| **`proxy launch` session** | `--home DIR` | | `.copilot-local` in the state directory |
+
+A flag wins over its variable. The two `FOUNDRY_PROXY_` variables must hold absolute
+paths. Use the same state directory for every command, including `proxy configure`,
+which tells the client where the proxy key is; the variable is the easy way to do
+that. Keep the state directory on storage that survives a restart. The runtime
+directory can be a `tmpfs`.
+
+By default, a checkout keeps its state in its own directories: keys are in
+`.secrets`, and snapshots, firewall journals and telemetry are in `.local`. A copy
+installed from the wheel never writes next to its code, which an upgrade replaces.
+It keeps the same two directories under:
 
 - Linux and macOS: `$XDG_STATE_HOME/foundry-local-proxy`, by default
   `~/.local/state/foundry-local-proxy`.

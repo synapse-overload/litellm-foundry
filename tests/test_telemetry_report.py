@@ -56,7 +56,7 @@ class ReportTests(unittest.TestCase):
 
     def test_commands_read_rotated_writer_output_and_skip_partial_lines(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        self.enterContext(patch.object(paths, "STATE_ROOT", root))
+        self.enterContext(patch.object(paths, "state_root", return_value=root))
         self.enterContext(patch.dict("os.environ", FOUNDRY_TELEMETRY="1"))
         self.enterContext(patch.object(writer, "_MAX_BYTES", 200))
         writer.start()
@@ -168,7 +168,7 @@ class ReportTests(unittest.TestCase):
 
     def test_old_and_new_records_share_a_file_and_commands_read_both(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        self.enterContext(patch.object(paths, "STATE_ROOT", root))
+        self.enterContext(patch.object(paths, "state_root", return_value=root))
         self.enterContext(patch.dict("os.environ", FOUNDRY_TELEMETRY="1"))
         writer.start()
         try:

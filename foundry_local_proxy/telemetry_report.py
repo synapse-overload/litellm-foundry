@@ -21,7 +21,6 @@ else:
     import paths
     from private_files import atomic_write
 
-DEFAULT_DIRECTORY = paths.STATE_ROOT / ".local" / "telemetry"
 type Record = dict[str, object]
 
 
@@ -496,7 +495,7 @@ def _stamp(at: float) -> str:
 
 def render(args: argparse.Namespace, *, html: bool = False) -> str:
     since = time.time() - args.last if args.last else -math.inf
-    events, skipped = _load(args.directory, since - 60)
+    events, skipped = _load(args.directory or paths.telemetry(), since - 60)
     groups: dict[tuple[str, str], list[Event]] = defaultdict(list)
     budgets: dict[tuple[str, str], list[Event]] = defaultdict(list)
     for e in events:
@@ -565,7 +564,7 @@ def _watch(args: argparse.Namespace) -> int:
 
 
 def _report(args: argparse.Namespace) -> int:
-    path: Path = args.output
+    path: Path = args.output or paths.telemetry() / "report.html"
     if path.suffix.lower() != ".html" or path.is_symlink():
         raise ValueError("Choose a regular .html output path")
     page = render(args, html=True)
@@ -589,7 +588,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     ):
         parser = subparsers.add_parser(name, help=help_text)
         parser.set_defaults(func=func)
-        parser.add_argument("--directory", type=Path, default=DEFAULT_DIRECTORY)
+        parser.add_argument("--directory", type=Path)
         parser.add_argument(
             "--last",
             type=_duration,
@@ -612,6 +611,4 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
                 help="refresh period (default 5s)",
             )
         if name == "report":
-            parser.add_argument(
-                "--output", "-o", type=Path, default=DEFAULT_DIRECTORY / "report.html"
-            )
+            parser.add_argument("--output", "-o", type=Path)

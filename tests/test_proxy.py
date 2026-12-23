@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import tomllib
@@ -77,6 +78,51 @@ def mixed_deployments():
     ]
 
 
+def worker(status=0):
+    """Stand in for a proxy process that has exited."""
+    process = Mock()
+    process.poll.return_value = process.wait.return_value = status
+    return process
+
+
+class ConfiguredLocationTests(unittest.TestCase):
+    def test_start_uses_the_given_directories_and_passes_them_on(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ))
+        for name in (proxy.BASE_VAR, proxy.KEY_VAR):
+            os.environ.pop(name, None)
+
+        state, runtime = root / "state", root / "runtime"
+        endpoint = "https://test.example/openai/v1"
+        credentials = state / ".secrets" / "foundry.json"
+        credentials.parent.mkdir(parents=True)
+        credentials.write_text(
+            json.dumps({"endpoint": endpoint, "api_key": "test"}), encoding="utf-8"
+        )
+        foundry_deployments.save_snapshot(
+            state,
+            endpoint,
+            "account",
+            foundry_deployments.normalize_deployments([deployment("astra")]),
+        )
+
+        def serve(command, *, env, **_):
+            config = Path(command[command.index("--config") + 1])
+            self.assertTrue(config.is_file())
+            self.assertEqual(config.parent.parent, runtime)
+            self.assertEqual(env[paths.STATE_VARIABLE], str(state))
+            self.assertEqual(env[paths.RUNTIME_VARIABLE], str(runtime))
+            return worker()
+
+        arguments = ["--state-dir", str(state), "--runtime-dir", str(runtime)]
+        with patch.object(proxy.subprocess, "Popen", side_effect=serve) as run:
+            self.assertEqual(proxy.main(["start", *arguments]), 0)
+
+        run.assert_called_once()
+        self.assertTrue((state / ".secrets" / "proxy.key").is_file())
+        self.assertEqual(list(runtime.iterdir()), [])
+
+
 class ProxyTests(unittest.TestCase):
     @override
     def setUp(self):
@@ -84,9 +130,13 @@ class ProxyTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
         self.key = self.directory / "space & O'Brien %x%!" / "proxy.key"
-        self.enterContext(patch.object(proxy, "PROXY_KEY", self.key))
-        self.enterContext(patch.object(proxy, "SECRETS", self.directory))
-        self.enterContext(patch.object(paths, "STATE_ROOT", self.directory))
+        self.enterContext(
+            patch.object(proxy, "default_key_path", return_value=self.key)
+        )
+        self.enterContext(patch.object(paths, "secrets", return_value=self.directory))
+        self.enterContext(
+            patch.object(paths, "state_root", return_value=self.directory)
+        )
         self.enterContext(contextlib.redirect_stdout(StringIO()))
         self.stderr = self.enterContext(contextlib.redirect_stderr(StringIO()))
         self.enterContext(patch.dict(os.environ, clear=False))
@@ -642,10 +692,8 @@ class ProxyTests(unittest.TestCase):
                 },
                 clear=True,
             ),
-            patch.object(proxy.subprocess, "run") as run,
+            patch.object(proxy.subprocess, "Popen", return_value=worker(17)) as run,
         ):
-            run.return_value.returncode = 17
-
             self.assertEqual(proxy.start(4012, None), 17)
             self.assertNotIn("LITELLM_MASTER_KEY", os.environ)
 
@@ -697,11 +745,11 @@ class ProxyTests(unittest.TestCase):
             self.assertEqual(second["litellm_params"]["model"], "azure/Second-Astra")
             self.assertNotIn("tpm", second["litellm_params"])
 
-            return subprocess.CompletedProcess(args, 0)
+            return worker()
 
         with (
             patch.object(paths, "POLICY", path),
-            patch.object(proxy.subprocess, "run", side_effect=launch) as run,
+            patch.object(proxy.subprocess, "Popen", side_effect=launch) as run,
         ):
             self.assertEqual(proxy.start(4000, credentials), 0)
             args = run.call_args.args[0]
@@ -945,7 +993,7 @@ class ProxyTests(unittest.TestCase):
 
         with (
             patch.object(proxy.shutil, "which", return_value="litellm"),
-            patch.object(proxy.subprocess, "run") as run,
+            patch.object(proxy.subprocess, "Popen", return_value=worker()) as run,
         ):
             with self.assertRaises(FileNotFoundError):
                 proxy.start(4000, None, path)
@@ -957,6 +1005,52 @@ class ProxyTests(unittest.TestCase):
 
             self.assertEqual(run.call_args.kwargs["env"]["LITELLM_MASTER_KEY"], old_key)
             self.assertFalse(self.key.exists())
+
+    def test_sigterm_stops_the_worker_and_removes_the_runtime_files(self):
+        self.seed_catalog(deployment("astra"))
+        runtime = self.directory / "runtime"
+        os.environ[paths.RUNTIME_VARIABLE] = str(runtime)
+        before = signal.getsignal(signal.SIGTERM)
+
+        process = Mock()
+        process.poll.return_value = None
+        # Sent while the worker runs, and again while it is being stopped.
+        process.wait.side_effect = self.sigterm_while_waiting
+
+        with (
+            patch.object(proxy.subprocess, "Popen", return_value=process),
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            proxy.start(4000, None)
+
+        self.assertEqual(stopped.exception.code, 0)
+        process.terminate.assert_called_once_with()
+        self.assertEqual(process.wait.call_count, 2)
+        self.assertEqual(list(runtime.iterdir()), [])
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_sigterm_ends_a_managed_session_and_removes_its_key(self):
+        self.seed_catalog(deployment("astra"))
+        home = self.directory / "isolated home"
+
+        with (
+            patch.object(proxy.shutil, "which", return_value="copilot-path"),
+            patch.object(proxy.subprocess, "Popen") as spawn,
+            patch.object(proxy, "wait_for_proxy"),
+            patch.object(
+                proxy.subprocess, "run", side_effect=self.sigterm_while_waiting
+            ),
+            patch.object(proxy, "stop_proxy") as stop,
+            self.assertRaises(SystemExit),
+        ):
+            proxy.launch(home, 0, None, [])
+
+        stop.assert_called_once_with(spawn.return_value)
+        self.assertEqual(list(home.iterdir()), [])
+
+    @staticmethod
+    def sigterm_while_waiting(*_, **__):
+        signal.raise_signal(signal.SIGTERM)
 
     def test_waiting_reports_a_proxy_that_exits_early(self):
         process = Mock()

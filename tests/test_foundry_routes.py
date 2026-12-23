@@ -429,6 +429,10 @@ def stream_events(response):
 
 ROUTES = ("responses", "converted", "native")
 
+# For a deployment that never answers. The limit applies to connecting as well,
+# so a pause of that length on a busy machine ends an attempt before its send.
+STALL_TIMEOUT = 1.0
+
 
 class ProxyRouteCase(RouteCase):
     @override
@@ -965,7 +969,7 @@ class ProxyContractTests(ProxyRouteCase):
                 name = f"{route}-{status}-{int(hinted)}"
                 with self.subTest(name):
                     deployment = self.configure(
-                        name, route, timeout=0.3 if not status else None
+                        name, route, timeout=STALL_TIMEOUT if not status else None
                     )
                     self.azure.failures[name] = [status] * 3
                     self.azure.headers[name] = hints if hinted else {}
@@ -1001,7 +1005,10 @@ class ProxyContractTests(ProxyRouteCase):
                 name = f"{route}-{status}-legacy"
                 with self.subTest(name):
                     deployment = self.configure(
-                        name, route, legacy=True, timeout=0.3 if not status else None
+                        name,
+                        route,
+                        legacy=True,
+                        timeout=STALL_TIMEOUT if not status else None,
                     )
                     self.azure.failures[name] = [status] * 3
                     response = await self.post(name, route)

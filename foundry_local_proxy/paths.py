@@ -3,11 +3,18 @@
 Every other module asks here, so that none of them assumes a source checkout.
 """
 
+import argparse
 from collections.abc import Mapping
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 APPLICATION = "foundry-local-proxy"
+
+# Where the operator wants files kept. The command-line flags set the same
+# variables, so that the proxy process, which gets no flags, inherits them.
+STATE_VARIABLE = "FOUNDRY_PROXY_STATE_DIR"
+RUNTIME_VARIABLE = "FOUNDRY_PROXY_RUNTIME_DIR"
 
 _PACKAGE = Path(__file__).resolve().parent
 
@@ -54,15 +61,93 @@ def user_state_directory(
     return base.resolve() / APPLICATION
 
 
+def _configured(variable: str) -> Path | None:
+    """Return the directory that a variable names, or None if it is unset.
+
+    A relative path would depend on where each command was started, so that
+    "configure" and "start" could silently use different keys.
+    """
+    value = os.environ.get(variable)
+    if not value:
+        return None
+    if not os.path.isabs(value):
+        raise ValueError(f"{variable} must be an absolute path.")
+
+    # Private files refuse to pass through a link; the operator may still use one.
+    return Path(value).resolve()
+
+
 def state_root(import_root: Path = IMPORT_ROOT) -> Path:
     """Return the directory that holds keys, snapshots, journals and telemetry.
 
-    A checkout keeps them in its own ignored directories. An installed copy must
-    not write next to its code, which an upgrade replaces.
+    Without a setting, a checkout keeps them in its own ignored directories. An
+    installed copy must not write next to its code, which an upgrade replaces.
     """
+    if (configured := _configured(STATE_VARIABLE)) is not None:
+        return configured
     if _is_checkout(import_root):
         return import_root
     return user_state_directory(os.environ, Path.home(), windows=os.name == "nt")
 
 
-STATE_ROOT = state_root()
+def secrets() -> Path:
+    """Return the directory of the saved credentials and the proxy key."""
+    return state_root() / ".secrets"
+
+
+def telemetry() -> Path:
+    """Return the directory of recorded telemetry and its reports."""
+    return state_root() / ".local" / "telemetry"
+
+
+def runtime_directory(prefix: str) -> TemporaryDirectory[str]:
+    """Create a private directory for files that only matter to this process.
+
+    It is in the system's temporary directory unless another one is configured,
+    for example a container's only writable tmpfs.
+    """
+    parent = _configured(RUNTIME_VARIABLE)
+    if parent is not None:
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return TemporaryDirectory(prefix=prefix, dir=parent)
+
+
+# --- Command-line settings ----------------------------------------------------
+
+
+def _directory(value: str) -> Path:
+    """Read a directory flag, relative to where the command was started."""
+    if not value:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return Path(value).expanduser().absolute()
+
+
+def add_state_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--state-dir",
+        type=_directory,
+        metavar="DIR",
+        help=f"keep keys and other lasting files here (default: ${STATE_VARIABLE})",
+    )
+
+
+def add_runtime_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--runtime-dir",
+        type=_directory,
+        metavar="DIR",
+        help=(
+            "keep files that are deleted on exit here "
+            f"(default: ${RUNTIME_VARIABLE}, or the system's temporary directory)"
+        ),
+    )
+
+
+def apply_arguments(args: argparse.Namespace) -> None:
+    """Let the flags override the variables, and check whichever is in force."""
+    settings = (("state_dir", STATE_VARIABLE), ("runtime_dir", RUNTIME_VARIABLE))
+    for argument, variable in settings:
+        directory = getattr(args, argument, None)
+        if directory is not None:
+            os.environ[variable] = str(directory)
+        _configured(variable)

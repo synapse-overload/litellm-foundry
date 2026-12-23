@@ -47,9 +47,7 @@ def _prune(directory: Path) -> None:
 class _Writer:
     def __init__(self) -> None:
         self.run_id = uuid4().hex
-        self.directory = (
-            paths.STATE_ROOT / ".local" / "telemetry" / f"run-{self.run_id}"
-        )
+        self.directory = paths.telemetry() / f"run-{self.run_id}"
         self.queue: Queue[dict[str, object]] = Queue(_QUEUE_SIZE)
         self.thread = Thread(target=self.run, name="telemetry", daemon=True)
         self.drops = 0
