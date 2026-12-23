@@ -2,8 +2,8 @@
 
 import argparse
 import base64
-from collections.abc import Set
-from contextlib import suppress
+from collections.abc import Iterator, Set
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 import json
@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -392,6 +393,27 @@ def _set_proxy_runtime(environment: dict[str, str], key: str) -> None:
     environment.pop("_LITELLM_GATEWAY_SUPERVISED", None)
 
 
+@contextmanager
+def _clean_exit_on_sigterm() -> Iterator[None]:
+    """Turn SIGTERM into an exception, so that the cleanup still runs.
+
+    That is how systemd and container runtimes stop a service. By default it
+    ends this process at once: the worker would keep the port and the upstream
+    key, and the runtime directory would stay behind.
+    """
+
+    def stop(signum: int, frame: object) -> None:
+        # The cleanup is bounded; another request must not cut it short.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(0)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def start(port: int, credentials: Path | None, existing_key: Path | None = None) -> int:
     """Run LiteLLM in the foreground and return its exit status."""
     config, environment = prepare_proxy(credentials)
@@ -402,7 +424,10 @@ def start(port: int, credentials: Path | None, existing_key: Path | None = None)
         master_key = proxy_key(default_key_path(), create=True)
     _set_proxy_runtime(environment, master_key)
 
-    with paths.runtime_directory("foundry-proxy-") as directory:
+    with (
+        _clean_exit_on_sigterm(),
+        paths.runtime_directory("foundry-proxy-") as directory,
+    ):
         path = write_config(directory, config)
         command = [
             sys.executable,
@@ -417,10 +442,11 @@ def start(port: int, credentials: Path | None, existing_key: Path | None = None)
             "--port",
             str(port),
         ]
-        result = subprocess.run(
-            command, env=environment, cwd=paths.IMPORT_ROOT, check=False
-        )
-        return result.returncode
+        process = subprocess.Popen(command, env=environment, cwd=paths.IMPORT_ROOT)
+        try:
+            return process.wait()
+        finally:
+            stop_proxy(process)
 
 
 # --- Checking a running proxy -------------------------------------------------
@@ -509,7 +535,10 @@ def launch(
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     _reject_links(home)
 
-    with TemporaryDirectory(prefix="foundry-session-", dir=home) as directory:
+    with (
+        _clean_exit_on_sigterm(),
+        TemporaryDirectory(prefix="foundry-session-", dir=home) as directory,
+    ):
         runtime = Path(directory)
         key_path = runtime / "proxy.key"
         token = proxy_key(key_path, create=True)
