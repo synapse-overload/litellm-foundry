@@ -634,26 +634,27 @@ Credentials, virtual environments, session histories, quota exports, and
 generated ARM templates stay local.
 
 ```text
-uv run test
-uv run lint
-uv run typecheck
+uv run pytest --cov
+uv run ruff check
+uv run ruff format --diff
+uv run mypy --platform linux
+uv run mypy --platform win32
 ```
 
-`test` runs the whole suite under branch
+`pytest --cov` runs the whole suite under branch
 [coverage](https://coverage.readthedocs.io/), child processes included, and fails
 when coverage drops below the `fail_under` floor in `pyproject.toml`. Python
 reports a broken call only when that line runs, so a path that no test reaches is
 one a dependency upgrade can break unnoticed. Raise the floor as tests are added.
-`uv run test tests.test_proxy` runs one module, without coverage.
+`uv run pytest tests/test_proxy.py` runs one module, without coverage.
 After a full run, `uv run coverage html` writes a line-by-line report to
 `htmlcov/index.html`. In CI the test job shows the coverage table on its
 summary page and keeps the same report as the `coverage-html` artifact.
 
-`lint` checks the [ruff](https://docs.astral.sh/ruff/) rules and formatting
-without changing files. `uv run lint --fix` applies the safe fixes, reformats,
-and reports whatever still needs a manual change. `typecheck` runs
-[mypy](https://mypy.readthedocs.io/) twice, for Windows and for Linux; extra
-arguments are passed to it. Both tools are configured in
+The two [ruff](https://docs.astral.sh/ruff/) commands check the lint rules and the
+formatting without changing files. `uv run ruff check --fix` applies the safe fixes,
+and `uv run ruff format` reformats. [mypy](https://mypy.readthedocs.io/) runs once
+for Linux and once for Windows. All the tools are configured in
 [`pyproject.toml`](pyproject.toml). Ruff and mypy target Python 3.13 rather than
 the project's Python 3.15 (3.15.2 or newer in that series), so that the Azure
 commands keep running on plain 3.13. CI also runs their tests on a bare Python 3.13,

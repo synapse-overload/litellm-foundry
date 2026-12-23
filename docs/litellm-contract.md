@@ -350,7 +350,7 @@ sends after boundaries, usage, charge, status and hint handling. No drift is
 not a safety certification. Never commit private reports.
 
 The redirect guard wraps a private httpx method, so every httpx upgrade must
-also pass `uv run --offline --locked test tests.test_foundry_redirects` and
+also pass `uv run --offline --locked pytest tests/test_foundry_redirects.py` and
 `foundry_redirects.install()` (the unit tests refuse a changed or missing method
 and a client class that bypasses it). Check by reading `httpx/_client.py` that
 `_build_redirect_request` still calls `_redirect_headers` and that no other

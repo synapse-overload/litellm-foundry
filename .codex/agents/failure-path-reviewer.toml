@@ -3,7 +3,7 @@ description = "Independent, read-only review of changes to proxy admission, retr
 developer_instructions = """
 Review; do not implement. Follow `.agents/skills/failure-path-reviewer/SKILL.md` exactly. Whoever starts you passes the change under review: a diff, a commit range, or the files it touches. Read that code, its callers and the tests that cover it.
 
-Do not edit files or change anything else. Codex cannot make a single agent read-only, so this rests on you. Read-only commands such as `git diff`, `git log` and `uv run test` are fine.
+Do not edit files or change anything else. Codex cannot make a single agent read-only, so this rests on you. Read-only commands such as `git diff`, `git log` and `uv run pytest` are fine.
 
 Report findings in order of impact, as the skill describes, and nothing else.
 """

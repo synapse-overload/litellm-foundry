@@ -33,7 +33,6 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/foundry_budget.py`, `foundry_local_proxy/foundry_estimate.py`, `foundry_local_proxy/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
 | `foundry_local_proxy/paths.py` | where the bundled files are and where state is kept; no other module builds these paths |
 | `foundry_local_proxy/data/` | files shipped in the wheel: `main.bicep` and the pinned `foundry-models.json`, and the LiteLLM policy |
-| `tools/` | `test`, `lint` and `typecheck`; a uv workspace member that is never published |
 | `docs/admission-control.md` | why admission control works the way it does |
 | `.agents/skills/` | skills shared by Copilot CLI, Codex and Claude Code; see its `README.md` |
 | `.agents/vendor/` | the vendored Microsoft Foundry skill, which no agent loads on its own |
@@ -42,12 +41,14 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 
 ```sh
 uv sync --locked
-uv run test          # or: uv run test tests.test_proxy
-uv run lint          # add --fix to repair and reformat
-uv run typecheck
+uv run pytest --cov              # one module: uv run pytest tests/test_proxy.py
+uv run ruff check                # add --fix to repair
+uv run ruff format               # add --diff to check without rewriting
+uv run mypy --platform linux
+uv run mypy --platform win32
 ```
 
-Run `test`, `lint` and `typecheck` before every commit. The full `test` run
+Run all of them before every commit. `pytest --cov` runs the whole suite and
 enforces a branch-coverage floor (`fail_under` in `pyproject.toml`): cover new
 code rather than lowering it, and raise it when coverage grows.
 

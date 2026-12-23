@@ -19,7 +19,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [test, lint, typecheck]
+        # Branch rules require these checks by name: "Python test" and so on.
+        include:
+          - check: test
+            run: uv run --locked pytest --cov
+          - check: lint
+            run: |
+              uv run --locked ruff check
+              uv run --locked ruff format --diff
+          - check: typecheck
+            run: |
+              uv run --locked mypy --platform linux
+              uv run --locked mypy --platform win32
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,7 +41,8 @@ jobs:
           checksum: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
           enable-cache: false
       - run: uv sync --locked
-      - run: uv run --locked ${{ matrix.check }}
+      - name: Run the ${{ matrix.check }} commands
+        run: ${{ matrix.run }}
       # The report steps run even when the floor fails, so that the reason is
       # visible. --fail-under=0: the test step above already enforces it.
       - name: Summarize coverage
@@ -111,13 +123,10 @@ jobs:
           installed/bin/foundry --help
           installed/bin/proxy --help
           installed/bin/python - <<'PYTHON'
-          from pathlib import Path
           from foundry_local_proxy import paths
 
           for path in (paths.BICEP, paths.MODELS, paths.POLICY):
               assert path.is_file(), f"missing from the wheel: {path.name}"
           assert paths.IMPORT_ROOT.name == "site-packages", paths.IMPORT_ROOT
           assert not paths.STATE_ROOT.is_relative_to(paths.IMPORT_ROOT), paths.STATE_ROOT
-          for command in ("test", "lint", "typecheck"):
-              assert not Path("installed/bin", command).exists(), command
           PYTHON

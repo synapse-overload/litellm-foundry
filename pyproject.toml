@@ -23,18 +23,12 @@ module-root = ""
 [dependency-groups]
 dev = [
     "coverage>=7.10",
-    # uv run test, lint and typecheck; kept out of the published wheel.
-    "foundry-dev-tools",
     "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
     "types-pyyaml>=6.0.12.20261206",
 ]
-
-[tool.uv.workspace]
-members = ["tools"]
-
-[tool.uv.sources]
-foundry-dev-tools = { workspace = true }
 
 [tool.uv]
 exclude-newer = "7 days"
@@ -65,16 +59,21 @@ select = [
 
 [tool.ruff.lint.isort]
 force-sort-within-sections = true
-known-first-party = ["foundry_dev_tools", "foundry_local_proxy"]
+known-first-party = ["foundry_local_proxy"]
 
 [tool.ruff.format]
 line-ending = "lf"
 
+[tool.pytest]
+testpaths = ["tests"]
+# Tests import shared helpers as "tests.fakes". Resolve that from the project
+# root, and import each test module once, under that same name.
+pythonpath = ["."]
+addopts = ["--import-mode=importlib"]
+
 [tool.coverage.run]
 branch = true
-source = ["foundry_local_proxy", "tools/foundry_dev_tools"]
-# The runner starts coverage, so it cannot measure itself.
-omit = ["tools/foundry_dev_tools/test_runner.py"]
+source = ["foundry_local_proxy"]
 # Follow child Python processes, such as the LiteLLM runtime probe.
 patch = ["subprocess"]
 
@@ -89,11 +88,10 @@ exclude_also = [
 ]
 
 [tool.mypy]
-files = ["foundry_local_proxy", "tests", "tools"]
-# Name modules from the project root, so that the "tests.*" override matches,
-# and the development tools from their workspace member's root.
+files = ["foundry_local_proxy", "tests"]
+# Name modules from the project root, so that the "tests.*" override matches.
 explicit_package_bases = true
-mypy_path = [".", "tools"]
+mypy_path = "."
 python_version = "3.13"
 strict = true
 # Beyond strict: report code that can never run, a name a branch may leave
