@@ -348,6 +348,9 @@ class RouteCase(unittest.IsolatedAsyncioTestCase):
         self.route_budget = True
         self.trace = self.azure.trace
         self.handler = ObservedBackoff(self.trace)
+        # As the server entry point does. Loading the vocabulary first takes
+        # seconds, which would otherwise count against a test's real-time limit.
+        self.handler.token_counter()
         self.clock = self.handler.fake_clock
         self.controller = self.handler.controller
         environment = {
