@@ -128,5 +128,6 @@ jobs:
           for path in (paths.BICEP, paths.MODELS, paths.POLICY):
               assert path.is_file(), f"missing from the wheel: {path.name}"
           assert paths.IMPORT_ROOT.name == "site-packages", paths.IMPORT_ROOT
-          assert not paths.STATE_ROOT.is_relative_to(paths.IMPORT_ROOT), paths.STATE_ROOT
+          state = paths.state_root()
+          assert not state.is_relative_to(paths.IMPORT_ROOT), state
           PYTHON
