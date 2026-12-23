@@ -212,6 +212,11 @@ class DeadlineTests(ProxyRouteCase):
     ):
         for route in ROUTES:
             with self.subTest(route):
+                # LiteLLM builds part of a route on its first request, which
+                # can outlast the deadline below. Warm it on another deployment.
+                warm = f"{route}-warm"
+                self.configure(warm, route)
+                self.assertEqual((await self.post(warm, route)).status_code, 200)
                 name = f"{route}-total"
                 deployment = self.configure(name, route)
                 response = await self.post(name, route, stream=True, total_timeout=1)
