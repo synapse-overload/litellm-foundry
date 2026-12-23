@@ -311,7 +311,7 @@ def load_snapshot(root: Path, endpoint: str) -> dict[str, Any] | None:
     except (KeyError, TypeError, AttributeError, ValueError):
         raise ValueError(
             "Invalid, outdated, or mismatched deployment snapshot; "
-            "rerun 'uv run foundry sync-deployments'."
+            "rerun 'foundry sync-deployments'."
         ) from None
 
     checked: dict[str, Any] = snapshot
@@ -386,7 +386,7 @@ def effective_config(
     if snapshot is None:
         raise ValueError(
             "No deployment snapshot for this endpoint. Run "
-            "'uv run foundry sync-deployments' for the account used by the proxy."
+            "'foundry sync-deployments' for the account used by the proxy."
         )
 
     config, caps, admission = load_policy(path)
@@ -397,7 +397,7 @@ def effective_config(
     if age > SNAPSHOT_MAX_AGE:
         notes.append(
             "Deployment snapshot is older than 24 hours; "
-            "rerun 'uv run foundry sync-deployments'."
+            "rerun 'foundry sync-deployments'."
         )
 
     for key, row in sorted(snapshot["deployments"].items()):
@@ -413,7 +413,7 @@ def effective_config(
     if not routes:
         raise ValueError(
             "No healthy Azure OpenAI Responses deployments in the snapshot; "
-            "check the account and rerun 'uv run foundry sync-deployments'."
+            "check the account and rerun 'foundry sync-deployments'."
         )
 
     config["model_list"] = routes

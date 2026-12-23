@@ -24,6 +24,9 @@ uv sync --locked
 uv run foundry deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral
 ```
 
+The commands are `foundry` and `proxy`, and their messages use those names. From a
+checkout, run them through `uv run`, as shown here.
+
 The default deploys **no models**. It creates an `AIServices` account whose public
 endpoint only allows the supplied public IPv4 (`--public-ip IP`, or detected via
 ipify). The separate VNet/NSG does not protect the account endpoint. Use a globally

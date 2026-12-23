@@ -84,7 +84,7 @@ def _quota_advice(region: str | None) -> str:
     return (
         "Free quota by lowering the capacity of other deployments, or request an "
         "increase in the Azure AI Foundry portal under Management center > Quota"
-        f"{where}. 'uv run foundry quotas --deployment-type GlobalStandard' "
+        f"{where}. 'foundry quotas --deployment-type GlobalStandard' "
         "shows the unallocated quota."
     )
 

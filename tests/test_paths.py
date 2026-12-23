@@ -29,6 +29,16 @@ class BundledFileTests(unittest.TestCase):
         self.assertTrue(json.loads(paths.MODELS.read_text(encoding="utf-8")))
 
 
+class InstalledCopyTests(unittest.TestCase):
+    def test_no_message_tells_the_user_to_run_uv(self):
+        """An installed copy has its commands on PATH, but no uv project."""
+        package = Path(paths.__file__).resolve().parent
+
+        for module in sorted(package.glob("*.py")):
+            with self.subTest(module.name):
+                self.assertNotIn("uv run", module.read_text(encoding="utf-8"))
+
+
 class StateRootTests(unittest.TestCase):
     @override
     def setUp(self):
