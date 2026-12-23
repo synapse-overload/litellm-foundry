@@ -81,3 +81,43 @@ jobs:
         run: >-
           uv run --no-project --isolated --managed-python --python 3.13
           python -m foundry_local_proxy.foundry --help
+
+  wheel:
+    # In a checkout every file is present, which hides one that the wheel lacks.
+    # Install the wheel with the locked dependencies and run it from elsewhere.
+    name: Installed wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          checksum: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+          enable-cache: false
+      - run: uv build --out-dir "$RUNNER_TEMP/dist"
+      - name: Install the wheel into a clean environment
+        run: |
+          uv export --quiet --locked --no-dev --no-emit-project --output-file "$RUNNER_TEMP/requirements.txt"
+          uv venv "$RUNNER_TEMP/installed"
+          export VIRTUAL_ENV="$RUNNER_TEMP/installed"
+          uv pip install --require-hashes -r "$RUNNER_TEMP/requirements.txt"
+          uv pip install --no-deps "$RUNNER_TEMP"/dist/*.whl
+      - name: Run it outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          installed/bin/foundry --help
+          installed/bin/proxy --help
+          installed/bin/python - <<'PYTHON'
+          from pathlib import Path
+          from foundry_local_proxy import paths
+
+          for path in (paths.BICEP, paths.MODELS, paths.POLICY):
+              assert path.is_file(), f"missing from the wheel: {path.name}"
+          assert paths.IMPORT_ROOT.name == "site-packages", paths.IMPORT_ROOT
+          assert not paths.STATE_ROOT.is_relative_to(paths.IMPORT_ROOT), paths.STATE_ROOT
+          for command in ("test", "lint", "typecheck"):
+              assert not Path("installed/bin", command).exists(), command
+          PYTHON
