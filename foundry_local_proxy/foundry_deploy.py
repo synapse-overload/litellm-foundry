@@ -16,7 +16,7 @@ if TYPE_CHECKING or __package__:
     )
     from .foundry_azure import FoundryError
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     import foundry_account
     import foundry_azure
     from foundry_azure import FoundryError

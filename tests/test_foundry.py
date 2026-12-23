@@ -10,7 +10,7 @@ from typing import Any, override
 import unittest
 from unittest import mock
 
-from scripts import (
+from foundry_local_proxy import (
     foundry,
     foundry_account,
     foundry_capacity,
@@ -19,7 +19,7 @@ from scripts import (
     foundry_quotas,
     private_files,
 )
-from scripts import (
+from foundry_local_proxy import (
     foundry_azure as transport,
 )
 

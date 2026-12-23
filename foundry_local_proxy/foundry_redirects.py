@@ -76,7 +76,7 @@ def _check_signature(method: Callable[..., object]) -> None:
         raise RuntimeError(
             "httpx changed BaseClient._redirect_headers"
             f" (parameters {names}, expected {_PARAMETERS}); the redirect"
-            " credential guard in scripts/foundry_redirects.py needs review."
+            " credential guard in foundry_redirects.py needs review."
         )
 
 
@@ -117,7 +117,7 @@ def verify() -> None:
         if not getattr(method, _MARKER, False):
             raise RuntimeError(
                 f"httpx {cls.__name__}._redirect_headers is missing, replaced or"
-                " not guarded; scripts/foundry_redirects.py needs review."
+                " not guarded; foundry_redirects.py needs review."
             )
 
     for cls in (httpx.Client, httpx.AsyncClient):
@@ -132,7 +132,7 @@ def install() -> None:
     if current is None:
         raise RuntimeError(
             "httpx BaseClient has no _redirect_headers; the redirect"
-            " credential guard in scripts/foundry_redirects.py needs review."
+            " credential guard in foundry_redirects.py needs review."
         )
     if not getattr(current, _MARKER, False):
         _check_signature(current)

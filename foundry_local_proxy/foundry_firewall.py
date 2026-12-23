@@ -25,7 +25,7 @@ if TYPE_CHECKING or __package__:
     from . import foundry_azure as foundry
     from . import private_files
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     import foundry_azure as foundry
     import private_files
 

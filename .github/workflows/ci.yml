@@ -80,4 +80,4 @@ jobs:
       - name: Start the command line
         run: >-
           uv run --no-project --isolated --managed-python --python 3.13
-          python -m scripts.foundry --help
+          python -m foundry_local_proxy.foundry --help

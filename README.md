@@ -178,7 +178,7 @@ Copilot-only.
 ## How rate limiting works
 
 With `uv run proxy start` or `uv run proxy launch`, an
-[admission controller](scripts/foundry_admission.py) decides when each
+[admission controller](foundry_local_proxy/foundry_admission.py) decides when each
 Responses or Chat Completions request may be sent to Azure. Each deployment has
 its own budget, queue and counters, so one full queue never holds up another.
 [docs/admission-control.md](docs/admission-control.md) records the design, the
@@ -549,7 +549,7 @@ requires `--name` rather than implicitly reusing that account. `deploy` does
 not switch the local proxy. Without
 a target, `quotas` accepts `--subscription`; omit `--region` for discovery, or
 repeat `--region` or `--model` to filter. Azure commands other than
-`render-config` also run with plain Python 3.13+ (`python -m scripts.foundry`).
+`render-config` also run with plain Python 3.13+ (`python -m foundry_local_proxy.foundry`).
 
 ### Troubleshooting a failed deployment
 
@@ -614,7 +614,7 @@ is saved under `.local/foundry-deployments` and applied when the proxy restarts.
 
 ## Source control and local checks
 
-Commit the Bicep template, scripts, LiteLLM configuration, and `uv.lock`.
+Commit the Bicep template, Python package, LiteLLM configuration, and `uv.lock`.
 Credentials, virtual environments, session histories, quota exports, and
 generated ARM templates stay local.
 

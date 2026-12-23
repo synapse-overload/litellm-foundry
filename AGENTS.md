@@ -13,24 +13,24 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 
 | Path | Contents |
 | --- | --- |
-| `scripts/proxy.py` | `proxy` command: configure clients, run and check the proxy, launch Copilot |
-| `scripts/proxy_codex.py` | opt-in Codex profile and deployment catalog |
-| `scripts/foundry.py` | `foundry` command line: argument parsing and dispatch |
-| `scripts/foundry_account.py` | selected account and Azure identity, shared by the commands |
-| `scripts/foundry_{deploy,keys,quotas,sync}.py` | one command group each |
-| `scripts/foundry_firewall.py` | IP rule replacement and the deployment journal |
-| `scripts/foundry_azure.py` | the only place that runs Azure CLI |
-| `scripts/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |
-| `scripts/foundry_deployments.py`, `scripts/foundry_capacity.py` | deployment snapshot and capacity preflight |
-| `scripts/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
-| `scripts/foundry_redirects.py` | keeps Azure credentials from following a redirect to another origin (wraps httpx; fails at startup if httpx changed) |
-| `scripts/foundry_backoff.py` | LiteLLM integration of admission: dispatch, retries, callbacks |
-| `scripts/foundry_response.py` | typed decisions: retry actions, response outcomes and failure classes |
-| `scripts/foundry_outcomes.py` | bounded outcome and failure labels, the once-per-request observation; no LiteLLM imports |
-| `scripts/foundry_response.py` | typed decisions on dispatch failures: what may be resent (429, a proven pre-stream 503) and what never is |
-| `scripts/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |
-| `scripts/foundry_counting.py` | bounded worker threads that count large request bodies |
-| `scripts/foundry_budget.py`, `scripts/foundry_estimate.py`, `scripts/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
+| `foundry_local_proxy/proxy.py` | `proxy` command: configure clients, run and check the proxy, launch Copilot |
+| `foundry_local_proxy/proxy_codex.py` | opt-in Codex profile and deployment catalog |
+| `foundry_local_proxy/foundry.py` | `foundry` command line: argument parsing and dispatch |
+| `foundry_local_proxy/foundry_account.py` | selected account and Azure identity, shared by the commands |
+| `foundry_local_proxy/foundry_{deploy,keys,quotas,sync}.py` | one command group each |
+| `foundry_local_proxy/foundry_firewall.py` | IP rule replacement and the deployment journal |
+| `foundry_local_proxy/foundry_azure.py` | the only place that runs Azure CLI |
+| `foundry_local_proxy/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |
+| `foundry_local_proxy/foundry_deployments.py`, `foundry_local_proxy/foundry_capacity.py` | deployment snapshot and capacity preflight |
+| `foundry_local_proxy/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
+| `foundry_local_proxy/foundry_redirects.py` | keeps Azure credentials from following a redirect to another origin (wraps httpx; fails at startup if httpx changed) |
+| `foundry_local_proxy/foundry_backoff.py` | LiteLLM integration of admission: dispatch, retries, callbacks |
+| `foundry_local_proxy/foundry_response.py` | typed decisions: retry actions, response outcomes and failure classes |
+| `foundry_local_proxy/foundry_outcomes.py` | bounded outcome and failure labels, the once-per-request observation; no LiteLLM imports |
+| `foundry_local_proxy/foundry_response.py` | typed decisions on dispatch failures: what may be resent (429, a proven pre-stream 503) and what never is |
+| `foundry_local_proxy/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |
+| `foundry_local_proxy/foundry_counting.py` | bounded worker threads that count large request bodies |
+| `foundry_local_proxy/foundry_budget.py`, `foundry_local_proxy/foundry_estimate.py`, `foundry_local_proxy/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
 | `main.bicep`, `foundry-models.json` | infrastructure and the pinned models |
 | `docs/admission-control.md` | why admission control works the way it does |
 | `.agents/skills/` | skills shared by Copilot CLI, Codex and Claude Code; see its `README.md` |
@@ -69,12 +69,12 @@ The earliest commits predate this rule.
 - Prefer readable over compact: blank lines between steps, named intermediate
   values, small functions, and docstrings that say why.
 - The Azure commands must keep running on plain Python 3.13
-  (`python -m scripts.foundry`), although the project itself uses 3.15. Ruff and
+  (`python -m foundry_local_proxy.foundry`), although the project itself uses 3.15. Ruff and
   mypy target 3.13, and `tests/test_python_compatibility.py` checks the syntax.
 - Modules that can also run as plain files guard their imports with
   `if TYPE_CHECKING or __package__:`.
-- Tests never call Azure. Patch `scripts.foundry_azure.az`, and patch
-  `scripts.foundry_account.ROOT` to redirect files to a temporary directory.
+- Tests never call Azure. Patch `foundry_local_proxy.foundry_azure.az`, and patch
+  `foundry_local_proxy.foundry_account.ROOT` to redirect files to a temporary directory.
 - Never print or log keys, or the output of Azure CLI credential commands.
 
 ## Agent skills and prompts

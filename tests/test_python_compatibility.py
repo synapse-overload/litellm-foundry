@@ -4,13 +4,13 @@ import ast
 from pathlib import Path
 import unittest
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+PACKAGE = Path(__file__).resolve().parents[1] / "foundry_local_proxy"
 OLDEST_SUPPORTED_PYTHON = (3, 13)
 
 
 class PythonCompatibilityTests(unittest.TestCase):
-    def test_scripts_use_no_newer_syntax(self):
-        for path in sorted(SCRIPTS.glob("*.py")):
+    def test_modules_use_no_newer_syntax(self):
+        for path in sorted(PACKAGE.glob("*.py")):
             with self.subTest(module=path.name):
                 ast.parse(
                     path.read_text(encoding="utf-8"),

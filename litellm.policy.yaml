@@ -29,13 +29,13 @@
 
 router_settings:
   enable_pre_call_checks: true
-  # The admission controller in scripts/foundry_backoff.py is the only owner of
+  # The admission controller in foundry_local_proxy/foundry_backoff.py is the only owner of
   # retries and of TPM/RPM limits: it admits every send to Azure, so LiteLLM's
   # router must never resend by itself (before or after a stream is returned),
   # or the controller would count one send where Azure saw several. This model
   # list holds only the generated Responses and Chat routes. Three controls
   # agree, and tests check each alone:
-  #   - each generated route has num_retries: 0 (scripts/foundry_deployments.py);
+  #   - each generated route has num_retries: 0 (foundry_local_proxy/foundry_deployments.py);
   #   - the router default below, which routes without their own setting use;
   #   - retry_policy: a policy field also beats a client's positive request
   #     num_retries. The controller additionally removes a client's retry and
@@ -53,7 +53,7 @@ router_settings:
     DefaultRetries: 0
 
 litellm_settings:
-  callbacks: [scripts.foundry_backoff.handler]
+  callbacks: [foundry_local_proxy.foundry_backoff.handler]
   drop_params: false
   turn_off_message_logging: true
 

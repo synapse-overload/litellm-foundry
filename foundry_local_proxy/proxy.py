@@ -35,7 +35,7 @@ if TYPE_CHECKING or __package__:
         responses_endpoint,
     )
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     from foundry_deployments import effective_config
     from foundry_proxy_server import STATUS_PATH
     from private_files import _reject_links, atomic_write
@@ -405,7 +405,7 @@ def start(port: int, credentials: Path | None, existing_key: Path | None = None)
         command = [
             sys.executable,
             "-m",
-            "scripts.foundry_proxy_server",
+            "foundry_local_proxy.foundry_proxy_server",
             "--num_workers",
             "1",
             "--config",
@@ -609,7 +609,7 @@ def _spawn_proxy(
     config_path: Path, port: int, environment: dict[str, str]
 ) -> subprocess.Popen[bytes]:
     """Start a silent LiteLLM process in its own process group."""
-    command = [sys.executable, "-m", "scripts.foundry_proxy_server"]
+    command = [sys.executable, "-m", "foundry_local_proxy.foundry_proxy_server"]
     new_group = 0
 
     if sys.platform == "win32":
@@ -618,7 +618,7 @@ def _spawn_proxy(
         # files (e.g. pywin32).
         bootstrap = (
             "import site, sys; site.addsitedir(sys.argv.pop(1)); "
-            "from scripts.foundry_proxy_server import main; main()"
+            "from foundry_local_proxy.foundry_proxy_server import main; main()"
         )
         command = [
             sys._base_executable,  # type: ignore[attr-defined]

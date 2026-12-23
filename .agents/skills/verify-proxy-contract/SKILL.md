@@ -5,7 +5,7 @@ description: Verify the local proxy's assumptions about the pinned LiteLLM Azure
 
 # Verify the proxy contract
 
-Start with the assumption the change touches, in `scripts/foundry_backoff.py`
+Start with the assumption the change touches, in `foundry_local_proxy/foundry_backoff.py`
 or `docs/admission-control.md`, and state it as an observable outcome, such as
 "a converted Chat stream's rate-limit headers reach the budget before its first
 byte" or "a stream that ends without usage keeps its reservation". Then choose

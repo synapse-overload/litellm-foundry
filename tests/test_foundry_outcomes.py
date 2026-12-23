@@ -15,9 +15,9 @@ with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     )
     from litellm.types.router import RouterRateLimitError
 
-    from scripts import foundry_response as response
+    from foundry_local_proxy import foundry_response as response
 
-from scripts.foundry_outcomes import (
+from foundry_local_proxy.foundry_outcomes import (
     FailureClass,
     Observation,
     Outcome,

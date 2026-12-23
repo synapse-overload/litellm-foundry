@@ -14,7 +14,12 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from scripts import foundry_deployments, foundry_proxy_server, proxy, proxy_codex
+from foundry_local_proxy import (
+    foundry_deployments,
+    foundry_proxy_server,
+    proxy,
+    proxy_codex,
+)
 
 
 def deployment(
@@ -645,7 +650,9 @@ class ProxyTests(unittest.TestCase):
 
         args, kwargs = run.call_args
 
-        self.assertEqual(args[0][1:3], ["-m", "scripts.foundry_proxy_server"])
+        self.assertEqual(
+            args[0][1:3], ["-m", "foundry_local_proxy.foundry_proxy_server"]
+        )
         self.assert_one_worker(args[0][3:])
         self.assertEqual(args[0][-4:], ["--host", "127.0.0.1", "--port", "4012"])
         self.assertNotIn("fake-upstream", args[0])

@@ -19,8 +19,8 @@ import httpx
 with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     import litellm
 
-    from scripts import foundry_backoff as backoff
-    from scripts.foundry_admission import AdmissionSettings
+    from foundry_local_proxy import foundry_backoff as backoff
+    from foundry_local_proxy.foundry_admission import AdmissionSettings
 
 from tests.fakes import FakeClock
 
@@ -229,7 +229,7 @@ class AdmissionSimulationTests(SimulationTestCase):
     def test_the_previous_wrapper_meets_429s(self):
         """A faithful model of the previous behaviour, for comparison.
 
-        The previous wrapper (``main:scripts/foundry_backoff.py``) kept one
+        The previous wrapper (``main:foundry_local_proxy/foundry_backoff.py``) kept one
         cooldown per deployment, shared by all its requests. LiteLLM's local
         limiter compared a counter keyed by the UTC minute with the TPM before
         each attempt, and charged it only after a response succeeded. A local

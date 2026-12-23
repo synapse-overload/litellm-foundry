@@ -12,13 +12,13 @@ import random
 from typing import override
 import unittest
 
-from scripts.foundry_admission import (
+from foundry_local_proxy.foundry_admission import (
     AdmissionController,
     AdmissionRejected,
     AdmissionSettings,
     Deployment,
 )
-from scripts.foundry_ratelimit import RateLimitHeaders
+from foundry_local_proxy.foundry_ratelimit import RateLimitHeaders
 from tests.fakes import FakeClock, settle
 from tests.test_foundry_admission import estimate
 

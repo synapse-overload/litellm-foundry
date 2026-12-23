@@ -38,8 +38,8 @@ from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.openai_error_payload import openai_error_type_for_status
 from litellm.types.router import RouterRateLimitError
 
-from scripts import telemetry
-from scripts.foundry_admission import (
+from foundry_local_proxy import telemetry
+from foundry_local_proxy.foundry_admission import (
     AdmissionController,
     AdmissionRejected,
     AdmissionSettings,
@@ -51,8 +51,8 @@ from scripts.foundry_admission import (
     event,
     flow_key,
 )
-from scripts.foundry_counting import COUNTING_WORKERS, CountingPool
-from scripts.foundry_estimate import (
+from foundry_local_proxy.foundry_counting import COUNTING_WORKERS, CountingPool
+from foundry_local_proxy.foundry_estimate import (
     BodyMeasure,
     BodyTooLarge,
     TokenCounter,
@@ -61,8 +61,8 @@ from scripts.foundry_estimate import (
     reasoning_tokens,
     usage_tokens,
 )
-from scripts.foundry_outcomes import Observation, Outcome, Seen, Verdict
-from scripts.foundry_ratelimit import (
+from foundry_local_proxy.foundry_outcomes import Observation, Outcome, Seen, Verdict
+from foundry_local_proxy.foundry_ratelimit import (
     RateLimitHeaders,
     ThrottleKind,
     backoff_delay_ms,
@@ -73,7 +73,7 @@ from scripts.foundry_ratelimit import (
     retry_delay_ms,
     retry_headers,
 )
-from scripts.foundry_response import (
+from foundry_local_proxy.foundry_response import (
     MAXIMUM_UNAVAILABLE_RETRIES,
     Context,
     Failure,

@@ -12,7 +12,7 @@ if TYPE_CHECKING or __package__:
     from .private_files import _reject_links, atomic_write
     from .upstream_credentials import responses_endpoint
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     from foundry_admission import deployment_overrides, settings_for
     from private_files import _reject_links, atomic_write
     from upstream_credentials import responses_endpoint

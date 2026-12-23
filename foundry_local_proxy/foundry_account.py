@@ -15,7 +15,7 @@ if TYPE_CHECKING or __package__:
     from .foundry_azure import FoundryError
     from .private_files import _reject_links
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     import foundry_azure
     from foundry_azure import FoundryError
     from private_files import _reject_links

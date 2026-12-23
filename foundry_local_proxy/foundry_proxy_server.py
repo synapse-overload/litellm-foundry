@@ -84,7 +84,7 @@ def install_status_route() -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    from scripts.foundry_backoff import admission_status
+    from foundry_local_proxy.foundry_backoff import admission_status
 
     app = proxy_server.app
     app.add_api_route(
@@ -108,8 +108,12 @@ def main() -> None:
     from litellm.proxy.proxy_cli import run_server
     from litellm.responses import streaming_iterator
 
-    from scripts import foundry_redirects
-    from scripts.foundry_backoff import handler, with_backoff, with_estimate_mark
+    from foundry_local_proxy import foundry_redirects
+    from foundry_local_proxy.foundry_backoff import (
+        handler,
+        with_backoff,
+        with_estimate_mark,
+    )
 
     try:
         check_single_worker(run_server, sys.argv[1:])
@@ -134,7 +138,7 @@ def main() -> None:
     streaming_iterator._estimate_usage_safely = with_estimate_mark(
         streaming_iterator._estimate_usage_safely
     )
-    from scripts import telemetry_writer
+    from foundry_local_proxy import telemetry_writer
 
     telemetry_writer.start()
     try:

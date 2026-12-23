@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, override
 if TYPE_CHECKING or __package__:
     from .foundry_azure import AzureError, ErrorEntry, FoundryError
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     from foundry_azure import AzureError, ErrorEntry, FoundryError
 
 

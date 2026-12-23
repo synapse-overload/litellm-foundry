@@ -4,8 +4,12 @@ import math
 from typing import Any, override
 import unittest
 
-from scripts import foundry_estimate as estimate_module
-from scripts.foundry_estimate import EstimatorSettings, TokenEstimator, measure_body
+from foundry_local_proxy import foundry_estimate as estimate_module
+from foundry_local_proxy.foundry_estimate import (
+    EstimatorSettings,
+    TokenEstimator,
+    measure_body,
+)
 
 SETTINGS = EstimatorSettings()
 

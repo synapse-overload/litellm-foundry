@@ -12,8 +12,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
-    from scripts import foundry_backoff as backoff
-    from scripts.foundry_admission import AdmissionSettings
+    from foundry_local_proxy import foundry_backoff as backoff
+    from foundry_local_proxy.foundry_admission import AdmissionSettings
 
 from tests.fakes import FakeClock, settle, until
 

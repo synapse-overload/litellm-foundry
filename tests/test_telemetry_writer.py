@@ -12,8 +12,8 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from scripts import telemetry_writer as writer
-from scripts.foundry_outcomes import FailureClass, Outcome
+from foundry_local_proxy import telemetry_writer as writer
+from foundry_local_proxy.foundry_outcomes import FailureClass, Outcome
 
 
 class TelemetryTests(unittest.TestCase):
