@@ -11,7 +11,8 @@ import subprocess
 import sys
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+# tools/foundry_dev_tools/<module>.py: the checkout is two directories up.
+ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 
 

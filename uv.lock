@@ -13,6 +13,12 @@ litellm-proxy = "2026-12-13T00:00:00Z"
 litellm-proxy-extras = "2026-12-13T00:00:00Z"
 meteorjson = "2026-12-13T00:00:00Z"
 
+[manifest]
+members = [
+    "foundry-dev-tools",
+    "foundry-local-proxy",
+]
+
 [[package]]
 name = "aiohappyeyeballs"
 version = "2.7.1"
@@ -631,6 +637,11 @@ wheels = [
 ]
 
 [[package]]
+name = "foundry-dev-tools"
+version = "0.0.0"
+source = { editable = "tools" }
+
+[[package]]
 name = "foundry-local-proxy"
 version = "0.1.1"
 source = { editable = "." }
@@ -643,6 +654,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "coverage" },
+    { name = "foundry-dev-tools" },
     { name = "mypy" },
     { name = "ruff" },
     { name = "types-pyyaml" },
@@ -658,6 +670,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "coverage", specifier = ">=7.10" },
+    { name = "foundry-dev-tools", editable = "tools" },
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "ruff", specifier = ">=0.17.6" },
     { name = "types-pyyaml", specifier = ">=6.0.12.20261206" },

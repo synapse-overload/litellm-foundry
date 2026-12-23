@@ -2,7 +2,7 @@ from typing import override
 import unittest
 from unittest import mock
 
-from scripts import dev_tools
+from foundry_dev_tools import dev_tools
 
 
 class DevToolsTests(unittest.TestCase):

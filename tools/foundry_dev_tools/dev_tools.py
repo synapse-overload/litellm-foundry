@@ -5,7 +5,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+# tools/foundry_dev_tools/<module>.py: the checkout is two directories up.
+ROOT = Path(__file__).resolve().parents[2]
 
 # The checkout is used on both Windows and Linux, and each has its own stubs.
 PLATFORMS = ("win32", "linux")

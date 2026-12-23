@@ -11,9 +11,6 @@ dependencies = [
 [project.scripts]
 proxy = "scripts.proxy:main"
 foundry = "scripts.foundry:main"
-test = "scripts.test_runner:main"
-lint = "scripts.dev_tools:lint"
-typecheck = "scripts.dev_tools:typecheck"
 
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15"]
@@ -26,10 +23,18 @@ module-root = ""
 [dependency-groups]
 dev = [
     "coverage>=7.10",
+    # uv run test, lint and typecheck; kept out of the published wheel.
+    "foundry-dev-tools",
     "mypy>=2.4.1",
     "ruff>=0.17.6",
     "types-pyyaml>=6.0.12.20261206",
 ]
+
+[tool.uv.workspace]
+members = ["tools"]
+
+[tool.uv.sources]
+foundry-dev-tools = { workspace = true }
 
 [tool.uv]
 exclude-newer = "7 days"
@@ -60,16 +65,16 @@ select = [
 
 [tool.ruff.lint.isort]
 force-sort-within-sections = true
-known-first-party = ["scripts"]
+known-first-party = ["foundry_dev_tools", "scripts"]
 
 [tool.ruff.format]
 line-ending = "lf"
 
 [tool.coverage.run]
 branch = true
-source = ["scripts"]
+source = ["scripts", "tools/foundry_dev_tools"]
 # The runner starts coverage, so it cannot measure itself.
-omit = ["scripts/test_runner.py"]
+omit = ["tools/foundry_dev_tools/test_runner.py"]
 # Follow child Python processes, such as the LiteLLM runtime probe.
 patch = ["subprocess"]
 
@@ -84,10 +89,11 @@ exclude_also = [
 ]
 
 [tool.mypy]
-files = ["scripts", "tests"]
-# Name modules from the project root, so that the "tests.*" override matches.
+files = ["scripts", "tests", "tools"]
+# Name modules from the project root, so that the "tests.*" override matches,
+# and the development tools from their workspace member's root.
 explicit_package_bases = true
-mypy_path = "."
+mypy_path = [".", "tools"]
 python_version = "3.13"
 strict = true
 # Beyond strict: report code that can never run, a name a branch may leave
