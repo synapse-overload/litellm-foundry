@@ -77,7 +77,7 @@ The earliest commits predate this rule.
 - Modules that can also run as plain files guard their imports with
   `if TYPE_CHECKING or __package__:`.
 - Tests never call Azure. Patch `foundry_local_proxy.foundry_azure.az`, and patch
-  `foundry_local_proxy.paths.STATE_ROOT` to redirect files to a temporary directory.
+  `foundry_local_proxy.paths.state_root` to redirect files to a temporary directory.
 - Never print or log keys, or the output of Azure CLI credential commands.
 
 ## Agent skills and prompts

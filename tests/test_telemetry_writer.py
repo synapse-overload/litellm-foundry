@@ -24,7 +24,7 @@ class TelemetryTests(unittest.TestCase):
         self.root.mkdir(mode=0o700)
         self.addCleanup(shutil.rmtree, self.root)
         self.directory = self.root / ".local" / "telemetry"
-        self.enterContext(patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(patch.object(paths, "state_root", return_value=self.root))
         self.enterContext(patch.dict(os.environ, FOUNDRY_TELEMETRY="1"))
         self.addCleanup(writer.stop)
 

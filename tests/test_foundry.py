@@ -138,7 +138,9 @@ class FoundryTests(unittest.TestCase):
             tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="tmp-foundry-")
         )
         self.root = Path(directory)
-        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(
+            mock.patch.object(paths, "state_root", return_value=self.root)
+        )
         self.path = foundry_account.credentials_path()
         self.path.parent.mkdir()
 
@@ -1069,7 +1071,9 @@ class DiagnosticsTests(unittest.TestCase):
         directory = self.enterContext(
             tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="tmp-foundry-")
         )
-        self.enterContext(mock.patch.object(paths, "STATE_ROOT", Path(directory)))
+        self.enterContext(
+            mock.patch.object(paths, "state_root", return_value=Path(directory))
+        )
         foundry_account.credentials_path().parent.mkdir()
 
         failure = azure_failure(stderr)

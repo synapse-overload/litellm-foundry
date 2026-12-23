@@ -77,6 +77,44 @@ def mixed_deployments():
     ]
 
 
+class ConfiguredLocationTests(unittest.TestCase):
+    def test_start_uses_the_given_directories_and_passes_them_on(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ))
+        for name in (proxy.BASE_VAR, proxy.KEY_VAR):
+            os.environ.pop(name, None)
+
+        state, runtime = root / "state", root / "runtime"
+        endpoint = "https://test.example/openai/v1"
+        credentials = state / ".secrets" / "foundry.json"
+        credentials.parent.mkdir(parents=True)
+        credentials.write_text(
+            json.dumps({"endpoint": endpoint, "api_key": "test"}), encoding="utf-8"
+        )
+        foundry_deployments.save_snapshot(
+            state,
+            endpoint,
+            "account",
+            foundry_deployments.normalize_deployments([deployment("astra")]),
+        )
+
+        def serve(command, *, env, **_):
+            config = Path(command[command.index("--config") + 1])
+            self.assertTrue(config.is_file())
+            self.assertEqual(config.parent.parent, runtime)
+            self.assertEqual(env[paths.STATE_VARIABLE], str(state))
+            self.assertEqual(env[paths.RUNTIME_VARIABLE], str(runtime))
+            return Mock(returncode=0)
+
+        arguments = ["--state-dir", str(state), "--runtime-dir", str(runtime)]
+        with patch.object(proxy.subprocess, "run", side_effect=serve) as run:
+            self.assertEqual(proxy.main(["start", *arguments]), 0)
+
+        run.assert_called_once()
+        self.assertTrue((state / ".secrets" / "proxy.key").is_file())
+        self.assertEqual(list(runtime.iterdir()), [])
+
+
 class ProxyTests(unittest.TestCase):
     @override
     def setUp(self):
@@ -84,9 +122,13 @@ class ProxyTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
         self.key = self.directory / "space & O'Brien %x%!" / "proxy.key"
-        self.enterContext(patch.object(proxy, "PROXY_KEY", self.key))
-        self.enterContext(patch.object(proxy, "SECRETS", self.directory))
-        self.enterContext(patch.object(paths, "STATE_ROOT", self.directory))
+        self.enterContext(
+            patch.object(proxy, "default_key_path", return_value=self.key)
+        )
+        self.enterContext(patch.object(paths, "secrets", return_value=self.directory))
+        self.enterContext(
+            patch.object(paths, "state_root", return_value=self.directory)
+        )
         self.enterContext(contextlib.redirect_stdout(StringIO()))
         self.stderr = self.enterContext(contextlib.redirect_stderr(StringIO()))
         self.enterContext(patch.dict(os.environ, clear=False))

@@ -31,11 +31,11 @@ def sync_deployments(
         foundry_account.resolve_target(args), require_key_auth=False
     )
     endpoint = responses_endpoint(endpoint)
-    path = foundry_deployments.snapshot_path(paths.STATE_ROOT, endpoint)
+    path = foundry_deployments.snapshot_path(paths.state_root(), endpoint)
 
     with exclusive_lock(path.with_suffix(".lock")):
         try:
-            previous = foundry_deployments.load_snapshot(paths.STATE_ROOT, endpoint)
+            previous = foundry_deployments.load_snapshot(paths.state_root(), endpoint)
         except ValueError:
             # A successful sync replaces an older or malformed snapshot.
             previous = None
@@ -47,7 +47,7 @@ def sync_deployments(
             raise FoundryError(str(error)) from None
 
         foundry_deployments.save_snapshot(
-            paths.STATE_ROOT, endpoint, target, deployments
+            paths.state_root(), endpoint, target, deployments
         )
 
     report(
@@ -113,7 +113,7 @@ def render_config(args: argparse.Namespace) -> None:
     endpoint = sync_deployments(args, report=report)
     try:
         config, notes = foundry_deployments.effective_config(
-            paths.POLICY, paths.STATE_ROOT, endpoint
+            paths.POLICY, paths.state_root(), endpoint
         )
     except ValueError as error:
         raise FoundryError(str(error)) from None

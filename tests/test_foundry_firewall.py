@@ -506,7 +506,7 @@ class FirewallTests(unittest.TestCase):
             raise foundry.FoundryError("simulated model deployment failure")
 
         with (
-            mock.patch.object(paths, "STATE_ROOT", self.root),
+            mock.patch.object(paths, "state_root", return_value=self.root),
             mock.patch.object(transport, "az", side_effect=deploy),
             redirect_stdout(StringIO()),
         ):
@@ -590,7 +590,7 @@ class FirewallTests(unittest.TestCase):
         )
 
         with (
-            mock.patch.object(paths, "STATE_ROOT", self.root),
+            mock.patch.object(paths, "state_root", return_value=self.root),
             mock.patch.object(transport, "az", side_effect=deploy),
             redirect_stdout(StringIO()),
         ):
@@ -678,7 +678,7 @@ class FirewallTests(unittest.TestCase):
         }
 
         with (
-            mock.patch.object(paths, "STATE_ROOT", self.root),
+            mock.patch.object(paths, "state_root", return_value=self.root),
             redirect_stdout(StringIO()),
         ):
             path = foundry_account.credentials_path()

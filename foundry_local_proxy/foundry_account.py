@@ -61,7 +61,7 @@ def group_value(value: object) -> str:
 
 
 def credentials_path() -> Path:
-    return paths.STATE_ROOT / ".secrets" / "foundry.json"
+    return paths.secrets() / "foundry.json"
 
 
 def read_json_credentials() -> dict[str, Any] | None:

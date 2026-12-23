@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING or __package__:
+    from . import paths
     from .foundry_budget import Charge, DeploymentBudget
-    from .telemetry_report import DEFAULT_DIRECTORY, Event, _load, _number, _percentiles
+    from .telemetry_report import Event, _load, _number, _percentiles
 else:
     from foundry_budget import Charge, DeploymentBudget
-    from telemetry_report import DEFAULT_DIRECTORY, Event, _load, _number, _percentiles
+    import paths
+    from telemetry_report import Event, _load, _number, _percentiles
 
 
 class Request(NamedTuple):
@@ -124,7 +126,7 @@ def simulate(
 def replay(args: argparse.Namespace) -> int:
     if not 0 <= args.margin <= 1 or not 0 <= args.output_scale <= 10:
         raise ValueError("Use margin 0-1 and output scale 0-10")
-    events, skipped = _load(args.directory, -math.inf)
+    events, skipped = _load(args.directory or paths.telemetry(), -math.inf)
     groups: dict[tuple[str, str, int, int | None], list[Event]] = defaultdict(list)
     for e in events:
         if (
@@ -166,7 +168,7 @@ def replay(args: argparse.Namespace) -> int:
 def register(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = commands.add_parser("replay", help="compare token reservations offline")
     parser.set_defaults(func=replay)
-    parser.add_argument("--directory", type=Path, default=DEFAULT_DIRECTORY)
+    parser.add_argument("--directory", type=Path)
     parser.add_argument("--run")
     parser.add_argument("--deployment")
     parser.add_argument(

@@ -1,14 +1,18 @@
 """Bundled files, and the directory that keys and other state are kept in."""
 
+import argparse
+import contextlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import stat
+from tempfile import TemporaryDirectory, gettempdir
 from typing import override
 import unittest
 from unittest.mock import patch
 
-from foundry_local_proxy import paths
+from foundry_local_proxy import foundry, paths, proxy
 
 
 class BundledFileTests(unittest.TestCase):
@@ -103,3 +107,106 @@ class StateRootTests(unittest.TestCase):
         self.assertEqual(
             self.state(XDG_STATE_HOME=str(link)), real / "foundry-local-proxy"
         )
+
+
+class SettingsTests(unittest.TestCase):
+    """The flags win over the variables, and the variables over the defaults."""
+
+    @override
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop(paths.STATE_VARIABLE, None)
+        os.environ.pop(paths.RUNTIME_VARIABLE, None)
+
+    def test_state_variable_replaces_the_default(self):
+        default = paths.state_root()
+        os.environ[paths.STATE_VARIABLE] = str(self.root)
+
+        self.assertNotEqual(default, self.root)
+        self.assertEqual(paths.state_root(), self.root)
+        self.assertEqual(paths.secrets(), self.root / ".secrets")
+        self.assertEqual(paths.telemetry(), self.root / ".local" / "telemetry")
+
+    def test_state_variable_needs_no_home_directory(self):
+        # A container may run as a user ID that has no home at all.
+        os.environ[paths.STATE_VARIABLE] = str(self.root)
+
+        with patch.object(Path, "home", side_effect=RuntimeError("no home")):
+            self.assertEqual(paths.state_root(self.root), self.root)
+
+    def test_empty_variable_counts_as_unset(self):
+        default = paths.state_root()
+        os.environ[paths.STATE_VARIABLE] = ""
+
+        self.assertEqual(paths.state_root(), default)
+
+    @unittest.skipIf(os.name == "nt", "creating links needs a privilege on Windows")
+    def test_configured_link_is_resolved(self):
+        real = self.root / "real"
+        real.mkdir()
+        link = self.root / "link"
+        link.symlink_to(real, target_is_directory=True)
+        os.environ[paths.STATE_VARIABLE] = str(link)
+
+        self.assertEqual(paths.state_root(), real)
+
+    def test_flags_override_the_variables_for_child_processes_too(self):
+        os.environ[paths.STATE_VARIABLE] = str(self.root / "variable")
+        chosen = self.root / "flag"
+
+        paths.apply_arguments(argparse.Namespace(state_dir=chosen))
+
+        self.assertEqual(paths.state_root(), chosen)
+        self.assertEqual(os.environ[paths.STATE_VARIABLE], str(chosen))
+
+    def test_every_command_accepts_a_state_directory(self):
+        for parser in (foundry.parser(), proxy._parser()):
+            for action in parser._actions:
+                if not isinstance(action, argparse._SubParsersAction):
+                    continue
+                for name, command in action.choices.items():
+                    with self.subTest(program=parser.prog, command=name):
+                        flags = command._option_string_actions
+                        self.assertIn("--state-dir", flags)
+
+    def test_unusable_directories_are_usage_errors(self):
+        for program, command in ((foundry.main, "target"), (proxy.main, "check")):
+            for variable in (paths.STATE_VARIABLE, paths.RUNTIME_VARIABLE):
+                with (
+                    self.subTest(command=command, variable=variable),
+                    patch.dict(os.environ, {variable: "relative"}),
+                ):
+                    message = self.usage_error(program, [command])
+                    self.assertIn(f"{variable} must be an absolute path", message)
+
+            with self.subTest(command=command, flag="empty"):
+                message = self.usage_error(program, [command, "--state-dir", ""])
+                self.assertIn("must not be empty", message)
+
+    def usage_error(self, program, argv):
+        with (
+            contextlib.redirect_stderr(StringIO()) as output,
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            program(argv)
+
+        self.assertEqual(stopped.exception.code, 2)
+        return output.getvalue()
+
+    def test_runtime_directory_is_private_and_removed(self):
+        parent = self.root / "run" / "proxy"
+        os.environ[paths.RUNTIME_VARIABLE] = str(parent)
+
+        with paths.runtime_directory("test-") as name:
+            directory = Path(name)
+            self.assertEqual(directory.parent, parent)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+
+        self.assertFalse(directory.exists())
+        self.assertTrue(parent.is_dir())
+
+    def test_runtime_files_default_to_the_system_temporary_directory(self):
+        with paths.runtime_directory("test-") as name:
+            self.assertEqual(Path(name).parent, Path(gettempdir()))

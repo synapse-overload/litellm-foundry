@@ -3,7 +3,6 @@
 import argparse
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or __package__:
@@ -51,7 +50,7 @@ def deploy(args: argparse.Namespace) -> None:
     public_ip = foundry_azure.egress_ip(args.public_ip)
 
     journal = foundry_firewall.deployment(
-        paths.STATE_ROOT,
+        paths.state_root(),
         target.subscription,
         target.resource_group,
         target.name,
@@ -59,7 +58,7 @@ def deploy(args: argparse.Namespace) -> None:
     )
     with (
         journal as begin_deployment,
-        TemporaryDirectory(prefix="foundry-deploy-") as directory,
+        paths.runtime_directory("foundry-deploy-") as directory,
     ):
         group_exists, account_exists = deployment_target_exists(target)
 

@@ -32,7 +32,7 @@ def firewall(args: argparse.Namespace) -> None:
     """Point the managed firewall rule at a new public IP."""
     target = foundry_account.resolve_target(args)
     ip = foundry_firewall.update(
-        paths.STATE_ROOT,
+        paths.state_root(),
         target.subscription,
         target.resource_group,
         target.name,
@@ -100,6 +100,10 @@ def parser() -> argparse.ArgumentParser:
         render,
     ):
         add_target_arguments(command)
+
+    for command in commands.choices.values():
+        paths.add_state_argument(command)
+    paths.add_runtime_argument(deployment)
 
     _add_deploy_arguments(deployment)
     _add_key_arguments(credentials_parser, rotation)
@@ -190,7 +194,13 @@ def _add_quota_arguments(quota_parser: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    command_line = parser()
+    args = command_line.parse_args(argv)
+
+    try:
+        paths.apply_arguments(args)
+    except ValueError as error:
+        command_line.error(str(error))
 
     try:
         args.handler(args)

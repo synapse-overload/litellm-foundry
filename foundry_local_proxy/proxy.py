@@ -45,9 +45,6 @@ else:
     from upstream_credentials import BASE_VAR, KEY_VAR, legacy_pair, responses_endpoint
 
 
-SECRETS = paths.STATE_ROOT / ".secrets"
-PROXY_KEY = SECRETS / "proxy.key"
-
 HOST = "127.0.0.1"
 PROVIDER = "litellm"
 STARTUP_TIMEOUT_SECONDS = 60
@@ -93,6 +90,11 @@ MODEL_CAPABILITIES = {
 # --- Credentials and keys -----------------------------------------------------
 
 
+def default_key_path() -> Path:
+    """Return the client key file that ``start`` creates and reuses."""
+    return paths.secrets() / "proxy.key"
+
+
 def azure_credentials(path: Path | None = None) -> tuple[str, str]:
     """Return the upstream (endpoint, key).
 
@@ -115,7 +117,7 @@ def azure_credentials(path: Path | None = None) -> tuple[str, str]:
 
 def _find_credentials_file() -> Path:
     for name in CREDENTIAL_FILES:
-        candidate = SECRETS / name
+        candidate = paths.secrets() / name
         if candidate.is_file():
             return candidate
 
@@ -185,7 +187,7 @@ def models_for(config: dict[str, Any]) -> dict[str, str]:
 def catalog(credentials: Path | None = None) -> dict[str, str]:
     """Return the routes the proxy would serve for these credentials."""
     endpoint, _ = azure_credentials(credentials)
-    config, _ = effective_config(paths.POLICY, paths.STATE_ROOT, endpoint)
+    config, _ = effective_config(paths.POLICY, paths.state_root(), endpoint)
     return models_for(config)
 
 
@@ -227,7 +229,7 @@ def _configured_key_path(existing_key: Path | None) -> Path:
     path must be absolute.
     """
     if existing_key is None:
-        return PROXY_KEY
+        return default_key_path()
 
     path = existing_key.expanduser().absolute()
     proxy_key(path)
@@ -368,7 +370,7 @@ def prepare_proxy(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Return the LiteLLM configuration and the environment to run it with."""
     endpoint, upstream_key = azure_credentials(credentials)
-    config, notes = effective_config(paths.POLICY, paths.STATE_ROOT, endpoint)
+    config, notes = effective_config(paths.POLICY, paths.state_root(), endpoint)
 
     for note in notes:
         print(f"Warning: {note}", file=sys.stderr)
@@ -397,10 +399,10 @@ def start(port: int, credentials: Path | None, existing_key: Path | None = None)
     if existing_key:
         master_key = proxy_key(existing_key)
     else:
-        master_key = proxy_key(PROXY_KEY, create=True)
+        master_key = proxy_key(default_key_path(), create=True)
     _set_proxy_runtime(environment, master_key)
 
-    with TemporaryDirectory(prefix="foundry-proxy-") as directory:
+    with paths.runtime_directory("foundry-proxy-") as directory:
         path = write_config(directory, config)
         command = [
             sys.executable,
@@ -473,14 +475,14 @@ def check(
     port: int, existing_key: Path | None = None, credentials: Path | None = None
 ) -> None:
     expected = catalog(credentials).keys()
-    token = proxy_key(existing_key or PROXY_KEY)
+    token = proxy_key(existing_key or default_key_path())
     check_models(port, token, expected)
     print(f"Local proxy is ready: {', '.join(sorted(expected))}")
 
 
 def status(port: int, existing_key: Path | None = None) -> None:
     """Print the running proxy's per-deployment admission state as JSON."""
-    token = proxy_key(existing_key or PROXY_KEY)
+    token = proxy_key(existing_key or default_key_path())
     document = _get_json(port, token, STATUS_PATH, timeout=10)
     print(json.dumps(document, indent=2))
 
@@ -734,8 +736,7 @@ def _parser() -> argparse.ArgumentParser:
     managed.add_argument(
         "--home",
         type=Path,
-        default=paths.STATE_ROOT / ".copilot-local",
-        help="Copilot state directory (default: %(default)s)",
+        help="Copilot state directory (default: .copilot-local in the state directory)",
     )
     managed.add_argument(
         "--port",
@@ -759,6 +760,9 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--port", type=int, default=4000, help="loopback port (default: 4000)"
         )
+    for command in commands.choices.values():
+        paths.add_state_argument(command)
+    paths.add_runtime_argument(serve)
 
     return parser
 
@@ -775,6 +779,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv or ["start"])
 
+    try:
+        paths.apply_arguments(args)
+    except ValueError as error:
+        parser.error(str(error))
+
     lowest_port = 0 if args.command == "launch" else 1
     if hasattr(args, "port") and not lowest_port <= args.port <= 65535:
         parser.error("port must be between 1 and 65535 (0 selects a port for launch)")
@@ -785,7 +794,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "start":
             return start(args.port, args.credentials, args.existing_proxy_key)
         if args.command == "launch":
-            return launch(args.home, args.port, args.credentials, copilot_args)
+            home = args.home or paths.state_root() / ".copilot-local"
+            return launch(home, args.port, args.credentials, copilot_args)
 
         if args.command == "configure":
             configure(
