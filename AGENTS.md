@@ -31,7 +31,9 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |
 | `foundry_local_proxy/foundry_counting.py` | bounded worker threads that count large request bodies |
 | `foundry_local_proxy/foundry_budget.py`, `foundry_local_proxy/foundry_estimate.py`, `foundry_local_proxy/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
-| `main.bicep`, `foundry-models.json` | infrastructure and the pinned models |
+| `foundry_local_proxy/paths.py` | where the bundled files are and where state is kept; no other module builds these paths |
+| `foundry_local_proxy/data/` | files shipped in the wheel: `main.bicep` and the pinned `foundry-models.json`, and the LiteLLM policy |
+| `tools/` | `test`, `lint` and `typecheck`; a uv workspace member that is never published |
 | `docs/admission-control.md` | why admission control works the way it does |
 | `.agents/skills/` | skills shared by Copilot CLI, Codex and Claude Code; see its `README.md` |
 | `.agents/vendor/` | the vendored Microsoft Foundry skill, which no agent loads on its own |
@@ -74,7 +76,7 @@ The earliest commits predate this rule.
 - Modules that can also run as plain files guard their imports with
   `if TYPE_CHECKING or __package__:`.
 - Tests never call Azure. Patch `foundry_local_proxy.foundry_azure.az`, and patch
-  `foundry_local_proxy.foundry_account.ROOT` to redirect files to a temporary directory.
+  `foundry_local_proxy.paths.STATE_ROOT` to redirect files to a temporary directory.
 - Never print or log keys, or the output of Azure CLI credential commands.
 
 ## Agent skills and prompts

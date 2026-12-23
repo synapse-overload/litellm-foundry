@@ -3,11 +3,11 @@
 from collections.abc import Callable
 import json
 from math import floor, isfinite
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING or __package__:
+    from . import paths
     from .foundry_azure import AzureError, FoundryError
     from .foundry_diagnostics import (
         Finding,
@@ -28,6 +28,7 @@ else:
         findings,
         recovery_steps,
     )
+    import paths
 
 
 SKU = "GlobalStandard"
@@ -37,14 +38,12 @@ FORMAT = "OpenAI"
 AzureCli = Callable[..., Any]
 
 
-def maximum_capacities(
-    az: AzureCli, root: Path, subscription: str, region: str
-) -> dict[str, int]:
+def maximum_capacities(az: AzureCli, subscription: str, region: str) -> dict[str, int]:
     """Return the largest capacity each model in foundry-models.json can use.
 
     Every model is checked before failing, so the error lists all problems.
     """
-    models = json.loads((root / "foundry-models.json").read_text(encoding="utf-8"))
+    models = json.loads(paths.MODELS.read_text(encoding="utf-8"))
 
     location = ["--location", region]
     catalog = entries(

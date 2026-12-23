@@ -31,13 +31,13 @@ unique account name. The equivalent account-only deployment using Azure CLI dire
 
 ```sh
 az group create --subscription SUB --name RG --location francecentral
-az bicep build --file main.bicep --stdout
-az deployment group create --subscription SUB --resource-group RG --mode Incremental --template-file main.bicep --parameters foundryName=ACCOUNT allowedPublicIp=IP location=francecentral
+az bicep build --file foundry_local_proxy/data/main.bicep --stdout
+az deployment group create --subscription SUB --resource-group RG --mode Incremental --template-file foundry_local_proxy/data/main.bicep --parameters foundryName=ACCOUNT allowedPublicIp=IP location=francecentral
 ```
 
 To include models on that run, add `--max-quota` to `uv run foundry deploy`. It
 checks the exact four pinned `GlobalStandard` model versions in
-[`foundry-models.json`](foundry-models.json), unallocated subscription quota,
+[`foundry-models.json`](foundry_local_proxy/data/foundry-models.json), unallocated subscription quota,
 regional capacity, and SKU constraints before any Azure writes. If any model
 cannot be deployed or an alias already exists, it stops rather than skipping or
 resizing it. Azure can still reject a deployment if availability changes after
@@ -365,7 +365,7 @@ Low usage with an empty queue is not a missed opportunity. See the
 before changing policy.
 
 **Settings.** The optional `foundry_admission` section in
-[`litellm.policy.yaml`](litellm.policy.yaml) changes the wait limit, the retries
+[`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml) changes the wait limit, the retries
 after a 429 or 503 (`max_retries`, 0 to 100, default 5), queue size, output reservation
 policy (`observed`, `maximum` or `none`), safety margin, short RPM windows, and
 per-deployment context limits. The proxy validates it at
@@ -456,7 +456,7 @@ label is derived and what the evidence was.
   command that reads only the local key, not the Azure key. Keep the checkout
   somewhere only trusted users can write. If you move it, remove the old
   `litellm` provider entries and rerun `configure` so the key path is correct.
-- [`litellm.policy.yaml`](litellm.policy.yaml) contains router, retry and
+- [`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml) contains router, retry and
   admission settings and optional local caps, not a model list. The proxy
   generates its own LiteLLM configuration from the [Azure deployment
   snapshot](#sync-deployments-from-azure). Use the same `--credentials FILE` on
@@ -533,7 +533,7 @@ IP discovery. If an update is interrupted, repeat it with the same new IP.
 Allow-list ownership is stored per account under `.local/foundry-firewall`;
 avoid simultaneous firewall edits from other tools or checkouts.
 
-**Deployment is different from a firewall update.** [`main.bicep`](main.bicep)
+**Deployment is different from a firewall update.** [`main.bicep`](foundry_local_proxy/data/main.bicep)
 replaces the account's allow-list with the supplied egress IP and enables public
 network access and key authentication. Redeploying an existing account requires
 both `--name ACCOUNT` and `--allow-existing-account`. `deploy` journals the ARM
@@ -563,7 +563,7 @@ CODE (reason).` Any other failure prints the same message as before.
 | Reason | Codes | What to do |
 | --- | --- | --- |
 | Quota exhausted | `InsufficientQuota`, `QuotaExceeded` | Free quota by lowering other deployments, or request an increase in the Azure AI Foundry portal under **Management center > Quota** for the subscription and region. `uv run foundry quotas --deployment-type GlobalStandard` shows what is unallocated. |
-| Model or capacity not available here | `SkuNotAvailable`, `DeploymentModelNotSupported`; preflight: version not listed, or no regional capacity | Deploy in another region with `--location`, or choose another model or version in [`foundry-models.json`](foundry-models.json). |
+| Model or capacity not available here | `SkuNotAvailable`, `DeploymentModelNotSupported`; preflight: version not listed, or no regional capacity | Deploy in another region with `--location`, or choose another model or version in [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json). |
 | Capacity not allowed | `InvalidResourceProperties` when its message names a capacity; preflight: no valid size fits | Use a capacity within the model's minimum, maximum and step. `--max-quota` picks the largest valid one; with `--capacity N`, N must satisfy those limits. |
 | Azure data missing or inconsistent | preflight only | Check that Azure CLI is signed in with access to the subscription and that the region name is right, then rerun. |
 
@@ -601,7 +601,7 @@ is saved under `.local/foundry-deployments` and applied when the proxy restarts.
   capacity, subscription quota, or the other metric. These values are not live
   remaining capacity and do not prevent all 429s.
 - To deliberately cap traffic below Azure's allocation, set
-  `foundry_sync.local_caps` in [`litellm.policy.yaml`](litellm.policy.yaml),
+  `foundry_sync.local_caps` in [`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml),
   keyed by Azure deployment name with `tpm` and/or `rpm`. A local cap never
   raises an Azure-reported limit and works even if Azure omits that limit.
 - Each unpaused Azure OpenAI deployment that has succeeded and advertises
@@ -611,6 +611,18 @@ is saved under `.local/foundry-deployments` and applied when the proxy restarts.
   fails. After syncing, restart the proxy and rerun `proxy configure` to add
   newly discovered routes to Copilot CLI or `proxy configure --client codex`
   to refresh the Foundry profile.
+
+## Where files are kept
+
+In a checkout, keys are in `.secrets`, and snapshots, firewall journals and
+telemetry are in `.local`. A copy installed from the wheel never writes next to
+its code, which an upgrade replaces. It keeps the same two directories under:
+
+- Linux and macOS: `$XDG_STATE_HOME/foundry-local-proxy`, by default
+  `~/.local/state/foundry-local-proxy`.
+- Windows: `%LOCALAPPDATA%\foundry-local-proxy`.
+
+Nothing is moved from one place to the other.
 
 ## Source control and local checks
 

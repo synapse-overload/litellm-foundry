@@ -13,6 +13,7 @@ if TYPE_CHECKING or __package__:
         foundry_keys,
         foundry_quotas,
         foundry_sync,
+        paths,
     )
     from .foundry_azure import FoundryError
 else:
@@ -24,13 +25,14 @@ else:
     import foundry_keys
     import foundry_quotas
     import foundry_sync
+    import paths
 
 
 def firewall(args: argparse.Namespace) -> None:
     """Point the managed firewall rule at a new public IP."""
     target = foundry_account.resolve_target(args)
     ip = foundry_firewall.update(
-        foundry_account.ROOT,
+        paths.STATE_ROOT,
         target.subscription,
         target.resource_group,
         target.name,
@@ -59,7 +61,7 @@ def parser() -> argparse.ArgumentParser:
         "deploy", help="create a resource group and deploy main.bicep"
     )
     selection = commands.add_parser(
-        "target", help="show or select the checkout's Foundry account"
+        "target", help="show or select the Foundry account to use"
     )
     credentials_parser = commands.add_parser(
         "credentials", help="refresh local credentials without rotation"

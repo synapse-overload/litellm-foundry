@@ -17,6 +17,7 @@ from foundry_local_proxy import (
     foundry_deployments,
     foundry_keys,
     foundry_quotas,
+    paths,
     private_files,
 )
 from foundry_local_proxy import (
@@ -137,7 +138,7 @@ class FoundryTests(unittest.TestCase):
             tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="tmp-foundry-")
         )
         self.root = Path(directory)
-        self.enterContext(mock.patch.object(foundry_account, "ROOT", self.root))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         self.path = foundry_account.credentials_path()
         self.path.parent.mkdir()
 
@@ -214,10 +215,13 @@ class FoundryTests(unittest.TestCase):
         self.assertIn("modelCapacity=0", parameters)
         self.assertEqual(parameters[parameters.index("--mode") + 1], "Incremental")
 
+        # The template ships with the package, next to the models it loads.
+        template = Path(parameters[parameters.index("--template-file") + 1])
+        self.assertTrue(template.is_file())
+        self.assertTrue(template.with_name("foundry-models.json").is_file())
+
     def test_max_quota_preflights_all_models_and_passes_individual_capacities(self):
-        manifest = Path(__file__).resolve().parents[1] / "foundry-models.json"
-        (self.root / manifest.name).write_bytes(manifest.read_bytes())
-        azure = MaxQuotaAzure(json.loads(manifest.read_bytes()))
+        azure = MaxQuotaAzure(json.loads(paths.MODELS.read_bytes()))
         flags = (*ACCOUNT, "--public-ip", "203.0.113.4", "--max-quota")
 
         with mock.patch.object(transport, "az", side_effect=azure) as az:
@@ -278,8 +282,6 @@ class FoundryTests(unittest.TestCase):
     def test_render_config_exports_yaml_from_explicit_account_without_keys(self):
         import yaml
 
-        policy = Path(__file__).resolve().parents[1] / "litellm.policy.yaml"
-        (self.root / policy.name).write_bytes(policy.read_bytes())
         deployments = [
             {
                 "name": "new-route",
@@ -1067,7 +1069,7 @@ class DiagnosticsTests(unittest.TestCase):
         directory = self.enterContext(
             tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="tmp-foundry-")
         )
-        self.enterContext(mock.patch.object(foundry_account, "ROOT", Path(directory)))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", Path(directory)))
         foundry_account.credentials_path().parent.mkdir()
 
         failure = azure_failure(stderr)
@@ -1221,18 +1223,12 @@ class PreflightDiagnosticsTests(unittest.TestCase):
 
     @override
     def setUp(self):
-        manifest = Path(__file__).resolve().parents[1] / "foundry-models.json"
-        directory = self.enterContext(
-            tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="tmp-foundry-")
-        )
-        self.root = Path(directory)
-        (self.root / manifest.name).write_bytes(manifest.read_bytes())
-        self.azure = MaxQuotaAzure(json.loads(manifest.read_bytes()))
+        self.azure = MaxQuotaAzure(json.loads(paths.MODELS.read_bytes()))
 
     def failure(self, azure=None):
         with self.assertRaises(foundry_capacity.FoundryError) as error:
             foundry_capacity.maximum_capacities(
-                azure or self.azure, self.root, SUB, "francecentral"
+                azure or self.azure, SUB, "francecentral"
             )
         return str(error.exception)
 

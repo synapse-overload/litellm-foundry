@@ -11,7 +11,6 @@ import contextlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 import re
 import threading
 from typing import Any, override
@@ -30,6 +29,7 @@ with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     from foundry_local_proxy.foundry_admission import AdmissionSettings
     from foundry_local_proxy.foundry_outcomes import Seen
 
+from foundry_local_proxy import paths
 from foundry_local_proxy.foundry_deployments import _route, load_policy
 from tests.fakes import FakeClock, until
 from tests.test_foundry_backoff import proxy_app
@@ -434,7 +434,7 @@ class ProxyRouteCase(RouteCase):
     @override
     def setUp(self):
         super().setUp()
-        policy = Path(__file__).resolve().parents[1] / "litellm.policy.yaml"
+        policy = paths.POLICY
         config, _, _ = load_policy(policy)
         self.settings = config["router_settings"]
         self.enterContext(

@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from foundry_local_proxy import paths
 from foundry_local_proxy import telemetry_writer as writer
 from foundry_local_proxy.foundry_outcomes import FailureClass, Outcome
 
@@ -23,7 +24,7 @@ class TelemetryTests(unittest.TestCase):
         self.root.mkdir(mode=0o700)
         self.addCleanup(shutil.rmtree, self.root)
         self.directory = self.root / ".local" / "telemetry"
-        self.enterContext(patch.object(writer, "ROOT", self.root))
+        self.enterContext(patch.object(paths, "STATE_ROOT", self.root))
         self.enterContext(patch.dict(os.environ, FOUNDRY_TELEMETRY="1"))
         self.addCleanup(writer.stop)
 

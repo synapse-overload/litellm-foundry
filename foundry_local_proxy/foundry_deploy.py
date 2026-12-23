@@ -13,6 +13,7 @@ if TYPE_CHECKING or __package__:
         foundry_capacity,
         foundry_diagnostics,
         foundry_firewall,
+        paths,
     )
     from .foundry_azure import FoundryError
 else:
@@ -23,6 +24,7 @@ else:
     import foundry_capacity
     import foundry_diagnostics
     import foundry_firewall
+    import paths
 
 
 DEFAULT_LOCATION = "francecentral"
@@ -49,7 +51,7 @@ def deploy(args: argparse.Namespace) -> None:
     public_ip = foundry_azure.egress_ip(args.public_ip)
 
     journal = foundry_firewall.deployment(
-        foundry_account.ROOT,
+        paths.STATE_ROOT,
         target.subscription,
         target.resource_group,
         target.name,
@@ -80,7 +82,6 @@ def deploy(args: argparse.Namespace) -> None:
         if args.max_quota:
             capacities = foundry_capacity.maximum_capacities(
                 foundry_azure.az,
-                foundry_account.ROOT,
                 target.subscription,
                 args.location,
             )
@@ -214,7 +215,7 @@ def _submit_deployment(
                 "--mode",
                 "Incremental",
                 "--template-file",
-                str(foundry_account.ROOT / "main.bicep"),
+                str(paths.BICEP),
                 "--parameters",
                 *parameters,
             ],

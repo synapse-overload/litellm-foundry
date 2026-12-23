@@ -17,6 +17,7 @@ import yaml
 from foundry_local_proxy import (
     foundry_deployments,
     foundry_proxy_server,
+    paths,
     proxy,
     proxy_codex,
 )
@@ -85,7 +86,7 @@ class ProxyTests(unittest.TestCase):
         self.key = self.directory / "space & O'Brien %x%!" / "proxy.key"
         self.enterContext(patch.object(proxy, "PROXY_KEY", self.key))
         self.enterContext(patch.object(proxy, "SECRETS", self.directory))
-        self.enterContext(patch.object(proxy, "ROOT", self.directory))
+        self.enterContext(patch.object(paths, "STATE_ROOT", self.directory))
         self.enterContext(contextlib.redirect_stdout(StringIO()))
         self.stderr = self.enterContext(contextlib.redirect_stderr(StringIO()))
         self.enterContext(patch.dict(os.environ, clear=False))
@@ -658,10 +659,12 @@ class ProxyTests(unittest.TestCase):
         self.assertNotIn("fake-upstream", args[0])
         self.assertEqual(kwargs["env"]["AZURE_API_KEY"], "fake-upstream")
         self.assertEqual(kwargs["env"]["LITELLM_MASTER_KEY"], proxy.proxy_key(self.key))
+        # LiteLLM imports from its working directory, so it must not be the user's.
+        self.assertEqual(kwargs["cwd"], paths.IMPORT_ROOT)
 
     def test_synced_proxy_uses_matching_azure_limits_and_omits_missing_routes(self):
         endpoint = "https://test.example/openai/v1"
-        tracked = yaml.safe_load(proxy.POLICY.read_text(encoding="utf-8"))
+        tracked = yaml.safe_load(paths.POLICY.read_text(encoding="utf-8"))
         tracked["foundry_sync"] = {"local_caps": {"ASTRA": {"tpm": 80000}}}
         path = self.directory / "policy.yaml"
         path.write_text(yaml.safe_dump(tracked), encoding="utf-8")
@@ -697,7 +700,7 @@ class ProxyTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0)
 
         with (
-            patch.object(proxy, "POLICY", path),
+            patch.object(paths, "POLICY", path),
             patch.object(proxy.subprocess, "run", side_effect=launch) as run,
         ):
             self.assertEqual(proxy.start(4000, credentials), 0)
@@ -736,7 +739,7 @@ class ProxyTests(unittest.TestCase):
     def test_admission_policy_reaches_each_route_and_is_validated(self):
         endpoint = "https://test.example/openai/v1"
         self.seed_catalog(*mixed_deployments(), endpoint=endpoint)
-        tracked = yaml.safe_load(proxy.POLICY.read_text(encoding="utf-8"))
+        tracked = yaml.safe_load(paths.POLICY.read_text(encoding="utf-8"))
         path = self.directory / "policy.yaml"
 
         # The tracked policy only documents the section, so routes stay as before.
@@ -788,7 +791,7 @@ class ProxyTests(unittest.TestCase):
         endpoint = "https://test.example/openai/v1"
         self.seed_catalog(*mixed_deployments(), endpoint=endpoint)
         config, _ = foundry_deployments.effective_config(
-            proxy.POLICY, self.directory, endpoint
+            paths.POLICY, self.directory, endpoint
         )
 
         self.assertTrue(config["model_list"])
@@ -805,7 +808,7 @@ class ProxyTests(unittest.TestCase):
     def test_policy_may_not_give_litellm_retries_of_its_own(self):
         endpoint = "https://test.example/openai/v1"
         self.seed_catalog(*mixed_deployments(), endpoint=endpoint)
-        tracked = yaml.safe_load(proxy.POLICY.read_text(encoding="utf-8"))
+        tracked = yaml.safe_load(paths.POLICY.read_text(encoding="utf-8"))
         path = self.directory / "policy.yaml"
 
         for section, key, value in (

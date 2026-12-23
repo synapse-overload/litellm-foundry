@@ -13,11 +13,12 @@ from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 if TYPE_CHECKING or __package__:
+    from . import paths
     from .private_files import _reject_links
 else:
+    import paths
     from private_files import _reject_links
 
-ROOT = Path(__file__).resolve().parents[1]
 _QUEUE_SIZE = 1024
 _MAX_BYTES = 8 * 1024 * 1024
 _RETENTION_DAYS = 14
@@ -46,7 +47,9 @@ def _prune(directory: Path) -> None:
 class _Writer:
     def __init__(self) -> None:
         self.run_id = uuid4().hex
-        self.directory = ROOT / ".local" / "telemetry" / f"run-{self.run_id}"
+        self.directory = (
+            paths.STATE_ROOT / ".local" / "telemetry" / f"run-{self.run_id}"
+        )
         self.queue: Queue[dict[str, object]] = Queue(_QUEUE_SIZE)
         self.thread = Thread(target=self.run, name="telemetry", daemon=True)
         self.drops = 0
