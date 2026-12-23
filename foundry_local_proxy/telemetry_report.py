@@ -13,14 +13,15 @@ import time
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING or __package__:
+    from . import paths
     from .foundry_outcomes import FailureClass, Outcome, known_label
     from .private_files import atomic_write
 else:
     from foundry_outcomes import FailureClass, Outcome, known_label
+    import paths
     from private_files import atomic_write
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DIRECTORY = ROOT / ".local" / "telemetry"
+DEFAULT_DIRECTORY = paths.STATE_ROOT / ".local" / "telemetry"
 type Record = dict[str, object]
 
 

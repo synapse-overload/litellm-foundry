@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, override
 if TYPE_CHECKING or __package__:
     from .foundry_azure import AzureError, ErrorEntry, FoundryError
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     from foundry_azure import AzureError, ErrorEntry, FoundryError
 
 
@@ -84,7 +84,7 @@ def _quota_advice(region: str | None) -> str:
     return (
         "Free quota by lowering the capacity of other deployments, or request an "
         "increase in the Azure AI Foundry portal under Management center > Quota"
-        f"{where}. 'uv run foundry quotas --deployment-type GlobalStandard' "
+        f"{where}. 'foundry quotas --deployment-type GlobalStandard' "
         "shows the unallocated quota."
     )
 

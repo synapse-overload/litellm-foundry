@@ -1,4 +1,4 @@
-"""The checkout's Foundry account: saved selection, command flags and Azure identity."""
+"""The selected Foundry account: saved selection, command flags and Azure identity."""
 
 import argparse
 from dataclasses import dataclass
@@ -11,17 +11,17 @@ from typing import TYPE_CHECKING, Any, override
 from uuid import UUID
 
 if TYPE_CHECKING or __package__:
-    from . import foundry_azure
+    from . import foundry_azure, paths
     from .foundry_azure import FoundryError
     from .private_files import _reject_links
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     import foundry_azure
     from foundry_azure import FoundryError
+    import paths
     from private_files import _reject_links
 
 
-ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_GROUP = "rg-litellm-foundry"
 GENERATED_NAME_PREFIX = "litellm-foundry-"
 GENERATED_NAME_SUFFIX_LENGTH = 8
@@ -61,7 +61,7 @@ def group_value(value: object) -> str:
 
 
 def credentials_path() -> Path:
-    return ROOT / ".secrets" / "foundry.json"
+    return paths.STATE_ROOT / ".secrets" / "foundry.json"
 
 
 def read_json_credentials() -> dict[str, Any] | None:

@@ -115,9 +115,14 @@ async def probe(root, measure):
     from litellm.proxy import proxy_server as server
     from litellm.responses import streaming_iterator
 
-    from scripts import foundry_backoff as backoff
-    from scripts import foundry_proxy_server, foundry_redirects, proxy
-    from scripts.foundry_deployments import effective_config, save_snapshot
+    from foundry_local_proxy import foundry_backoff as backoff
+    from foundry_local_proxy import (
+        foundry_proxy_server,
+        foundry_redirects,
+        paths,
+        proxy,
+    )
+    from foundry_local_proxy.foundry_deployments import effective_config, save_snapshot
     from tests.test_foundry_routes import LoopbackAzure, rate_limits
 
     upstream = LoopbackAzure()
@@ -151,7 +156,7 @@ async def probe(root, measure):
                 for model in models
             },
         )
-        config, _ = effective_config(proxy.POLICY, root, endpoint)
+        config, _ = effective_config(paths.POLICY, root, endpoint)
         os.environ.update(
             CONFIG_FILE_PATH=str(proxy.write_config(root, config)),
             FOUNDRY_BASE_URL=upstream.url,

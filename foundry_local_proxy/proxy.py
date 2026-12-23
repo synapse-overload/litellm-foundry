@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 if TYPE_CHECKING or __package__:
+    from . import paths
     from .foundry_deployments import effective_config
     from .foundry_proxy_server import STATUS_PATH
     from .private_files import _reject_links, atomic_write
@@ -35,17 +36,16 @@ if TYPE_CHECKING or __package__:
         responses_endpoint,
     )
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     from foundry_deployments import effective_config
     from foundry_proxy_server import STATUS_PATH
+    import paths
     from private_files import _reject_links, atomic_write
     from proxy_codex import CodexConfigurator
     from upstream_credentials import BASE_VAR, KEY_VAR, legacy_pair, responses_endpoint
 
 
-ROOT = Path(__file__).resolve().parents[1]
-POLICY = ROOT / "litellm.policy.yaml"
-SECRETS = ROOT / ".secrets"
+SECRETS = paths.STATE_ROOT / ".secrets"
 PROXY_KEY = SECRETS / "proxy.key"
 
 HOST = "127.0.0.1"
@@ -65,7 +65,7 @@ HIDDEN_FROM_COPILOT = {
     "LITELLM_MASTER_KEY",
 }
 
-# What Copilot should know about the models this checkout deploys. Other model
+# What Copilot should know about the models main.bicep deploys. Other model
 # IDs are left to Copilot's own defaults.
 MAX_PROMPT_TOKENS = 922000
 MAX_OUTPUT_TOKENS = 128000
@@ -158,7 +158,7 @@ def key_argv(path: Path) -> list[str]:
     if os.name != "nt":
         return ["/bin/cat", "--", str(path)]
 
-    # EncodedCommand keeps arbitrary checkout names out of cmd.exe expansion.
+    # EncodedCommand keeps arbitrary directory names out of cmd.exe expansion.
     literal = str(path).replace("'", "''")
     command = f"[Console]::Write([IO.File]::ReadAllText('{literal}').Trim())"
     encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
@@ -185,7 +185,7 @@ def models_for(config: dict[str, Any]) -> dict[str, str]:
 def catalog(credentials: Path | None = None) -> dict[str, str]:
     """Return the routes the proxy would serve for these credentials."""
     endpoint, _ = azure_credentials(credentials)
-    config, _ = effective_config(POLICY, ROOT, endpoint)
+    config, _ = effective_config(paths.POLICY, paths.STATE_ROOT, endpoint)
     return models_for(config)
 
 
@@ -368,7 +368,7 @@ def prepare_proxy(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Return the LiteLLM configuration and the environment to run it with."""
     endpoint, upstream_key = azure_credentials(credentials)
-    config, notes = effective_config(POLICY, ROOT, endpoint)
+    config, notes = effective_config(paths.POLICY, paths.STATE_ROOT, endpoint)
 
     for note in notes:
         print(f"Warning: {note}", file=sys.stderr)
@@ -405,7 +405,7 @@ def start(port: int, credentials: Path | None, existing_key: Path | None = None)
         command = [
             sys.executable,
             "-m",
-            "scripts.foundry_proxy_server",
+            "foundry_local_proxy.foundry_proxy_server",
             "--num_workers",
             "1",
             "--config",
@@ -415,7 +415,9 @@ def start(port: int, credentials: Path | None, existing_key: Path | None = None)
             "--port",
             str(port),
         ]
-        result = subprocess.run(command, env=environment, cwd=ROOT, check=False)
+        result = subprocess.run(
+            command, env=environment, cwd=paths.IMPORT_ROOT, check=False
+        )
         return result.returncode
 
 
@@ -609,7 +611,7 @@ def _spawn_proxy(
     config_path: Path, port: int, environment: dict[str, str]
 ) -> subprocess.Popen[bytes]:
     """Start a silent LiteLLM process in its own process group."""
-    command = [sys.executable, "-m", "scripts.foundry_proxy_server"]
+    command = [sys.executable, "-m", "foundry_local_proxy.foundry_proxy_server"]
     new_group = 0
 
     if sys.platform == "win32":
@@ -618,7 +620,7 @@ def _spawn_proxy(
         # files (e.g. pywin32).
         bootstrap = (
             "import site, sys; site.addsitedir(sys.argv.pop(1)); "
-            "from scripts.foundry_proxy_server import main; main()"
+            "from foundry_local_proxy.foundry_proxy_server import main; main()"
         )
         command = [
             sys._base_executable,  # type: ignore[attr-defined]
@@ -640,7 +642,7 @@ def _spawn_proxy(
     return subprocess.Popen(
         [*command, *arguments],
         env=environment,
-        cwd=ROOT,
+        cwd=paths.IMPORT_ROOT,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
@@ -732,8 +734,8 @@ def _parser() -> argparse.ArgumentParser:
     managed.add_argument(
         "--home",
         type=Path,
-        default=ROOT / ".copilot-local",
-        help="Copilot state directory (default: .copilot-local in the checkout)",
+        default=paths.STATE_ROOT / ".copilot-local",
+        help="Copilot state directory (default: %(default)s)",
     )
     managed.add_argument(
         "--port",

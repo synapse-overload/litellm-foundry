@@ -9,24 +9,23 @@ dependencies = [
 ]
 
 [project.scripts]
-proxy = "scripts.proxy:main"
-foundry = "scripts.foundry:main"
-test = "scripts.test_runner:main"
-lint = "scripts.dev_tools:lint"
-typecheck = "scripts.dev_tools:typecheck"
+proxy = "foundry_local_proxy.proxy:main"
+foundry = "foundry_local_proxy.foundry:main"
 
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "scripts"
+module-name = "foundry_local_proxy"
 module-root = ""
 
 [dependency-groups]
 dev = [
     "coverage>=7.10",
     "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
     "types-pyyaml>=6.0.12.20261206",
 ]
@@ -60,16 +59,21 @@ select = [
 
 [tool.ruff.lint.isort]
 force-sort-within-sections = true
-known-first-party = ["scripts"]
+known-first-party = ["foundry_local_proxy"]
 
 [tool.ruff.format]
 line-ending = "lf"
 
+[tool.pytest]
+testpaths = ["tests"]
+# Tests import shared helpers as "tests.fakes". Resolve that from the project
+# root, and import each test module once, under that same name.
+pythonpath = ["."]
+addopts = ["--import-mode=importlib"]
+
 [tool.coverage.run]
 branch = true
-source = ["scripts"]
-# The runner starts coverage, so it cannot measure itself.
-omit = ["scripts/test_runner.py"]
+source = ["foundry_local_proxy"]
 # Follow child Python processes, such as the LiteLLM runtime probe.
 patch = ["subprocess"]
 
@@ -84,7 +88,7 @@ exclude_also = [
 ]
 
 [tool.mypy]
-files = ["scripts", "tests"]
+files = ["foundry_local_proxy", "tests"]
 # Name modules from the project root, so that the "tests.*" override matches.
 explicit_package_bases = true
 mypy_path = "."

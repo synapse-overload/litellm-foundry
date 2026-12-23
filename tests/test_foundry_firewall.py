@@ -9,9 +9,9 @@ from typing import Any, override
 import unittest
 from unittest import mock
 
-from scripts import foundry, foundry_account, foundry_deploy
-from scripts import foundry_azure as transport
-from scripts import foundry_firewall as firewall
+from foundry_local_proxy import foundry, foundry_account, foundry_deploy, paths
+from foundry_local_proxy import foundry_azure as transport
+from foundry_local_proxy import foundry_firewall as firewall
 
 SUB, GROUP, NAME = (
     "12345678-1234-1234-1234-123456789abc",
@@ -506,7 +506,7 @@ class FirewallTests(unittest.TestCase):
             raise foundry.FoundryError("simulated model deployment failure")
 
         with (
-            mock.patch.object(foundry_account, "ROOT", self.root),
+            mock.patch.object(paths, "STATE_ROOT", self.root),
             mock.patch.object(transport, "az", side_effect=deploy),
             redirect_stdout(StringIO()),
         ):
@@ -590,7 +590,7 @@ class FirewallTests(unittest.TestCase):
         )
 
         with (
-            mock.patch.object(foundry_account, "ROOT", self.root),
+            mock.patch.object(paths, "STATE_ROOT", self.root),
             mock.patch.object(transport, "az", side_effect=deploy),
             redirect_stdout(StringIO()),
         ):
@@ -678,7 +678,7 @@ class FirewallTests(unittest.TestCase):
         }
 
         with (
-            mock.patch.object(foundry_account, "ROOT", self.root),
+            mock.patch.object(paths, "STATE_ROOT", self.root),
             redirect_stdout(StringIO()),
         ):
             path = foundry_account.credentials_path()

@@ -6,15 +6,16 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING or __package__:
-    from . import foundry_account, foundry_deployments
+    from . import foundry_account, foundry_deployments, paths
     from .foundry_azure import FoundryError
     from .private_files import exclusive_lock
     from .upstream_credentials import responses_endpoint
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     import foundry_account
     from foundry_azure import FoundryError
     import foundry_deployments
+    import paths
     from private_files import exclusive_lock
     from upstream_credentials import responses_endpoint
 
@@ -30,11 +31,11 @@ def sync_deployments(
         foundry_account.resolve_target(args), require_key_auth=False
     )
     endpoint = responses_endpoint(endpoint)
-    path = foundry_deployments.snapshot_path(foundry_account.ROOT, endpoint)
+    path = foundry_deployments.snapshot_path(paths.STATE_ROOT, endpoint)
 
     with exclusive_lock(path.with_suffix(".lock")):
         try:
-            previous = foundry_deployments.load_snapshot(foundry_account.ROOT, endpoint)
+            previous = foundry_deployments.load_snapshot(paths.STATE_ROOT, endpoint)
         except ValueError:
             # A successful sync replaces an older or malformed snapshot.
             previous = None
@@ -46,7 +47,7 @@ def sync_deployments(
             raise FoundryError(str(error)) from None
 
         foundry_deployments.save_snapshot(
-            foundry_account.ROOT, endpoint, target, deployments
+            paths.STATE_ROOT, endpoint, target, deployments
         )
 
     report(
@@ -112,7 +113,7 @@ def render_config(args: argparse.Namespace) -> None:
     endpoint = sync_deployments(args, report=report)
     try:
         config, notes = foundry_deployments.effective_config(
-            foundry_account.ROOT / "litellm.policy.yaml", foundry_account.ROOT, endpoint
+            paths.POLICY, paths.STATE_ROOT, endpoint
         )
     except ValueError as error:
         raise FoundryError(str(error)) from None

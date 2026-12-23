@@ -11,7 +11,7 @@ if TYPE_CHECKING or __package__:
     from .private_files import _reject_links, atomic_write, exclusive_lock
     from .upstream_credentials import legacy_pair, responses_endpoint
 else:
-    # Run directly from the scripts directory, without the package.
+    # Run directly from the package directory, without the package.
     import foundry_account
     from foundry_azure import FoundryError
     from private_files import _reject_links, atomic_write, exclusive_lock

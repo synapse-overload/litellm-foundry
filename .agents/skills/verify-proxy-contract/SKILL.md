@@ -5,7 +5,7 @@ description: Verify the local proxy's assumptions about the pinned LiteLLM Azure
 
 # Verify the proxy contract
 
-Start with the assumption the change touches, in `scripts/foundry_backoff.py`
+Start with the assumption the change touches, in `foundry_local_proxy/foundry_backoff.py`
 or `docs/admission-control.md`, and state it as an observable outcome, such as
 "a converted Chat stream's rate-limit headers reach the budget before its first
 byte" or "a stream that ends without usage keeps its reservation". Then choose
@@ -13,14 +13,14 @@ evidence at the boundary where that assumption could break:
 
 | Claim | Smallest useful check from the repository root |
 | --- | --- |
-| The Responses adapter exposes stream headers, and its callback settles reported usage | `uv run --locked test tests.test_foundry_backoff.AzureAdapterContractTests` |
-| The generated routes (Responses, Chat converted to Responses, native Chat) report Azure's headers, settle their own usage under a shared call id, and tell Azure's usage from LiteLLM's estimate | `uv run --locked test tests.test_foundry_routes` |
-| Tool history, usage details, transport ownership, slot release and disconnect recovery | `uv run --offline --locked test tests.test_adapter_protocol tests.test_adapter_transport tests.test_adapter_concurrency` |
+| The Responses adapter exposes stream headers, and its callback settles reported usage | `uv run --locked pytest tests/test_foundry_backoff.py::AzureAdapterContractTests` |
+| The generated routes (Responses, Chat converted to Responses, native Chat) report Azure's headers, settle their own usage under a shared call id, and tell Azure's usage from LiteLLM's estimate | `uv run --locked pytest tests/test_foundry_routes.py` |
+| Tool history, usage details, transport ownership, slot release and disconnect recovery | `uv run --offline --locked pytest tests/test_adapter_protocol.py tests/test_adapter_transport.py tests/test_adapter_concurrency.py` |
 | Effective retry settings, request-selected fallbacks and retries versus admissions, and shutdown, with synthetic configuration | `uv run --offline --locked python -m tests.adapter_runtime` in its own process (`tests.test_adapter_runtime` runs it and checks the settings); review targets versus admissions and surviving tasks, not just the exit code |
 | A cancellation, retry, refusal, late header or callback changes local state correctly | The matching case in `tests.test_foundry_backoff`, `tests.test_foundry_admission` or `tests.test_foundry_budget`, with the fake clock |
-| A scheduling change keeps its invariants and its throughput | `uv run --locked test tests.test_admission_stress tests.test_admission_simulation` |
-| Large bodies are counted off the event loop, within the queue's limits | `uv run --locked test tests.test_foundry_counting` |
-| A redirect to another origin never carries `api-key`, `Authorization`, `x-api-key` or `Ocp-Apim-Subscription-Key`, and a same-origin one still does | `uv run --locked test tests.test_foundry_redirects` |
+| A scheduling change keeps its invariants and its throughput | `uv run --locked pytest tests/test_admission_stress.py tests/test_admission_simulation.py` |
+| Large bodies are counted off the event loop, within the queue's limits | `uv run --locked pytest tests/test_foundry_counting.py` |
+| A redirect to another origin never carries `api-key`, `Authorization`, `x-api-key` or `Ocp-Apim-Subscription-Key`, and a same-origin one still does | `uv run --locked pytest tests/test_foundry_redirects.py` |
 
 For a pin change, follow the [integration contract](../../../docs/litellm-contract.md#upgrade-gate).
 Run `uv run --offline --locked python -m tests.adapter_probe BASELINE` on the old

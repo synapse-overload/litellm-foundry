@@ -28,7 +28,7 @@ __pycache__/
 # Local work notes kept by coding agents
 /work/
 
-# Coverage data from uv run test
+# Coverage data from uv run pytest --cov
 /.coverage
 /.coverage.*
 /htmlcov/

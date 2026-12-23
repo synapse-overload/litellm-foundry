@@ -18,7 +18,7 @@ A symbolic link would need developer mode on Windows, and Git checks links out
 as plain text files without it.
 
 To add or change a skill, edit it here, give the Claude Code entry the same
-frontmatter, and run `uv run test tests.test_agent_skills`, which fails when
+frontmatter, and run `uv run pytest tests/test_agent_skills.py`, which fails when
 they differ.
 
 - [failure-path-reviewer](failure-path-reviewer/SKILL.md): read-only review of
