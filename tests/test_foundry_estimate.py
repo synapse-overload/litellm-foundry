@@ -9,6 +9,7 @@ from foundry_local_proxy.foundry_estimate import (
     EstimatorSettings,
     TokenEstimator,
     measure_body,
+    measure_bytes,
 )
 
 SETTINGS = EstimatorSettings()
@@ -707,6 +708,21 @@ class MeasureLimitTests(unittest.TestCase):
         image = {"type": "input_image", "image_url": "data:," + "A" * 1_000_000}
         measure = measure_body({"input": [image]}, quarter, limit=32 * 1024)
         self.assertEqual(measure.images, 1)
+
+    def test_a_body_of_any_depth_can_be_measured_by_its_bytes(self):
+        flat = {"input": "x" * 3_000}
+        self.assertEqual(measure_bytes(flat).raw_tokens(), 1_000)
+
+        nested: Any = "x" * 3_000
+        for _ in range(100_000):
+            nested = {"content": [nested]}
+        for body in ({"input": nested}, {"tools": [nested]}):
+            with self.subTest(field=next(iter(body))):
+                with self.assertRaises(RecursionError):
+                    measure_body(body)
+                measure = measure_bytes({**body, "metadata": "not measured"})
+                self.assertFalse(measure.tokenized)
+                self.assertEqual(measure.raw_tokens(), 1_000)
 
     def test_impossible_usage_is_not_usage(self):
         for usage in (

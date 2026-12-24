@@ -58,6 +58,7 @@ from foundry_local_proxy.foundry_estimate import (
     TokenCounter,
     TokenEstimator,
     measure_body,
+    measure_bytes,
     reasoning_tokens,
     usage_tokens,
 )
@@ -228,11 +229,20 @@ class AdmissionError(ProxyException):
 OFFLOAD_BYTES = 32 * 1024
 
 
+class TokenizerCrashed(Exception):
+    """The tokenizer panicked on a text; see ``load_o200k``."""
+
+
 def load_o200k() -> TokenCounter | None:
     """The ``o200k_base`` token counter LiteLLM bundles, or None if unavailable.
 
     Importing LiteLLM points tiktoken's cache at the bundled vocabulary, so
     this works offline. A failure falls back to byte estimates.
+
+    tiktoken is written in Rust, and a text it cannot handle, such as a million
+    spaces in a row, makes it panic. That arrives as a ``BaseException``, which
+    no ordinary handler catches, so the counter raises ``TokenizerCrashed``
+    instead and its callers need only expect an ``Exception``.
     """
     try:
         import tiktoken
@@ -243,9 +253,18 @@ def load_o200k() -> TokenCounter | None:
         return None
 
     def count(text: str) -> int:
-        return len(encoding.encode_ordinary(text))
+        try:
+            return len(encoding.encode_ordinary(text))
+        except (Exception, KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as error:
+            raise TokenizerCrashed(type(error).__name__) from error
 
     return count
+
+
+def _count_failed(error: Exception) -> None:
+    event(logging.ERROR, "count_failed", error=type(error).__name__)
 
 
 class FoundryBackoff(CustomLogger):
@@ -288,15 +307,19 @@ class FoundryBackoff(CustomLogger):
 
         Raises ``AdmissionRejected`` when no worker finishes by ``deadline`` or
         too many requests wait for one. With a zero wait limit there is no time
-        to wait for a worker, so a large body is estimated from its bytes.
+        to wait for a worker, so a large body is estimated from its bytes. So is
+        any body that cannot be counted: the estimate is not worth the request.
         """
         counter = self.token_counter()
         try:
             return measure_body(body, counter, limit=self.offload_text_bytes)
         except BodyTooLarge:
-            pass
+            offload = deployment.settings.max_wait_seconds > 0
+        except Exception as error:
+            _count_failed(error)
+            offload = False
 
-        if deployment.settings.max_wait_seconds > 0:
+        if offload:
             work = partial(measure_body, body, counter)
             if telemetry.writer.enabled():
                 work = partial(
@@ -306,13 +329,10 @@ class FoundryBackoff(CustomLogger):
                 return await self.counting.measure(deployment, deadline, work)
             except AdmissionRejected:
                 raise
-            except Exception as error:  # The estimate is not worth the request.
-                name = type(error).__name__
-                event(logging.ERROR, "count_failed", error=name)
+            except Exception as error:
+                _count_failed(error)
 
-        measure = measure_body(body)
-        measure.count(None)
-        return measure
+        return measure_bytes(body)
 
     @property
     def clock(self) -> Clock:

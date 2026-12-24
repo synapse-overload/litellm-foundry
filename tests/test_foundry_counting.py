@@ -162,7 +162,43 @@ class CountingTests(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("tokenizer")
 
         self.start(counter=broken)
-        with self.assertLogs("foundry.admission", "ERROR"):
-            await self.send_to_completion()
+        for text in (LARGE, "a small body, counted on the event loop"):
+            with (
+                self.subTest(size=len(text)),
+                self.assertLogs("foundry.admission", "ERROR") as logs,
+            ):
+                task = self.send(text)
+                await until(task.done)
+                await task
+            self.assertIn("RuntimeError", logs.output[0])
+        self.assertEqual(self.azure.await_count, 2)
+        self.assertEqual(self.handler.counting.free, 1)
+
+    async def test_text_that_makes_the_real_tokenizer_panic_is_still_sent(self):
+        """A panic is no ``Exception``, so it used to end the request unsent."""
+        count = backoff.load_o200k()
+        assert count is not None
+        text = " " * 1_000_000
+        with self.assertRaises(backoff.TokenizerCrashed):
+            count(text)
+
+        self.start(counter=count)
+        with self.assertLogs("foundry.admission", "ERROR") as logs:
+            task = self.send(text)
+            await until(task.done)
+            await task
+        self.assertIn("TokenizerCrashed", logs.output[0])
         self.azure.assert_awaited_once()
         self.assertEqual(self.handler.counting.free, 1)
+
+    async def test_a_body_nested_too_deeply_to_walk_is_still_sent(self):
+        nested: object = "deep"
+        for _ in range(100_000):
+            nested = [nested]
+
+        self.start()
+        self.gate.set()
+        with self.assertLogs("foundry.admission", "ERROR") as logs:
+            await self.handler.run("astra", self.azure, {"input": nested})
+        self.assertIn("RecursionError", logs.output[0])
+        self.azure.assert_awaited_once()
