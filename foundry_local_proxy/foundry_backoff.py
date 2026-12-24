@@ -82,6 +82,7 @@ from foundry_local_proxy.foundry_response import (
     chunk_seen,
     classify_result,
     decide_failure,
+    delta_seen,
     failure_verdict,
     reconcile,
     redaction_applies,
@@ -870,7 +871,10 @@ class FoundryBackoff(CustomLogger):
             if reservation.observation is not None:
                 reservation.observation.seen |= kinds
         if reservation.trace:
-            reservation.trace.content(response_chunk)
+            # Not ``kinds``, which also holds items and earlier progress.
+            with suppress(Exception):
+                if delta_seen(response_chunk):
+                    reservation.trace.content()
 
     @override
     async def async_log_success_event(
