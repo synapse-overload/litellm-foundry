@@ -447,6 +447,8 @@ label is derived and what the evidence was.
   **as a pair** if either is set. With neither set, it looks in `.secrets` for
   `foundry.json`, then `foundry.env.ps1`, then `foundry.env.sh`. The old files
   are read as data, never executed. An existing working key needs no lookup.
+  A symbolic link is followed only when named with `--credentials`; the proxy and
+  `foundry` both refuse one in place of a saved credentials file.
 - The [Foundry CLI](#optional-azure-operations) saves the selected account, endpoint,
   and upstream key together in a private `foundry.json`. Older JSON files with just
   `endpoint` and `api_key` still work. After switching accounts or refreshing a key,
@@ -469,8 +471,11 @@ label is derived and what the evidence was.
   such as reasoning effort are forwarded to Azure; if the deployment does not
   support one, Azure can reject the request. The generated Copilot CLI model
   entries advertise vision, tool calls, thinking, token limits, and reasoning
-  effort levels for the GPT-6.1 and GPT-6.2 models configured here. Other model
-  IDs are left to Copilot's own capability defaults rather than guessed.
+  effort levels for the models pinned in
+  [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json), which
+  holds those values. Other model IDs are left to Copilot's own capability
+  defaults rather than guessed. Running `configure` again adds the values to
+  entries that lack them.
 
 **Optional per-launch provider file:** `configure --providers-file PATH` writes
 to an alternate file. Set `COPILOT_PROVIDERS_CONFIG` to its absolute path only
@@ -606,7 +611,9 @@ is saved under `.local/foundry-deployments` and applied when the proxy restarts.
 - To deliberately cap traffic below Azure's allocation, set
   `foundry_sync.local_caps` in [`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml),
   keyed by Azure deployment name with `tpm` and/or `rpm`. A local cap never
-  raises an Azure-reported limit and works even if Azure omits that limit.
+  raises an Azure-reported limit and works even if Azure omits that limit. The
+  proxy warns at startup about a name here, or under
+  `foundry_admission.deployments`, that matches no synced deployment.
 - Each unpaused Azure OpenAI deployment that has succeeded and advertises
   Responses API support becomes a route under its Azure deployment name, even
   when multiple deployments use the same base model. Paused, deleted, unhealthy,

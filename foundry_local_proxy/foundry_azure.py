@@ -269,8 +269,12 @@ def ipv4(value: Any, *, public: bool = False) -> str:
     return str(address)
 
 
-def egress_ip(value: str | None = None, *, public: bool = False) -> str:
-    """Validate ``value``, or discover this machine's public IPv4 when omitted."""
+def egress_ip(value: str | None = None) -> str:
+    """Validate ``value``, or discover this machine's public IPv4 when omitted.
+
+    Azure sees clients by their public address, so a rule for a private one
+    would lock all of them out.
+    """
     if value is None:
         try:
             with urllib.request.urlopen("https://api.ipify.org", timeout=10) as reply:
@@ -280,4 +284,4 @@ def egress_ip(value: str | None = None, *, public: bool = False) -> str:
                 "Could not discover public IP; specify --public-ip."
             ) from None
 
-    return ipv4(value, public=public)
+    return ipv4(value, public=True)

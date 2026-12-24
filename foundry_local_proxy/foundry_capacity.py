@@ -1,13 +1,11 @@
 """Resolve the largest deployable Global Standard capacities for a new model set."""
 
 from collections.abc import Callable
-import json
 from math import floor, isfinite
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING or __package__:
-    from . import paths
     from .foundry_azure import AzureError, FoundryError
     from .foundry_diagnostics import (
         Finding,
@@ -17,6 +15,7 @@ if TYPE_CHECKING or __package__:
         findings,
         recovery_steps,
     )
+    from .foundry_models import pinned_models
 else:
     # Run directly from the package directory, without the package.
     from foundry_azure import AzureError, FoundryError
@@ -28,7 +27,7 @@ else:
         findings,
         recovery_steps,
     )
-    import paths
+    from foundry_models import pinned_models
 
 
 SKU = "GlobalStandard"
@@ -43,7 +42,7 @@ def maximum_capacities(az: AzureCli, subscription: str, region: str) -> dict[str
 
     Every model is checked before failing, so the error lists all problems.
     """
-    models = json.loads(paths.MODELS.read_text(encoding="utf-8"))
+    models = pinned_models()
 
     location = ["--location", region]
     catalog = entries(

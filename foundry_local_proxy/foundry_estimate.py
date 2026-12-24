@@ -9,7 +9,7 @@ docs/admission-control.md.
 """
 
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 import json
 import math
@@ -259,6 +259,37 @@ def measure_body(
     return measure
 
 
+# The fields ``measure_body`` reads.
+_MEASURED_FIELDS = (
+    "instructions",
+    "input",
+    "messages",
+    "prompt",
+    "tools",
+    "functions",
+    "text",
+    "response_format",
+)
+
+
+def measure_bytes(body: Mapping[str, object]) -> BodyMeasure:
+    """Measure a body by its size alone, for when it cannot be tokenized.
+
+    This is the last resort, so no body may make it fail. One nested too deeply
+    to walk is measured as uncertain text: that still reserves for it, and
+    never counts towards a refusal.
+    """
+    try:
+        measure = measure_body(body)
+    except RecursionError:
+        texts = _strings([body.get(key) for key in _MEASURED_FIELDS])
+        size = sum(len(text.encode("utf-8", "surrogatepass")) for text in texts)
+        return BodyMeasure(uncertain_bytes=size)
+
+    measure.count(None)
+    return measure
+
+
 def _add_schema(value: object, measure: BodyMeasure) -> None:
     if measure.allowance < math.inf:
         _spend_structure(value, measure)  # Before encoding what may be huge.
@@ -352,14 +383,17 @@ def _walk_item(
             _walk(value, measure, target if key in visible else "uncertain")
 
 
-def _strings(value: object) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, Mapping):
-        return [s for v in value.values() for s in _strings(v)]
-    if isinstance(value, list):
-        return [s for v in value for s in _strings(v)]
-    return []
+def _strings(value: object) -> Iterator[str]:
+    """Every string inside a value, in no particular order and at any depth."""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, Mapping):
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
 
 
 @dataclass(frozen=True, slots=True)

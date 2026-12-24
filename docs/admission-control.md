@@ -404,10 +404,12 @@ part of it. A cancelled request leaves at once, but its worker counts as busy
 until it really is done. With a wait limit of zero there is no time to wait for
 a worker; a large body is then estimated from its bytes.
 
-If the tokenizer cannot be loaded, UTF-8 bytes at 3 per token stand in. That
-errs high for prose and code, which is safe for a reservation, but bytes give
-no lower bound: a line of 80 `=` signs is one token. Without a tokenizer,
-text therefore never contributes to a refusal.
+If the tokenizer cannot be loaded, or fails on a body (a million spaces in a row
+make it panic), UTF-8 bytes at 3 per token stand in. That errs high for prose
+and code, which is safe for a reservation, but bytes give no lower bound: a line
+of 80 `=` signs is one token. Without a tokenizer, text therefore never
+contributes to a refusal. A body nested too deeply to walk is reserved for by
+the bytes of its strings.
 
 Images and inline files are estimated apart from the text. An image costs a
 configurable fixed amount (1,536 tokens by default, 85 at low detail). An

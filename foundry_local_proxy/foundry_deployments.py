@@ -1,5 +1,6 @@
 """Build an effective LiteLLM catalog from an account's Azure deployment snapshot."""
 
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
@@ -390,7 +391,14 @@ def effective_config(
         )
 
     config, caps, admission = load_policy(path)
-    notes: list[str] = []
+    notes = [
+        *_unmatched("foundry_sync.local_caps", caps, snapshot),
+        *_unmatched(
+            "foundry_admission.deployments",
+            deployment_overrides(admission or {}),
+            snapshot,
+        ),
+    ]
     routes = []
 
     age = datetime.now(UTC) - datetime.fromisoformat(snapshot["synced_at"])
@@ -418,6 +426,22 @@ def effective_config(
 
     config["model_list"] = routes
     return config, notes
+
+
+def _unmatched(
+    section: str, names: Iterable[str], snapshot: dict[str, Any]
+) -> list[str]:
+    """Warn about policy entries that apply to no deployment.
+
+    A misspelled name would otherwise drop the limit it was meant to set. It is
+    no error, because one policy may serve several accounts.
+    """
+    return [
+        f"{section}: no deployment is named {name!r}, so its settings have no "
+        "effect; check the spelling or rerun 'foundry sync-deployments'."
+        for name in sorted(names)
+        if name not in snapshot["deployments"]
+    ]
 
 
 def _route(row: Row, caps: dict[str, int], notes: list[str]) -> dict[str, Any]:

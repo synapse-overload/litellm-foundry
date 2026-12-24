@@ -1313,6 +1313,53 @@ class SettlementTests(BackoffTestCase):
         self.assertEqual(rows[1]["generation_ms"], 2000)
         self.assertNotIn("private-text", str(events.call_args_list))
 
+    async def test_every_kind_of_generated_delta_is_timed(self):
+        """A turn may hold only a refusal or a tool call, and still has a speed."""
+        writer = backoff.telemetry.writer
+        self.enterContext(patch.object(writer, "enabled", return_value=True))
+        events = self.enterContext(patch.object(writer, "emit"))
+        self.configure()
+        hook = self.handler.async_post_call_streaming_deployment_hook
+        call = {"type": "function_call"}
+        search = {"type": "web_search_call"}
+
+        def event(kind, **fields):
+            return {"type": f"response.{kind}", **fields}
+
+        def chat(**delta):
+            return {"choices": [{"delta": delta}]}
+
+        for name, chunk, timed in (
+            ("text", event("output_text.delta", delta="x"), True),
+            ("refusal", event("refusal.delta", delta="x"), True),
+            ("function", event("function_call_arguments.delta", delta="x"), True),
+            ("custom tool", event("custom_tool_call_input.delta", delta="x"), True),
+            ("chat text", chat(content="x"), True),
+            ("chat refusal", chat(refusal="x"), True),
+            ("chat tool", chat(tool_calls=[{"index": 0}]), True),
+            ("empty text", event("output_text.delta", delta=""), False),
+            ("empty chat", chat(role="assistant"), False),
+            ("call item", event("output_item.added", item=call), False),
+            ("server tool", event("output_item.done", item=search), False),
+        ):
+            with self.subTest(name):
+                events.reset_mock()
+                body = {"litellm_call_id": name, "stream": True}
+                await self.handler.run("astra", AsyncMock(return_value=Stream()), body)
+                token = self.controller.by_call_id[name].token
+                for _ in range(2):
+                    self.clock.time += 1
+                    await hook({backoff.TOKEN_KEY: token}, chunk, None)
+                await self.callback(name, Completed())
+
+                (row,) = (
+                    call.kwargs
+                    for call in events.call_args_list
+                    if call.args == ("request_completed",)
+                )
+                times = (row["first_content_ms"], row["generation_ms"])
+                self.assertEqual(times, (1000, 1000) if timed else (None, None))
+
     async def test_streams_are_settled_by_the_callback_and_never_retried(self):
         d = self.configure()
         body = {"input": "hello", "litellm_call_id": "call-s"}

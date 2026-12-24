@@ -22,15 +22,16 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/foundry_azure.py` | the only place that runs Azure CLI |
 | `foundry_local_proxy/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |
 | `foundry_local_proxy/foundry_deployments.py`, `foundry_local_proxy/foundry_capacity.py` | deployment snapshot and capacity preflight |
+| `foundry_local_proxy/foundry_models.py` | reads the pinned models and what each can do |
 | `foundry_local_proxy/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
 | `foundry_local_proxy/foundry_redirects.py` | keeps Azure credentials from following a redirect to another origin (wraps httpx; fails at startup if httpx changed) |
 | `foundry_local_proxy/foundry_backoff.py` | LiteLLM integration of admission: dispatch, retries, callbacks |
-| `foundry_local_proxy/foundry_response.py` | typed decisions: retry actions, response outcomes and failure classes |
+| `foundry_local_proxy/foundry_response.py` | typed decisions: retry actions, response outcomes and failure classes; what may be resent (429, a proven pre-stream 503) and what never is |
 | `foundry_local_proxy/foundry_outcomes.py` | bounded outcome and failure labels, the once-per-request observation; no LiteLLM imports |
-| `foundry_local_proxy/foundry_response.py` | typed decisions on dispatch failures: what may be resent (429, a proven pre-stream 503) and what never is |
 | `foundry_local_proxy/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |
 | `foundry_local_proxy/foundry_counting.py` | bounded worker threads that count large request bodies |
 | `foundry_local_proxy/foundry_budget.py`, `foundry_local_proxy/foundry_estimate.py`, `foundry_local_proxy/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
+| `foundry_local_proxy/upstream_credentials.py` | which files hold the upstream credentials and what makes them usable, for the proxy and the commands |
 | `foundry_local_proxy/paths.py` | where the bundled files are and where state is kept; no other module builds these paths |
 | `foundry_local_proxy/data/` | files shipped in the wheel: `main.bicep` and the pinned `foundry-models.json`, and the LiteLLM policy |
 | `docs/admission-control.md` | why admission control works the way it does |

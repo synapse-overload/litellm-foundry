@@ -1,6 +1,22 @@
 [
-  {"alias": "luna", "name": "gpt-6-luna", "version": "2026-09-22"},
-  {"alias": "astra", "name": "gpt-6.2-astra", "version": "2026-11-17"},
-  {"alias": "sol", "name": "gpt-6.2-sol", "version": "2026-11-17"},
-  {"alias": "terra", "name": "gpt-6.1-terra", "version": "2026-10-26"}
+  {
+    "alias": "luna", "name": "gpt-6-luna", "version": "2026-09-22",
+    "max_prompt_tokens": 922000, "max_output_tokens": 128000,
+    "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"]
+  },
+  {
+    "alias": "astra", "name": "gpt-6.2-astra", "version": "2026-11-17",
+    "max_prompt_tokens": 922000, "max_output_tokens": 128000,
+    "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+    "alias": "sol", "name": "gpt-6.2-sol", "version": "2026-11-17",
+    "max_prompt_tokens": 922000, "max_output_tokens": 128000,
+    "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+    "alias": "terra", "name": "gpt-6.1-terra", "version": "2026-10-26",
+    "max_prompt_tokens": 922000, "max_output_tokens": 128000,
+    "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"]
+  }
 ]

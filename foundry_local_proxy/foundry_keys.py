@@ -8,23 +8,28 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING or __package__:
     from . import foundry_account
     from .foundry_azure import FoundryError
-    from .private_files import _reject_links, atomic_write, exclusive_lock
-    from .upstream_credentials import legacy_pair, responses_endpoint
+    from .private_files import atomic_write, exclusive_lock
+    from .upstream_credentials import (
+        LEGACY_FILES,
+        responses_endpoint,
+        saved_credentials,
+        valid_key,
+    )
 else:
     # Run directly from the package directory, without the package.
     import foundry_account
     from foundry_azure import FoundryError
-    from private_files import _reject_links, atomic_write, exclusive_lock
-    from upstream_credentials import legacy_pair, responses_endpoint
+    from private_files import atomic_write, exclusive_lock
+    from upstream_credentials import (
+        LEGACY_FILES,
+        responses_endpoint,
+        saved_credentials,
+        valid_key,
+    )
 
 
 # The two interchangeable keys every Azure account has.
 SLOTS = ("key1", "key2")
-
-
-def valid_key(key: object) -> bool:
-    """Whether a value looks like an API key: nonempty text without whitespace."""
-    return isinstance(key, str) and bool(key) and not any(c.isspace() for c in key)
 
 
 def account_keys(target: foundry_account.Target) -> dict[str, str]:
@@ -49,21 +54,11 @@ def credential_update() -> AbstractContextManager[None]:
 
 def legacy_credentials() -> dict[str, Any]:
     """Read credentials from the older script files, if either exists."""
-    for suffix in ("ps1", "sh"):
-        path = foundry_account.credentials_path().with_name(f"foundry.env.{suffix}")
-        try:
-            _reject_links(path)
-            endpoint, key = legacy_pair(path)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            raise FoundryError(
-                "Cannot read local legacy Foundry credentials."
-            ) from None
-
-        return {"endpoint": endpoint, "api_key": key}
-
-    return {}
+    directory = foundry_account.credentials_path().parent
+    try:
+        return saved_credentials(directory, LEGACY_FILES) or {}
+    except (OSError, ValueError):
+        raise FoundryError("Cannot read local legacy Foundry credentials.") from None
 
 
 def local_slot(

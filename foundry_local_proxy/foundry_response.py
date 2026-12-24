@@ -296,12 +296,11 @@ def _seen_in_item(item: object) -> Seen:
     return Seen.OTHER
 
 
-def chunk_seen(chunk: object) -> Seen:
-    """What one streamed chunk or event carries, cheaply and without a copy.
+def delta_seen(chunk: object) -> Seen:
+    """What a chunk holds of output the model is generating at this moment.
 
-    Responses events and converted or native Chat chunks reach the same hook.
-    Native Chat reaches it for its final chunk only, so a missing flag is never
-    proof that nothing was streamed.
+    Whole items are left out: a server-run tool's item marks time in which the
+    model wrote nothing. That makes this the measure for generation speed.
     """
     choices = _get(chunk, "choices")
     if isinstance(choices, list):
@@ -313,9 +312,20 @@ def chunk_seen(chunk: object) -> Seen:
     kind = _label(_get(chunk, "type"))
     if kind in _DELTAS:
         return _DELTAS[kind] if _is_text(_get(chunk, "delta")) else Seen.NONE
+    return Seen.NONE
+
+
+def chunk_seen(chunk: object) -> Seen:
+    """What one streamed chunk or event carries, cheaply and without a copy.
+
+    Responses events and converted or native Chat chunks reach the same hook.
+    Native Chat reaches it for its final chunk only, so a missing flag is never
+    proof that nothing was streamed.
+    """
+    kind = _label(_get(chunk, "type"))
     if kind in ("response.output_item.added", "response.output_item.done"):
         return _seen_in_item(_get(chunk, "item"))
-    return Seen.NONE
+    return delta_seen(chunk)
 
 
 def _seen_in_response(response: object, redacted: bool = False) -> Seen | None:

@@ -111,21 +111,11 @@ class Trace:
             request_reset_s=headers.reset_requests,
         )
 
-    def content(self, chunk: object) -> None:
-        with suppress(Exception):
-            choices = _value(chunk, "choices")
-            if isinstance(choices, list) and choices:
-                delta = _value(choices[0], "delta")
-                if not (_value(delta, "content") or _value(delta, "tool_calls")):
-                    return
-            elif _value(chunk, "type") not in (
-                "response.output_text.delta",
-                "response.function_call_arguments.delta",
-            ) or not _value(chunk, "delta"):
-                return
-            self.last = self.elapsed()
-            if self.first is None:
-                self.first = self.last
+    def content(self) -> None:
+        """Generated output just passed: text, a refusal or a tool call."""
+        self.last = self.elapsed()
+        if self.first is None:
+            self.first = self.last
 
     def cached(self, usage: object) -> None:
         with suppress(Exception):

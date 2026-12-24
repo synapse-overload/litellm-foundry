@@ -16,12 +16,15 @@ from unittest.mock import Mock, patch
 import yaml
 
 from foundry_local_proxy import (
+    foundry_account,
     foundry_deployments,
     foundry_proxy_server,
     paths,
     proxy,
     proxy_codex,
 )
+from foundry_local_proxy.foundry_azure import FoundryError
+from foundry_local_proxy.foundry_models import pinned_models
 
 
 def deployment(
@@ -191,7 +194,11 @@ class ProxyTests(unittest.TestCase):
         provider, models = proxy.provider_entries(
             proxy.base_url(4000),
             proxy.key_argv(self.key),
-            {"sol": "gpt-6.2", "terra": "gpt-6.1", "other": "gpt-test"},
+            {
+                "sol": "gpt-6.2-sol",
+                "terra": "GPT-6.1-Terra",  # Azure's spelling may differ in case.
+                "other": "gpt-test",
+            },
         )
 
         self.assertEqual(provider["wireApi"], "responses")
@@ -205,13 +212,47 @@ class ProxyTests(unittest.TestCase):
 
         self.assertEqual(
             models[0]["capabilities"]["supports"]["reasoning_effort"],
-            ["minimal", "low", "medium", "high", "xhigh", "max"],
+            ["low", "medium", "high", "xhigh", "max"],
         )
         self.assertEqual(
             models[1]["capabilities"]["supports"]["reasoning_effort"],
-            ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            ["none", "low", "medium", "high", "xhigh", "max"],
         )
         self.assertNotIn("capabilities", models[2])
+
+    def test_every_model_this_project_deploys_has_a_capability_profile(self):
+        pinned = {model["alias"]: model["name"] for model in pinned_models()}
+        _, models = proxy.provider_entries("", [], pinned)
+
+        self.assertEqual([model["id"] for model in models], list(pinned))
+        for model in models:
+            with self.subTest(model["modelId"]):
+                for field in proxy.CAPABILITY_FIELDS:
+                    self.assertTrue(model[field])
+                efforts = model["capabilities"]["supports"]["reasoning_effort"]
+                self.assertIn("medium", efforts)
+
+    def test_configure_completes_an_entry_written_without_capabilities(self):
+        self.seed_catalog(
+            deployment("astra", model="gpt-6.2-astra"),
+            deployment("sol", model="gpt-6.2-sol"),
+        )
+        path = self.directory / "providers.json"
+        proxy.configure(path, 4000)
+        complete = json.loads(path.read_text(encoding="utf-8"))
+
+        # As an earlier version wrote it, but with one limit the user chose.
+        earlier = json.loads(json.dumps(complete))
+        for model in earlier["models"]:
+            for field in proxy.CAPABILITY_FIELDS:
+                del model[field]
+        earlier["models"][0]["maxPromptTokens"] = 100_000
+        path.write_text(json.dumps(earlier), encoding="utf-8")
+
+        proxy.configure(path, 4000)
+
+        complete["models"][0]["maxPromptTokens"] = 100_000
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), complete)
 
     def test_provider_conflict_and_invalid_json_leave_original_untouched(self):
         self.seed_catalog(deployment("astra"))
@@ -491,6 +532,66 @@ class ProxyTests(unittest.TestCase):
             ps.unlink()
 
             self.assertEqual(proxy.azure_credentials(), (endpoint, "test-secret"))
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need privileges on Windows")
+    def test_proxy_and_commands_refuse_the_same_linked_credentials(self):
+        secrets = self.directory.resolve() / "linked"
+        secrets.mkdir()
+        elsewhere = self.directory / "elsewhere.json"
+        elsewhere.write_text(
+            '{"endpoint":"https://first.example", "api_key":"private"}',
+            encoding="utf-8",
+        )
+        link = secrets / "foundry.json"
+        link.symlink_to(elsewhere)
+        # A dangling link must not make either of them fall back to this file.
+        (secrets / "foundry.env.sh").write_text(
+            f"export {proxy.BASE_VAR}=https://old.example\n"
+            f"export {proxy.KEY_VAR}=old-secret\n",
+            encoding="utf-8",
+        )
+
+        with (
+            patch.dict(os.environ, clear=True),
+            patch.object(paths, "secrets", return_value=secrets),
+        ):
+            # Naming the file is a choice, so a link is followed then.
+            self.assertEqual(
+                proxy.azure_credentials(link),
+                ("https://first.example/openai/v1", "private"),
+            )
+            for state in ("live", "dangling"):
+                with self.subTest(state):
+                    with self.assertRaisesRegex(OSError, "Refusing symbolic link"):
+                        proxy.azure_credentials()
+                    with self.assertRaisesRegex(FoundryError, "is not a link"):
+                        foundry_account.read_json_credentials()
+                elsewhere.unlink(missing_ok=True)
+
+    def test_unusable_credentials_are_refused_wherever_they_come_from(self):
+        path = self.directory / "foundry.json"
+        with patch.dict(os.environ, clear=True):
+            with self.assertRaisesRegex(FileNotFoundError, "No Foundry credentials"):
+                proxy.azure_credentials()
+
+            for text, message in (
+                ("[]", "JSON object"),
+                ('{"endpoint":"https://a.example"}', "nonempty Foundry API key"),
+                (
+                    '{"endpoint":"https://a.example","api_key":"a b"}',
+                    "nonempty Foundry API key",
+                ),
+            ):
+                path.write_text(text, encoding="utf-8")
+                for source in (None, path):
+                    with (
+                        self.subTest(text=text, explicit=source is not None),
+                        self.assertRaisesRegex(ValueError, message),
+                    ):
+                        proxy.azure_credentials(source)
+
+            with self.assertRaisesRegex(ValueError, r"legacy \.ps1/\.sh"):
+                proxy.azure_credentials(self.directory / "foundry.txt")
 
     def test_credential_sources_are_never_mixed(self):
         path = self.directory / "foundry.json"
@@ -834,6 +935,34 @@ class ProxyTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, message),
             ):
                 foundry_deployments.effective_config(path, self.directory, endpoint)
+
+    def test_policy_names_that_match_no_deployment_are_reported(self):
+        endpoint = "https://test.example/openai/v1"
+        self.seed_catalog(*mixed_deployments(), endpoint=endpoint)
+        policy = yaml.safe_load(paths.POLICY.read_text(encoding="utf-8"))
+        path = self.directory / "policy.yaml"
+
+        def unmatched(caps, overrides):
+            policy["foundry_sync"] = {"local_caps": caps}
+            policy["foundry_admission"] = {"deployments": overrides}
+            path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+            _, notes = foundry_deployments.effective_config(
+                path, self.directory, endpoint
+            )
+            return [note for note in notes if "no deployment is named" in note]
+
+        # Names ignore case, and a deployment that is no route is still known.
+        self.assertEqual(
+            unmatched({"ASTRA": {"tpm": 1}, "terra": {"rpm": 1}}, {"Astra": {}}), []
+        )
+
+        caps, override = unmatched(
+            {"astra": {"tpm": 1}, "astr": {"tpm": 1}}, {"asta": {"max_queue": 1}}
+        )
+        self.assertIn("foundry_sync.local_caps: no deployment is named 'astr'", caps)
+        self.assertIn(
+            "foundry_admission.deployments: no deployment is named 'asta'", override
+        )
 
     def test_generated_routes_and_policy_leave_retries_to_the_controller(self):
         endpoint = "https://test.example/openai/v1"
