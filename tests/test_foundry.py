@@ -184,7 +184,7 @@ class FoundryTests(unittest.TestCase):
                     "--name",
                     "my-foundry",
                     "--public-ip",
-                    "203.0.113.4",
+                    "8.8.8.8",
                     "--capacity",
                     "12",
                 ]
@@ -198,13 +198,13 @@ class FoundryTests(unittest.TestCase):
         deployment = az.call_args.args[0]
 
         self.assertIn("foundryName=my-foundry", deployment)
-        self.assertIn("allowedPublicIp=203.0.113.4", deployment)
+        self.assertIn("allowedPublicIp=8.8.8.8", deployment)
         self.assertIn("modelCapacity=12", deployment)
         self.assertNotIn("set", deployment)
 
     def test_account_only_is_default_and_uses_incremental_mode(self):
         with mock.patch.object(transport, "az", side_effect=[True, [], None]) as az:
-            status, output = self.cli("deploy", *ACCOUNT, "--public-ip", "203.0.113.4")
+            status, output = self.cli("deploy", *ACCOUNT, "--public-ip", "8.8.8.8")
 
         self.assertEqual(status, 0, output)
         self.assertEqual(
@@ -224,7 +224,7 @@ class FoundryTests(unittest.TestCase):
 
     def test_max_quota_preflights_all_models_and_passes_individual_capacities(self):
         azure = MaxQuotaAzure(json.loads(paths.MODELS.read_bytes()))
-        flags = (*ACCOUNT, "--public-ip", "203.0.113.4", "--max-quota")
+        flags = (*ACCOUNT, "--public-ip", "8.8.8.8", "--max-quota")
 
         with mock.patch.object(transport, "az", side_effect=azure) as az:
             status, output = self.cli("deploy", *flags)
@@ -270,7 +270,7 @@ class FoundryTests(unittest.TestCase):
                 "deploy",
                 *ACCOUNT,
                 "--public-ip",
-                "203.0.113.4",
+                "8.8.8.8",
                 "--max-quota",
                 "--allow-existing-account",
             )
@@ -398,16 +398,18 @@ class FoundryTests(unittest.TestCase):
         self.assertIn("astra: test-model", output)
         self.assertIn("Changed since last sync: astra", output)
 
-    def test_invalid_ip_does_not_run_azure(self):
+    def test_an_address_azure_cannot_see_does_not_run_azure(self):
         with (
             mock.patch.object(transport, "az") as az,
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            result = foundry.main(
-                ["deploy", "--subscription", SUB, "--public-ip", "::1"]
-            )
+            for address in ("::1", "10.0.0.5", "192.168.1.4", "100.64.0.1"):
+                with self.subTest(address):
+                    result = foundry.main(
+                        ["deploy", "--subscription", SUB, "--public-ip", address]
+                    )
+                    self.assertEqual(result, 1)
 
-        self.assertEqual(result, 1)
         az.assert_not_called()
 
     def test_target_switch_and_credential_refresh_atomically_publish_matching_pair(
@@ -492,9 +494,7 @@ class FoundryTests(unittest.TestCase):
                 ["--resource-group", "elsewhere"],
                 ["--subscription", OTHER_SUB, "--name", "other-account"],
             ):
-                status, output = self.cli(
-                    "deploy", *flags, "--public-ip", "203.0.113.4"
-                )
+                status, output = self.cli("deploy", *flags, "--public-ip", "8.8.8.8")
 
                 self.assertEqual(status, 1)
                 self.assertIn("--name", output)
@@ -503,7 +503,7 @@ class FoundryTests(unittest.TestCase):
         self.assertEqual(self.saved()["api_key"], KEYS["key1"])
 
     def test_explicit_existing_account_requires_acknowledgement_before_writes(self):
-        flags = (*ACCOUNT, "--public-ip", "203.0.113.4")
+        flags = (*ACCOUNT, "--public-ip", "8.8.8.8")
 
         with mock.patch.object(
             transport, "az", side_effect=[True, [account()["id"].upper()]]
@@ -1088,7 +1088,7 @@ class DiagnosticsTests(unittest.TestCase):
             raise failure
 
         output = io.StringIO()
-        flags = ["deploy", *ACCOUNT, "--public-ip", "203.0.113.4", *extra]
+        flags = ["deploy", *ACCOUNT, "--public-ip", "8.8.8.8", *extra]
 
         with (
             mock.patch.object(transport, "az", side_effect=azure),

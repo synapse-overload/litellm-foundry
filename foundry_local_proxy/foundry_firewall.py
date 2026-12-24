@@ -104,7 +104,7 @@ def update(
     target = _target(*account)
     if old_ip is not None:
         old_ip = foundry.ipv4(old_ip)
-    new = foundry.egress_ip(public_ip, public=True)
+    new = foundry.egress_ip(public_ip)
     path = _state_path(root, target)
 
     with _locked(path):
