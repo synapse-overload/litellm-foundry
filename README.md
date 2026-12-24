@@ -469,8 +469,11 @@ label is derived and what the evidence was.
   such as reasoning effort are forwarded to Azure; if the deployment does not
   support one, Azure can reject the request. The generated Copilot CLI model
   entries advertise vision, tool calls, thinking, token limits, and reasoning
-  effort levels for the GPT-6.1 and GPT-6.2 models configured here. Other model
-  IDs are left to Copilot's own capability defaults rather than guessed.
+  effort levels for the models pinned in
+  [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json), which
+  holds those values. Other model IDs are left to Copilot's own capability
+  defaults rather than guessed. Running `configure` again adds the values to
+  entries that lack them.
 
 **Optional per-launch provider file:** `configure --providers-file PATH` writes
 to an alternate file. Set `COPILOT_PROVIDERS_CONFIG` to its absolute path only

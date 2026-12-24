@@ -22,6 +22,7 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/foundry_azure.py` | the only place that runs Azure CLI |
 | `foundry_local_proxy/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |
 | `foundry_local_proxy/foundry_deployments.py`, `foundry_local_proxy/foundry_capacity.py` | deployment snapshot and capacity preflight |
+| `foundry_local_proxy/foundry_models.py` | reads the pinned models and what each can do |
 | `foundry_local_proxy/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
 | `foundry_local_proxy/foundry_redirects.py` | keeps Azure credentials from following a redirect to another origin (wraps httpx; fails at startup if httpx changed) |
 | `foundry_local_proxy/foundry_backoff.py` | LiteLLM integration of admission: dispatch, retries, callbacks |

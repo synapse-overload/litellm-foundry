@@ -27,6 +27,7 @@ import yaml
 if TYPE_CHECKING or __package__:
     from . import paths
     from .foundry_deployments import effective_config
+    from .foundry_models import pinned_model
     from .foundry_proxy_server import STATUS_PATH
     from .private_files import _reject_links, atomic_write
     from .proxy_codex import CodexConfigurator
@@ -39,6 +40,7 @@ if TYPE_CHECKING or __package__:
 else:
     # Run directly from the package directory, without the package.
     from foundry_deployments import effective_config
+    from foundry_models import pinned_model
     from foundry_proxy_server import STATUS_PATH
     import paths
     from private_files import _reject_links, atomic_write
@@ -63,29 +65,9 @@ HIDDEN_FROM_COPILOT = {
     "LITELLM_MASTER_KEY",
 }
 
-# What Copilot should know about the models main.bicep deploys. Other model
-# IDs are left to Copilot's own defaults.
-MAX_PROMPT_TOKENS = 922000
-MAX_OUTPUT_TOKENS = 128000
-
-
-def _capabilities(reasoning_efforts: list[str]) -> dict[str, Any]:
-    return {
-        "supports": {
-            "vision": True,
-            "toolCalls": True,
-            "thinking": True,
-            "reasoning_effort": reasoning_efforts,
-        },
-    }
-
-
-MODEL_CAPABILITIES = {
-    "gpt-6.2": _capabilities(["minimal", "low", "medium", "high", "xhigh", "max"]),
-    "gpt-6.1": _capabilities(
-        ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
-    ),
-}
+# What a Copilot model entry says the model can do. Entries written before a
+# profile was known lack these fields; see ``_add_entries``.
+CAPABILITY_FIELDS = ("maxPromptTokens", "maxOutputTokens", "capabilities")
 
 
 # --- Credentials and keys -----------------------------------------------------
@@ -247,6 +229,29 @@ def providers_path() -> Path:
     return Path(override or Path(home) / "providers.json").expanduser()
 
 
+def _capability_fields(model: str) -> dict[str, Any]:
+    """What Copilot should know about a model this project deploys.
+
+    Any other model is left to Copilot's own defaults rather than guessed.
+    """
+    pinned = pinned_model(model)
+    if pinned is None or "reasoning_efforts" not in pinned:
+        return {}
+
+    supports = {
+        "vision": True,
+        "toolCalls": True,
+        "thinking": True,
+        "reasoning_effort": pinned["reasoning_efforts"],
+    }
+    values = (
+        pinned["max_prompt_tokens"],
+        pinned["max_output_tokens"],
+        {"supports": supports},
+    )
+    return dict(zip(CAPABILITY_FIELDS, values, strict=True))
+
+
 def provider_entries(
     url: str, key: list[str], models_by_alias: dict[str, str]
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
@@ -267,13 +272,8 @@ def provider_entries(
             "wireModel": alias,
             "modelId": model,
             "name": f"{model} (Foundry: {alias})",
+            **_capability_fields(model),
         }
-        if capabilities := MODEL_CAPABILITIES.get(model.casefold()):
-            entry.update(
-                maxPromptTokens=MAX_PROMPT_TOKENS,
-                maxOutputTokens=MAX_OUTPUT_TOKENS,
-                capabilities=capabilities,
-            )
         models.append(entry)
 
     return provider, models
@@ -293,7 +293,7 @@ class CopilotConfigurator:
 def _merge_providers(
     path: Path, provider: dict[str, str], models: list[dict[str, Any]]
 ) -> None:
-    """Add this proxy's entries to providers.json without changing existing ones."""
+    """Add this proxy's entries to providers.json, keeping every existing setting."""
     original = path.read_bytes() if path.exists() else None
     document = json.loads(original) if original is not None else {}
     if not isinstance(document, dict):
@@ -328,7 +328,9 @@ def _add_entries(
     """Append the missing entries to ``document[field]``.
 
     Returns whether anything was added. An entry with the same identity but
-    different settings is a conflict, and nothing should be written.
+    different settings is a conflict, and nothing should be written. What a
+    model can do is no conflict: an entry that does not say gets the known
+    values, and one that does keeps its own.
     """
     entries = document.setdefault(field, [])
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
@@ -353,12 +355,21 @@ def _add_entries(
             if matches[0].get("name") == old_name:
                 expected = dict(addition, name=old_name)
 
-        differs = any(matches[0].get(key) != value for key, value in expected.items())
+        differs = any(
+            matches[0].get(key) != value
+            for key, value in expected.items()
+            if key not in CAPABILITY_FIELDS
+        )
         if len(matches) != 1 or differs:
             raise ValueError(
                 f"Conflicting {field} entry for {addition['name']} in {path}. "
                 "Resolve it or choose --providers-file; nothing was written."
             )
+
+        for key in CAPABILITY_FIELDS:
+            if key in addition and key not in matches[0]:
+                matches[0][key] = addition[key]
+                changed = True
 
     return changed
 

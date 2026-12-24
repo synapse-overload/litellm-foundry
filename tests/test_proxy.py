@@ -22,6 +22,7 @@ from foundry_local_proxy import (
     proxy,
     proxy_codex,
 )
+from foundry_local_proxy.foundry_models import pinned_models
 
 
 def deployment(
@@ -191,7 +192,11 @@ class ProxyTests(unittest.TestCase):
         provider, models = proxy.provider_entries(
             proxy.base_url(4000),
             proxy.key_argv(self.key),
-            {"sol": "gpt-6.2", "terra": "gpt-6.1", "other": "gpt-test"},
+            {
+                "sol": "gpt-6.2-sol",
+                "terra": "GPT-6.1-Terra",  # Azure's spelling may differ in case.
+                "other": "gpt-test",
+            },
         )
 
         self.assertEqual(provider["wireApi"], "responses")
@@ -205,13 +210,47 @@ class ProxyTests(unittest.TestCase):
 
         self.assertEqual(
             models[0]["capabilities"]["supports"]["reasoning_effort"],
-            ["minimal", "low", "medium", "high", "xhigh", "max"],
+            ["low", "medium", "high", "xhigh", "max"],
         )
         self.assertEqual(
             models[1]["capabilities"]["supports"]["reasoning_effort"],
-            ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            ["none", "low", "medium", "high", "xhigh", "max"],
         )
         self.assertNotIn("capabilities", models[2])
+
+    def test_every_model_this_project_deploys_has_a_capability_profile(self):
+        pinned = {model["alias"]: model["name"] for model in pinned_models()}
+        _, models = proxy.provider_entries("", [], pinned)
+
+        self.assertEqual([model["id"] for model in models], list(pinned))
+        for model in models:
+            with self.subTest(model["modelId"]):
+                for field in proxy.CAPABILITY_FIELDS:
+                    self.assertTrue(model[field])
+                efforts = model["capabilities"]["supports"]["reasoning_effort"]
+                self.assertIn("medium", efforts)
+
+    def test_configure_completes_an_entry_written_without_capabilities(self):
+        self.seed_catalog(
+            deployment("astra", model="gpt-6.2-astra"),
+            deployment("sol", model="gpt-6.2-sol"),
+        )
+        path = self.directory / "providers.json"
+        proxy.configure(path, 4000)
+        complete = json.loads(path.read_text(encoding="utf-8"))
+
+        # As an earlier version wrote it, but with one limit the user chose.
+        earlier = json.loads(json.dumps(complete))
+        for model in earlier["models"]:
+            for field in proxy.CAPABILITY_FIELDS:
+                del model[field]
+        earlier["models"][0]["maxPromptTokens"] = 100_000
+        path.write_text(json.dumps(earlier), encoding="utf-8")
+
+        proxy.configure(path, 4000)
+
+        complete["models"][0]["maxPromptTokens"] = 100_000
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), complete)
 
     def test_provider_conflict_and_invalid_json_leave_original_untouched(self):
         self.seed_catalog(deployment("astra"))
