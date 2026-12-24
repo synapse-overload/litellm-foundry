@@ -609,7 +609,9 @@ is saved under `.local/foundry-deployments` and applied when the proxy restarts.
 - To deliberately cap traffic below Azure's allocation, set
   `foundry_sync.local_caps` in [`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml),
   keyed by Azure deployment name with `tpm` and/or `rpm`. A local cap never
-  raises an Azure-reported limit and works even if Azure omits that limit.
+  raises an Azure-reported limit and works even if Azure omits that limit. The
+  proxy warns at startup about a name here, or under
+  `foundry_admission.deployments`, that matches no synced deployment.
 - Each unpaused Azure OpenAI deployment that has succeeded and advertises
   Responses API support becomes a route under its Azure deployment name, even
   when multiple deployments use the same base model. Paused, deleted, unhealthy,

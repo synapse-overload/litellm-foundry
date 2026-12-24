@@ -874,6 +874,34 @@ class ProxyTests(unittest.TestCase):
             ):
                 foundry_deployments.effective_config(path, self.directory, endpoint)
 
+    def test_policy_names_that_match_no_deployment_are_reported(self):
+        endpoint = "https://test.example/openai/v1"
+        self.seed_catalog(*mixed_deployments(), endpoint=endpoint)
+        policy = yaml.safe_load(paths.POLICY.read_text(encoding="utf-8"))
+        path = self.directory / "policy.yaml"
+
+        def unmatched(caps, overrides):
+            policy["foundry_sync"] = {"local_caps": caps}
+            policy["foundry_admission"] = {"deployments": overrides}
+            path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+            _, notes = foundry_deployments.effective_config(
+                path, self.directory, endpoint
+            )
+            return [note for note in notes if "no deployment is named" in note]
+
+        # Names ignore case, and a deployment that is no route is still known.
+        self.assertEqual(
+            unmatched({"ASTRA": {"tpm": 1}, "terra": {"rpm": 1}}, {"Astra": {}}), []
+        )
+
+        caps, override = unmatched(
+            {"astra": {"tpm": 1}, "astr": {"tpm": 1}}, {"asta": {"max_queue": 1}}
+        )
+        self.assertIn("foundry_sync.local_caps: no deployment is named 'astr'", caps)
+        self.assertIn(
+            "foundry_admission.deployments: no deployment is named 'asta'", override
+        )
+
     def test_generated_routes_and_policy_leave_retries_to_the_controller(self):
         endpoint = "https://test.example/openai/v1"
         self.seed_catalog(*mixed_deployments(), endpoint=endpoint)
