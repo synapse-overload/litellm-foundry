@@ -447,6 +447,8 @@ label is derived and what the evidence was.
   **as a pair** if either is set. With neither set, it looks in `.secrets` for
   `foundry.json`, then `foundry.env.ps1`, then `foundry.env.sh`. The old files
   are read as data, never executed. An existing working key needs no lookup.
+  A symbolic link is followed only when named with `--credentials`; the proxy and
+  `foundry` both refuse one in place of a saved credentials file.
 - The [Foundry CLI](#optional-azure-operations) saves the selected account, endpoint,
   and upstream key together in a private `foundry.json`. Older JSON files with just
   `endpoint` and `api_key` still work. After switching accounts or refreshing a key,

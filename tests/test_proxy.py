@@ -16,12 +16,14 @@ from unittest.mock import Mock, patch
 import yaml
 
 from foundry_local_proxy import (
+    foundry_account,
     foundry_deployments,
     foundry_proxy_server,
     paths,
     proxy,
     proxy_codex,
 )
+from foundry_local_proxy.foundry_azure import FoundryError
 from foundry_local_proxy.foundry_models import pinned_models
 
 
@@ -530,6 +532,66 @@ class ProxyTests(unittest.TestCase):
             ps.unlink()
 
             self.assertEqual(proxy.azure_credentials(), (endpoint, "test-secret"))
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need privileges on Windows")
+    def test_proxy_and_commands_refuse_the_same_linked_credentials(self):
+        secrets = self.directory.resolve() / "linked"
+        secrets.mkdir()
+        elsewhere = self.directory / "elsewhere.json"
+        elsewhere.write_text(
+            '{"endpoint":"https://first.example", "api_key":"private"}',
+            encoding="utf-8",
+        )
+        link = secrets / "foundry.json"
+        link.symlink_to(elsewhere)
+        # A dangling link must not make either of them fall back to this file.
+        (secrets / "foundry.env.sh").write_text(
+            f"export {proxy.BASE_VAR}=https://old.example\n"
+            f"export {proxy.KEY_VAR}=old-secret\n",
+            encoding="utf-8",
+        )
+
+        with (
+            patch.dict(os.environ, clear=True),
+            patch.object(paths, "secrets", return_value=secrets),
+        ):
+            # Naming the file is a choice, so a link is followed then.
+            self.assertEqual(
+                proxy.azure_credentials(link),
+                ("https://first.example/openai/v1", "private"),
+            )
+            for state in ("live", "dangling"):
+                with self.subTest(state):
+                    with self.assertRaisesRegex(OSError, "Refusing symbolic link"):
+                        proxy.azure_credentials()
+                    with self.assertRaisesRegex(FoundryError, "is not a link"):
+                        foundry_account.read_json_credentials()
+                elsewhere.unlink(missing_ok=True)
+
+    def test_unusable_credentials_are_refused_wherever_they_come_from(self):
+        path = self.directory / "foundry.json"
+        with patch.dict(os.environ, clear=True):
+            with self.assertRaisesRegex(FileNotFoundError, "No Foundry credentials"):
+                proxy.azure_credentials()
+
+            for text, message in (
+                ("[]", "JSON object"),
+                ('{"endpoint":"https://a.example"}', "nonempty Foundry API key"),
+                (
+                    '{"endpoint":"https://a.example","api_key":"a b"}',
+                    "nonempty Foundry API key",
+                ),
+            ):
+                path.write_text(text, encoding="utf-8")
+                for source in (None, path):
+                    with (
+                        self.subTest(text=text, explicit=source is not None),
+                        self.assertRaisesRegex(ValueError, message),
+                    ):
+                        proxy.azure_credentials(source)
+
+            with self.assertRaisesRegex(ValueError, r"legacy \.ps1/\.sh"):
+                proxy.azure_credentials(self.directory / "foundry.txt")
 
     def test_credential_sources_are_never_mixed(self):
         path = self.directory / "foundry.json"

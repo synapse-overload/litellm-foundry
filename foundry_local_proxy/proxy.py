@@ -34,8 +34,12 @@ if TYPE_CHECKING or __package__:
     from .upstream_credentials import (
         BASE_VAR,
         KEY_VAR,
-        legacy_pair,
+        LEGACY_FILES,
+        SAVED_FILE,
+        read_credentials,
         responses_endpoint,
+        saved_credentials,
+        valid_key,
     )
 else:
     # Run directly from the package directory, without the package.
@@ -45,14 +49,21 @@ else:
     import paths
     from private_files import _reject_links, atomic_write
     from proxy_codex import CodexConfigurator
-    from upstream_credentials import BASE_VAR, KEY_VAR, legacy_pair, responses_endpoint
+    from upstream_credentials import (
+        BASE_VAR,
+        KEY_VAR,
+        LEGACY_FILES,
+        SAVED_FILE,
+        read_credentials,
+        responses_endpoint,
+        saved_credentials,
+        valid_key,
+    )
 
 
 HOST = "127.0.0.1"
 PROVIDER = "litellm"
 STARTUP_TIMEOUT_SECONDS = 60
-
-CREDENTIAL_FILES = ("foundry.json", "foundry.env.ps1", "foundry.env.sh")
 
 # Variables that must not leak from this shell into a managed Copilot session.
 # Every COPILOT_PROVIDER_* variable is removed as well.
@@ -82,47 +93,28 @@ def azure_credentials(path: Path | None = None) -> tuple[str, str]:
     """Return the upstream (endpoint, key).
 
     An explicit file wins, then the environment variables, then the first file
-    found in .secrets.
+    found in .secrets. Only an explicit file may be a link: naming it is a
+    choice, whereas one found in .secrets was not put there by this project.
     """
-    if path is None and (BASE_VAR in os.environ or KEY_VAR in os.environ):
-        endpoint, key = os.getenv(BASE_VAR), os.getenv(KEY_VAR)
+    data: dict[str, Any] | None
+    if path is not None:
+        data = read_credentials(path)
+    elif BASE_VAR in os.environ or KEY_VAR in os.environ:
+        data = {"endpoint": os.getenv(BASE_VAR), "api_key": os.getenv(KEY_VAR)}
     else:
-        if path is None:
-            path = _find_credentials_file()
-        endpoint, key = _read_credentials_file(path)
+        data = saved_credentials(paths.secrets(), (SAVED_FILE, *LEGACY_FILES))
+        if data is None:
+            raise FileNotFoundError(
+                "No Foundry credentials. Run the credentials helper or set "
+                f"{BASE_VAR} and {KEY_VAR} for this process."
+            )
 
-    if not isinstance(key, str) or not key or any(c.isspace() for c in key):
+    key = data.get("api_key")
+    if not valid_key(key):
         raise ValueError(
             "A nonempty Foundry API key and its matching endpoint are required."
         )
-    return responses_endpoint(endpoint), key
-
-
-def _find_credentials_file() -> Path:
-    for name in CREDENTIAL_FILES:
-        candidate = paths.secrets() / name
-        if candidate.is_file():
-            return candidate
-
-    raise FileNotFoundError(
-        "No Foundry credentials. Run the credentials helper or set "
-        f"{BASE_VAR} and {KEY_VAR} for this process."
-    )
-
-
-def _read_credentials_file(path: Path) -> tuple[Any, Any]:
-    if path.suffix in (".ps1", ".sh"):
-        return legacy_pair(path)
-
-    if path.suffix != ".json":
-        raise ValueError("Expected a credentials JSON or legacy .ps1/.sh file.")
-
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict):
-        raise ValueError(
-            "Expected a credentials JSON object with endpoint and api_key."
-        )
-    return data.get("endpoint"), data.get("api_key")
+    return responses_endpoint(data.get("endpoint")), str(key)
 
 
 def proxy_key(path: Path, *, create: bool = False) -> str:

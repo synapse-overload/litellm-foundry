@@ -32,6 +32,7 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |
 | `foundry_local_proxy/foundry_counting.py` | bounded worker threads that count large request bodies |
 | `foundry_local_proxy/foundry_budget.py`, `foundry_local_proxy/foundry_estimate.py`, `foundry_local_proxy/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
+| `foundry_local_proxy/upstream_credentials.py` | which files hold the upstream credentials and what makes them usable, for the proxy and the commands |
 | `foundry_local_proxy/paths.py` | where the bundled files are and where state is kept; no other module builds these paths |
 | `foundry_local_proxy/data/` | files shipped in the wheel: `main.bicep` and the pinned `foundry-models.json`, and the LiteLLM policy |
 | `docs/admission-control.md` | why admission control works the way it does |

@@ -1,12 +1,69 @@
-"""Normalize Foundry URLs and read legacy credentials without executing them."""
+"""The rules for upstream credentials, shared by the proxy and the commands.
 
+Which files hold them, how each is read (legacy scripts are never executed),
+and what a usable key and endpoint look like. Errors are plain ``OSError`` and
+``ValueError``; each caller words them for its own user.
+"""
+
+from collections.abc import Iterable
+import json
 from pathlib import Path
 import re
 import shlex
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING or __package__:
+    from .private_files import _reject_links
+else:
+    # Run directly from the package directory, without the package.
+    from private_files import _reject_links
 
 BASE_VAR = "AZURE_OPENAI_BASE_URL"
 KEY_VAR = "AZURE_OPENAI_API_KEY"
+
+# The files kept in the state directory's .secrets, in order of preference. The
+# commands write only the first; older versions left the scripts behind.
+SAVED_FILE = "foundry.json"
+LEGACY_FILES = ("foundry.env.ps1", "foundry.env.sh")
+
+
+def valid_key(key: object) -> bool:
+    """Whether a value looks like an API key: nonempty text without whitespace."""
+    return isinstance(key, str) and bool(key) and not any(c.isspace() for c in key)
+
+
+def saved_credentials(directory: Path, names: Iterable[str]) -> dict[str, Any] | None:
+    """Read the first of these files that exists, or return None.
+
+    These are files this project manages, so a link in their place is refused
+    even when it leads nowhere: it could supply someone else's endpoint.
+    """
+    for name in names:
+        path = directory / name
+        try:
+            _reject_links(path)
+            return read_credentials(path)
+        except FileNotFoundError:
+            continue
+    return None
+
+
+def read_credentials(path: Path) -> dict[str, Any]:
+    """Read a credentials file; ``endpoint`` and ``api_key`` are still unchecked."""
+    if path.suffix in (".ps1", ".sh"):
+        endpoint, key = legacy_pair(path)
+        return {"endpoint": endpoint, "api_key": key}
+
+    if path.suffix != ".json":
+        raise ValueError("Expected a credentials JSON or legacy .ps1/.sh file.")
+
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(
+            "Expected a credentials JSON object with endpoint and api_key."
+        )
+    return data
 
 
 def responses_endpoint(endpoint: object) -> str:

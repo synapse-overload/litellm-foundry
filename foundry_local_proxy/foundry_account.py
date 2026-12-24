@@ -2,7 +2,6 @@
 
 import argparse
 from dataclasses import dataclass
-import json
 from pathlib import Path
 import re
 import secrets
@@ -13,13 +12,13 @@ from uuid import UUID
 if TYPE_CHECKING or __package__:
     from . import foundry_azure, paths
     from .foundry_azure import FoundryError
-    from .private_files import _reject_links
+    from .upstream_credentials import SAVED_FILE, saved_credentials
 else:
     # Run directly from the package directory, without the package.
     import foundry_azure
     from foundry_azure import FoundryError
     import paths
-    from private_files import _reject_links
+    from upstream_credentials import SAVED_FILE, saved_credentials
 
 
 DEFAULT_GROUP = "rg-litellm-foundry"
@@ -61,25 +60,19 @@ def group_value(value: object) -> str:
 
 
 def credentials_path() -> Path:
-    return paths.secrets() / "foundry.json"
+    return paths.secrets() / SAVED_FILE
 
 
 def read_json_credentials() -> dict[str, Any] | None:
     """Return the saved credentials, or None if there is no file."""
     path = credentials_path()
     try:
-        _reject_links(path)
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return None
+        return saved_credentials(path.parent, [path.name])
     except (OSError, ValueError):
         raise FoundryError(
-            "Cannot read local Foundry credentials; check the private JSON file."
+            "Cannot read local Foundry credentials; check that the private file "
+            "holds a JSON object and is not a link."
         ) from None
-
-    if not isinstance(data, dict):
-        raise FoundryError("Local Foundry credentials must be a JSON object.")
-    return data
 
 
 def selected_target(data: dict[str, Any] | None) -> Target | None:
