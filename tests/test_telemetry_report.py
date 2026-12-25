@@ -7,10 +7,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from foundry_local_proxy import paths, proxy
-from foundry_local_proxy import telemetry_writer as writer
-from foundry_local_proxy.telemetry_replay import Request, simulate
-from foundry_local_proxy.telemetry_report import Event, _budget, _summary, _timeline
+from mintweir import paths, proxy
+from mintweir import telemetry_writer as writer
+from mintweir.telemetry_replay import Request, simulate
+from mintweir.telemetry_report import Event, _budget, _summary, _timeline
 
 
 class ReportTests(unittest.TestCase):

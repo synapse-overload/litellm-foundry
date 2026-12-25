@@ -21,7 +21,7 @@ from azure.identity import (
 )
 import requests
 
-from foundry_local_proxy import foundry, foundry_azure, foundry_login, paths
+from mintweir import foundry, foundry_azure, foundry_login, paths
 
 SUB = "12345678-1234-1234-1234-123456789abc"
 GROUP = f"/subscriptions/{SUB}/resourceGroups/rg"
@@ -168,9 +168,7 @@ class RequestTests(unittest.TestCase):
         self.credential.get_token.side_effect = ClientAuthenticationError("SECRET")
         session = self.azure()
 
-        with self.assertRaisesRegex(
-            foundry.FoundryError, "foundry-local-proxy login"
-        ) as error:
+        with self.assertRaisesRegex(foundry.FoundryError, "mintweir login") as error:
             self.read()
 
         self.assertEqual(session.sent, [])
@@ -374,9 +372,7 @@ class LoginTests(unittest.TestCase):
         path.parent.mkdir()
         for text in ("not json", "[]", '{"method": "device-code"}'):
             path.write_text(text, encoding="utf-8")
-            with self.assertRaisesRegex(
-                foundry.FoundryError, "run 'foundry-local-proxy login'"
-            ):
+            with self.assertRaisesRegex(foundry.FoundryError, "run 'mintweir login'"):
                 foundry_login.credential(SUB)
 
 

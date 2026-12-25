@@ -1,3 +1,0 @@
-# The account that runs the proxy, and the group whose members may use it.
-u foundry-local-proxy - "Foundry local proxy" /var/lib/foundry-local-proxy
-g foundry-proxy-users -

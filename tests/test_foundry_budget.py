@@ -2,9 +2,9 @@ import math
 import random
 import unittest
 
-from foundry_local_proxy import foundry_budget
-from foundry_local_proxy.foundry_budget import DeploymentBudget
-from foundry_local_proxy.foundry_ratelimit import RateLimitHeaders
+from mintweir import foundry_budget
+from mintweir.foundry_budget import DeploymentBudget
+from mintweir.foundry_ratelimit import RateLimitHeaders
 
 FLOW = "-"
 

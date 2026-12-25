@@ -12,7 +12,7 @@ from unittest import mock
 
 import yaml
 
-from foundry_local_proxy import (
+from mintweir import (
     foundry,
     foundry_account,
     foundry_capacity,
@@ -23,7 +23,7 @@ from foundry_local_proxy import (
     paths,
     private_files,
 )
-from foundry_local_proxy import (
+from mintweir import (
     foundry_azure as transport,
 )
 
@@ -736,7 +736,7 @@ class FoundryTests(unittest.TestCase):
             status, output = self.cli("rotate-key", "--slot", "key1", "--yes")
 
         self.assertEqual(status, 1)
-        self.assertIn("foundry-local-proxy credentials", output)
+        self.assertIn("mintweir credentials", output)
         self.assertNotIn("test-secret-write-error", output)
         self.assertEqual(self.saved()["api_key"], updated["key2"])
 

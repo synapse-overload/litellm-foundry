@@ -7,7 +7,7 @@ design and its reasons are in [admission-control.md](admission-control.md).
 
 ## How rate limiting works
 
-An [admission controller](../foundry_local_proxy/foundry_admission.py) decides when
+An [admission controller](../mintweir/foundry_admission.py) decides when
 each Responses or Chat Completions request may go to Azure. Each deployment has its
 own budget, queue and counters, so one full queue never holds up another.
 
@@ -33,7 +33,7 @@ own budget, queue and counters, so one full queue never holds up another.
   claim the same capacity, and replaced by Azure's reported usage when the response
   completes. The whole reservation is kept for a response without usage, a client
   that disconnects mid-stream, a timeout or a server error, because Azure may have
-  used it. It still stops counting after 61 seconds, although `foundry-local-proxy status` lists it
+  used it. It still stops counting after 61 seconds, although `mintweir status` lists it
   as active until the request ends, or for 30 minutes if nothing reports its end.
 - **Azure's headers.** The `x-ratelimit-*` headers of a response adjust the budget
   before any capacity it frees goes to a waiting request; an older response never
@@ -116,7 +116,7 @@ An exported config run with the stock `litellm` command has none of this behavio
 ### Settings
 
 The optional `foundry_admission` section in
-[`litellm.policy.yaml`](../foundry_local_proxy/data/litellm.policy.yaml) sets the wait
+[`litellm.policy.yaml`](../mintweir/data/litellm.policy.yaml) sets the wait
 limit, `max_retries` (0 to 100), queue size, output reservation policy (`observed`,
 `maximum` or `none`), safety margin, short RPM windows and per-deployment context
 limits. It is validated at startup. `max_wait_seconds: 0` sends what fits at once and
@@ -128,7 +128,7 @@ headers, as external traffic.
 
 ## Diagnostics
 
-`foundry-local-proxy status` prints each deployment's configured and effective limits, local
+`mintweir status` prints each deployment's configured and effective limits, local
 and Azure-reported remaining capacity, queue depth and wait times, active reservations,
 estimator accuracy, and counters such as 429 kinds, cancellations and continuations. It
 takes the same `--port` and `--existing-proxy-key` options as `check`. Local usage
@@ -152,13 +152,13 @@ The proxy logs refusals and 429s as JSON on stderr. Set
 had to queue and their admission, `DEBUG` also those admitted at once and every
 settlement. Logs and diagnostics contain counts and codes only, never prompts or keys.
 
-For the service, set it with `sudo systemctl edit foundry-local-proxy`, as shown for telemetry below,
-and read the log with `sudo journalctl -u foundry-local-proxy`.
+For the service, set it with `sudo systemctl edit mintweir`, as shown for telemetry below,
+and read the log with `sudo journalctl -u mintweir`.
 
 ## Local performance telemetry
 
-Telemetry is off by default. To record the service, run `sudo systemctl edit foundry-local-proxy`,
-add these lines, and restart it with `sudo systemctl restart foundry-local-proxy`:
+Telemetry is off by default. To record the service, run `sudo systemctl edit mintweir`,
+add these lines, and restart it with `sudo systemctl restart mintweir`:
 
 ```ini
 [Service]
@@ -173,10 +173,10 @@ proxy instead: `export FOUNDRY_TELEMETRY=1`, or `$env:FOUNDRY_TELEMETRY = '1'` i
 Read the data without credentials or Azure calls. Only the service and root can read the recordings:
 
 ```text
-sudo foundry-local-proxy watch --by-deployment --last 15m
-sudo foundry-local-proxy stats --last 24h --by-deployment --compare-runs
-sudo foundry-local-proxy report --last 7d --by-deployment --compare-runs
-sudo foundry-local-proxy replay --margin 0.10 --output-scale 0.5
+sudo mintweir watch --by-deployment --last 15m
+sudo mintweir stats --last 24h --by-deployment --compare-runs
+sudo mintweir report --last 7d --by-deployment --compare-runs
+sudo mintweir replay --margin 0.10 --output-scale 0.5
 ```
 
 `watch` refreshes every five seconds until interrupted. `report` writes a standalone
@@ -204,7 +204,7 @@ changing policy.
 ## Response outcomes
 
 The proxy also names what each response was. This is observation only: it never changes
-what a client receives, a retry or a charge. The counters are always in `foundry-local-proxy status`;
+what a client receives, a retry or a charge. The counters are always in `mintweir status`;
 with telemetry on, each completed request also gets `result`, `failure` and
 `partial_output` fields, and `proxy stats` and `proxy report` add a `Results` line.
 Records from earlier versions have no result and are left out of it.

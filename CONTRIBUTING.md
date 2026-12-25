@@ -21,12 +21,12 @@ documents above.
 ## The system-wide installation
 
 The deb and RPM packages install the files in `packaging/systemd`. They run the proxy as a
-system service, from `/var/lib/foundry-local-proxy`, under its own account.
+system service, from `/var/lib/mintweir`, under its own account.
 
 | File in the state directory | Who can read it, besides root |
 | --- | --- |
 | `.secrets/foundry.json`, the Azure key | the service |
-| `.secrets/proxy.key`, the port and endpoint, the deployment snapshot | the service and members of `foundry-proxy-users` |
+| `.secrets/proxy.key`, the port and endpoint, the deployment snapshot | the service and members of `mintweir-users` |
 | `.secrets/azure-login.json`, the Azure sign-in, and everything else | nobody |
 
 - **Root owns the configuration.** The service can write only its telemetry, so a fault in the
@@ -36,10 +36,10 @@ system service, from `/var/lib/foundry-local-proxy`, under its own account.
 - **The service never changes the firewall.** That needs the Azure sign-in, which it cannot read.
 - **`Type=notify`:** the proxy tells systemd when its port accepts connections. LiteLLM can take
   over half a minute to load on a small computer.
-- **Containers** without systemd run the same `setup`, then `foundry-local-proxy start` in the
+- **Containers** without systemd run the same `setup`, then `mintweir start` in the
   foreground.
 
-`systemd-analyze security --offline=true packaging/systemd/foundry-local-proxy.service` rates the
+`systemd-analyze security --offline=true packaging/systemd/mintweir.service` rates the
 unit's sandbox.
 
 ## The packages
@@ -53,8 +53,8 @@ uv run packaging/build.py --nfpm PATH_TO_NFPM
 
 | Package | Contents | Changes |
 | --- | --- | --- |
-| `foundry-local-proxy-runtime`, about 200 MB | Python and the locked dependencies, in `/usr/lib/foundry-local-proxy` | when `uv.lock` or the build script changes |
-| `foundry-local-proxy`, under 1 MB | the proxy, its command and its service | with every release |
+| `mintweir-runtime`, about 200 MB | Python and the locked dependencies, in `/usr/lib/mintweir` | when `uv.lock` or the build script changes |
+| `mintweir`, under 1 MB | the proxy, its command and its service | with every release |
 
 - **The proxy requires the exact runtime it was built with**, because it relies on internals of one
   LiteLLM version. The runtime's version is LiteLLM's, followed by the time of its last change.
@@ -94,7 +94,7 @@ ships, with the [Bicep](https://github.com/Azure/bicep/releases) version pinned 
 [`ci.yml`](.github/workflows/ci.yml), which compares the two:
 
 ```sh
-cd foundry_local_proxy/data && bicep build main.bicep --stdout > main.json
+cd mintweir/data && bicep build main.bicep --stdout > main.json
 ```
 
 ```text

@@ -6,7 +6,7 @@
 set -eu
 
 packages=$1
-state=/var/lib/foundry-local-proxy
+state=/var/lib/mintweir
 work=$(mktemp -d)
 chmod 755 "$work"
 
@@ -20,7 +20,7 @@ if command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     architecture=$(dpkg --print-architecture)
     install() { apt-get install -qq -y --reinstall "$packages"/*_"$architecture".deb >/dev/null; }
-    remove() { apt-get remove -qq -y foundry-local-proxy >/dev/null; }
+    remove() { apt-get remove -qq -y mintweir >/dev/null; }
     apt-get update -qq
 elif command -v zypper >/dev/null; then
     architecture=$(uname -m)
@@ -28,24 +28,24 @@ elif command -v zypper >/dev/null; then
         zypper --quiet --non-interactive install --force --allow-unsigned-rpm \
             "$packages"/*."$architecture".rpm >/dev/null
     }
-    remove() { zypper --quiet --non-interactive remove foundry-local-proxy >/dev/null; }
+    remove() { zypper --quiet --non-interactive remove mintweir >/dev/null; }
 else
     architecture=$(uname -m)
     install() {
         action=install
-        ! rpm -q foundry-local-proxy >/dev/null || action=reinstall
+        ! rpm -q mintweir >/dev/null || action=reinstall
         dnf -q -y "$action" "$packages"/*."$architecture".rpm >/dev/null
     }
-    remove() { dnf -q -y remove foundry-local-proxy >/dev/null; }
+    remove() { dnf -q -y remove mintweir >/dev/null; }
     command -v runuser >/dev/null || dnf -q -y install util-linux >/dev/null
 fi
 
 wait_until_ready() {
     waited=0
-    until foundry-local-proxy check >/dev/null 2>&1; do
+    until mintweir check >/dev/null 2>&1; do
         waited=$((waited + 1))
         if [ "$waited" -ge 90 ]; then
-            foundry-local-proxy check >&2 || true
+            mintweir check >&2 || true
             [ ! -e "$work/log" ] || tail -n 50 "$work/log" >&2
             fail "the proxy did not become ready"
         fi
@@ -55,9 +55,9 @@ wait_until_ready() {
 
 say "Install"
 install
-getent passwd foundry-local-proxy >/dev/null || fail "no service account"
-getent group foundry-proxy-users >/dev/null || fail "no group for users"
-if with_systemd && systemctl is-active foundry-local-proxy; then
+getent passwd mintweir >/dev/null || fail "no service account"
+getent group mintweir-users >/dev/null || fail "no group for users"
+if with_systemd && systemctl is-active mintweir; then
     fail "the service runs before setup"
 fi
 
@@ -72,71 +72,71 @@ cat >"$work/snapshot.json" <<JSON
   "limits": {"tpm": 1000}}}}
 JSON
 set_up() {
-    foundry-local-proxy setup --endpoint https://my-foundry.openai.azure.com \
+    mintweir setup --endpoint https://my-foundry.openai.azure.com \
         --key-file "$work/key" --snapshot "$work/snapshot.json" --port 4100
 }
 set_up
 
 if with_systemd; then
-    systemctl is-active foundry-local-proxy
-    systemctl is-enabled foundry-local-proxy
-    [ "$(ps -o user= -p "$(systemctl show -P MainPID foundry-local-proxy)" | cut -c1-7)" = foundry ] ||
+    systemctl is-active mintweir
+    systemctl is-enabled mintweir
+    [ "$(ps -o user= -p "$(systemctl show -P MainPID mintweir)")" = mintweir ] ||
         fail "the service does not run under its own account"
 else
     # With the account and groups of the unit. Without -g, the first group after
     # -G would replace the account's own, which may read the model key.
-    runuser -u foundry-local-proxy -g foundry-local-proxy -G foundry-proxy-users -- \
-        env HOME=/tmp foundry-local-proxy start >"$work/log" 2>&1 &
+    runuser -u mintweir -g mintweir -G mintweir-users -- \
+        env HOME=/tmp mintweir start >"$work/log" 2>&1 &
 fi
 wait_until_ready
-foundry-local-proxy check
+mintweir check
 
 say "Access"
 useradd -m member
 useradd -m stranger
-usermod -aG foundry-proxy-users member
+usermod -aG mintweir-users member
 echo '{}' >"$state/.secrets/azure-login.json"
 chmod 600 "$state/.secrets/azure-login.json"
 
-as member foundry-local-proxy check
-as member foundry-local-proxy configure
+as member mintweir check
+as member mintweir configure
 as member grep -q astra /home/member/.copilot/providers.json
 refused as member cat "$state/.secrets/foundry.json"
 refused as member cat "$state/.secrets/azure-login.json"
-refused as member foundry-local-proxy setup --endpoint x
+refused as member mintweir setup --endpoint x
 grep -q sudo "$work/refused" || fail "no hint about sudo"
 
-refused as stranger foundry-local-proxy check
-grep -q foundry-proxy-users "$work/refused" || fail "no hint about the group"
+refused as stranger mintweir check
+grep -q mintweir-users "$work/refused" || fail "no hint about the group"
 refused as stranger cat "$state/.secrets/proxy.key"
 refused as stranger ls "$state/.secrets"
 
-as foundry-local-proxy cat "$state/.secrets/foundry.json" >/dev/null
-refused as foundry-local-proxy cat "$state/.secrets/azure-login.json"
-refused as foundry-local-proxy touch "$state/.secrets/new"
-refused as foundry-local-proxy touch "$state/.local/new"
-refused as foundry-local-proxy touch /usr/lib/foundry-local-proxy/new
+as mintweir cat "$state/.secrets/foundry.json" >/dev/null
+refused as mintweir cat "$state/.secrets/azure-login.json"
+refused as mintweir touch "$state/.secrets/new"
+refused as mintweir touch "$state/.local/new"
+refused as mintweir touch /usr/lib/mintweir/new
 
 say "Install again, as an upgrade does"
 key=$(cksum <"$state/.secrets/proxy.key")
 install
 [ "$key" = "$(cksum <"$state/.secrets/proxy.key")" ] || fail "the local key changed"
 if with_systemd; then
-    systemctl is-active foundry-local-proxy || fail "the upgrade stopped the service"
+    systemctl is-active mintweir || fail "the upgrade stopped the service"
     wait_until_ready
-    as member foundry-local-proxy check
+    as member mintweir check
 fi
 
 say "Remove"
 remove
-if with_systemd && systemctl is-active foundry-local-proxy; then
+if with_systemd && systemctl is-active mintweir; then
     fail "the service outlived its package"
 fi
-[ ! -e /usr/bin/foundry-local-proxy ] || fail "the command was left behind"
+[ ! -e /usr/bin/mintweir ] || fail "the command was left behind"
 [ -e "$state/.secrets/foundry.json" ] || fail "removal deleted the settings"
 
 if command -v apt-get >/dev/null; then
-    apt-get purge -qq -y foundry-local-proxy >/dev/null
+    apt-get purge -qq -y mintweir >/dev/null
     [ ! -e "$state" ] || fail "purge kept the keys"
 fi
 

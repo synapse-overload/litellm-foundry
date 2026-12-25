@@ -104,7 +104,7 @@ def _account(args: argparse.Namespace, subscriptions: list[tuple[str, str]]) -> 
     elif not subscriptions:
         raise FoundryError(
             "This sign-in has no enabled subscription. Sign in with another account, "
-            "or name its organization: 'foundry-local-proxy login --tenant TENANT_ID'."
+            "or name its organization: 'mintweir login --tenant TENANT_ID'."
         )
     elif len(subscriptions) == 1:
         subscription = subscriptions[0][0]
@@ -125,7 +125,7 @@ def _account(args: argparse.Namespace, subscriptions: list[tuple[str, str]]) -> 
     if not accounts:
         raise FoundryError(
             "No matching Foundry account in this subscription. "
-            "Create one with 'foundry-local-proxy deploy', then run setup again."
+            "Create one with 'mintweir deploy', then run setup again."
         )
     if len(accounts) == 1:
         return next(iter(accounts.values()))

@@ -51,10 +51,10 @@ the router does.
 
 **Here:**
 
-- `foundry-local-proxy start` runs it on `127.0.0.1` with a local key. Your Azure key stays on its far side.
+- `mintweir start` runs it on `127.0.0.1` with a local key. Your Azure key stays on its far side.
 - Always one worker: the rate-limit accounting lives in that process's memory.
 - `cancel_on_disconnect` is on, so a closed session leaves the queue.
-- Added: `/foundry/admission`, which `foundry-local-proxy status` reads. Blocked: WebSockets, which would
+- Added: `/foundry/admission`, which `mintweir status` reads. Blocked: WebSockets, which would
   bypass the controller.
 
 ## 2. Configuration file
@@ -74,7 +74,7 @@ the router does.
 flowchart TB
     policy["litellm.policy.yaml<br/>behavior, local caps"]
     snapshot["Azure snapshot<br/>deployments, limits"]
-    generate["foundry-local-proxy start<br/>combines both"]
+    generate["mintweir start<br/>combines both"]
     config["litellm.yaml<br/>temporary, no keys"]
     server["Proxy server"]
 
@@ -86,8 +86,8 @@ flowchart TB
     class policy,snapshot,generate ours
 ```
 
-- Change behavior in the [policy](../foundry_local_proxy/data/litellm.policy.yaml); change
-  models with `foundry-local-proxy sync-deployments`. Restart the proxy after either.
+- Change behavior in the [policy](../mintweir/data/litellm.policy.yaml); change
+  models with `mintweir sync-deployments`. Restart the proxy after either.
 - `foundry_sync` and `foundry_admission` are this project's sections, not LiteLLM's. The
   LiteLLM documentation does not mention them.
 
@@ -272,7 +272,7 @@ flowchart TB
 ## Where this project hooks in
 
 For developers. Everything is installed by
-[`foundry_proxy_server.py`](../foundry_local_proxy/foundry_proxy_server.py) before the server starts.
+[`foundry_proxy_server.py`](../mintweir/foundry_proxy_server.py) before the server starts.
 
 | LiteLLM part | Method | Why |
 | --- | --- | --- |
@@ -296,8 +296,8 @@ The proxy refuses to start. Set `foundry_admission.max_retries` instead (part 5)
 <details>
 <summary>You created a deployment in Azure, but it is not in <code>/model</code>. Why?</summary>
 
-Routes come from the snapshot. Run `foundry-local-proxy sync-deployments`, restart the proxy, then run
-`foundry-local-proxy configure` (part 2).
+Routes come from the snapshot. Run `mintweir sync-deployments`, restart the proxy, then run
+`mintweir configure` (part 2).
 </details>
 
 <details>

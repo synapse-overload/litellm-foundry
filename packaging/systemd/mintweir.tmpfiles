@@ -1,0 +1,7 @@
+# Root owns the configuration. The 0711 directories can be entered but not
+# listed; each file in them says who may read it (see system_state.py).
+d /var/lib/mintweir                            0755 root                root
+d /var/lib/mintweir/.secrets                   0711 root                root
+d /var/lib/mintweir/.local                     0711 root                root
+d /var/lib/mintweir/.local/foundry-deployments 0750 root                mintweir-users
+d /var/lib/mintweir/.local/telemetry           0750 mintweir mintweir

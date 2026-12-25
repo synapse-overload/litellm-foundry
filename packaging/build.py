@@ -2,8 +2,8 @@
 
 There are two packages, so that an update of the proxy stays small:
 
-- ``foundry-local-proxy-runtime`` holds Python and the locked dependencies.
-- ``foundry-local-proxy`` holds the proxy, its command and its service. It needs
+- ``mintweir-runtime`` holds Python and the locked dependencies.
+- ``mintweir`` holds the proxy, its command and its service. It needs
   exactly the runtime it was built with, because the proxy relies on internals
   of one LiteLLM version.
 
@@ -25,7 +25,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGING = ROOT / "packaging"
 
-NAME = "foundry-local-proxy"
+NAME = "mintweir"
 RUNTIME = f"{NAME}-runtime"
 PREFIX = Path("/usr/lib") / NAME
 PYTHON = "3.15.2"
@@ -268,7 +268,7 @@ def file(source: Path, destination: str, mode: int = 0o644) -> dict[str, object]
 
 
 def runtime_package(prefix: Path, version: str) -> dict[str, object]:
-    summary = "Python and LiteLLM for the Foundry local proxy"
+    summary = "Python and LiteLLM for MintWeir"
     depends = {"deb": [f"libc6 (>= {GLIBC})"], "rpm": [f"glibc >= {GLIBC}"]}
     return description(RUNTIME, version, summary, depends) | {
         # LiteLLM and the others carry their licenses in their own metadata.

@@ -124,8 +124,7 @@ def resolve_target(args: argparse.Namespace, *, allow_generate: bool = False) ->
     if name is None:
         if not allow_generate:
             raise FoundryError(
-                "Specify --name or select a Foundry account with "
-                "'foundry-local-proxy target'."
+                "Specify --name or select a Foundry account with 'mintweir target'."
             )
         name = _generate_name()
 
@@ -140,8 +139,7 @@ def _resolve_subscription(requested: str | None, saved: Target | None) -> str:
 
     if not subscription or subscription.startswith("-") or not subscription.strip():
         raise FoundryError(
-            "Specify --subscription or select a Foundry account with "
-            "'foundry-local-proxy target'."
+            "Specify --subscription or select a Foundry account with 'mintweir target'."
         )
 
     return subscription_id(subscription)

@@ -1,4 +1,7 @@
-# Azure Foundry models in GitHub Copilot CLI and Codex CLI
+# MintWeir
+
+**Azure AI Foundry models in GitHub Copilot CLI and Codex CLI, with a queue in front of their rate
+limits.** A mint makes coins, and a weir regulates a river: MintWeir regulates the flow of tokens.
 
 Use one Copilot login and one `/model` picker. GitHub-hosted models use your
 Copilot plan; routes such as `litellm/astra` and `litellm/terra` use your Azure
@@ -32,7 +35,7 @@ and arm64 (such as a Raspberry Pi with a 64-bit system). They contain everything
 On Windows, macOS and other systems, [run the proxy from its source code](docs/run-from-source.md).
 
 Download two files from the [latest release](https://github.com/synapse-overload/litellm-foundry/releases/latest)
-into an empty directory, `foundry-local-proxy` and `foundry-local-proxy-runtime`, both for your system:
+into an empty directory, `mintweir` and `mintweir-runtime`, both for your system:
 
 | System | x86-64 | arm64 |
 | --- | --- | --- |
@@ -42,22 +45,22 @@ into an empty directory, `foundry-local-proxy` and `foundry-local-proxy-runtime`
 Then install both from that directory:
 
 ```sh
-sudo apt install ./foundry-local-proxy*.deb                              # Debian, Ubuntu
-sudo dnf install ./foundry-local-proxy*.rpm                              # Fedora
-sudo zypper install --allow-unsigned-rpm ./foundry-local-proxy*.rpm      # openSUSE
+sudo apt install ./mintweir*.deb                           # Debian, Ubuntu
+sudo dnf install ./mintweir*.rpm                           # Fedora
+sudo zypper install --allow-unsigned-rpm ./mintweir*.rpm   # openSUSE
 ```
 
 The packages are not signed. To check a download, run `sha256sum --check --ignore-missing SHA256SUMS`
 with the `SHA256SUMS` file of the same release.
 
-This adds the `foundry-local-proxy` command and a system service, which starts with the machine once
+This adds the `mintweir` command and a system service, which starts with the machine once
 it is [set up](#set-up-a-machine).
 
 - **Upgrade:** install the files of a newer release the same way. Settings and keys stay, and a
   running service restarts. If the release still needs the runtime you have, only the small
-  `foundry-local-proxy` file is needed.
+  `mintweir` file is needed.
 - **Remove:** remove both packages with `apt`, `dnf` or `zypper`. The keys and settings stay in
-  `/var/lib/foundry-local-proxy` until you delete that directory; `apt purge` deletes it for you.
+  `/var/lib/mintweir` until you delete that directory; `apt purge` deletes it for you.
 
 ## Bootstrap a fresh subscription
 
@@ -69,8 +72,8 @@ and `Microsoft.Network`. That takes subscription-level permission; without it, a
 owner to register them under **Resource providers** in the Azure portal.
 
 ```sh
-sudo foundry-local-proxy login
-sudo foundry-local-proxy deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral
+sudo mintweir login
+sudo mintweir deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral
 ```
 
 The default deploys **no models**. It creates an `AIServices` account whose public
@@ -81,7 +84,7 @@ unique.
 To include models, add one of these to `deploy`:
 
 - `--max-quota` deploys the four pinned `GlobalStandard` model versions in
-  [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json) at their largest
+  [`foundry-models.json`](mintweir/data/foundry-models.json) at their largest
   possible capacity. Before any Azure write it checks the versions, unallocated
   subscription quota, regional capacity and SKU constraints. If a model cannot be
   deployed or an alias already exists, it stops rather than skipping or resizing it.
@@ -96,7 +99,7 @@ Once the account has a healthy Azure OpenAI deployment with Responses API suppor
 ## Set up a machine
 
 ```sh
-sudo foundry-local-proxy setup
+sudo mintweir setup
 ```
 
 It asks for what it cannot find out itself, usually only the port:
@@ -113,18 +116,18 @@ starts the service. You can run it again at any time; an existing local proxy ke
 **Then admit each person who uses the proxy**, including yourself, and have them sign in again:
 
 ```sh
-sudo usermod -aG foundry-proxy-users "$USER"
+sudo usermod -aG mintweir-users "$USER"
 ```
 
 Members of this group can use the proxy, but cannot read the Azure key or change the configuration.
 Check the model list, which runs no billable inference:
 
 ```sh
-foundry-local-proxy check
+mintweir check
 ```
 
-The service is an ordinary systemd service: `sudo systemctl restart foundry-local-proxy` restarts
-it, and `sudo journalctl -u foundry-local-proxy` shows its log.
+The service is an ordinary systemd service: `sudo systemctl restart mintweir` restarts
+it, and `sudo journalctl -u mintweir` shows its log.
 
 ### Without questions
 
@@ -133,24 +136,24 @@ For scripts, containers and images, after `login` or with a
 once:
 
 ```sh
-sudo foundry-local-proxy setup --non-interactive --subscription SUB --resource-group RG --name ACCOUNT --port 4000 --firewall update
+sudo mintweir setup --non-interactive --subscription SUB --resource-group RG --name ACCOUNT --port 4000 --firewall update
 ```
 
 `--firewall update` adds this machine's public address and leaves other rules alone; with
 `--old-ip IP` it replaces that address. `--firewall keep` changes nothing in Azure.
 
 **Without an Azure sign-in on that machine**, copy the snapshot from the `foundry-deployments`
-directory of a machine that has synced the account, `/var/lib/foundry-local-proxy/.local/foundry-deployments`:
+directory of a machine that has synced the account, `/var/lib/mintweir/.local/foundry-deployments`:
 
 ```sh
-sudo foundry-local-proxy setup --endpoint https://ACCOUNT.openai.azure.com --key-file FILE --snapshot SNAPSHOT.json --port 4000
+sudo mintweir setup --endpoint https://ACCOUNT.openai.azure.com --key-file FILE --snapshot SNAPSHOT.json --port 4000
 ```
 
 `--key-file -` reads the Azure key from standard input. There is no flag for the key itself,
 because other users of the machine could see it. The account's firewall must already admit the
 machine.
 
-**In a container without systemd**, run the proxy in the foreground with `foundry-local-proxy start`
+**In a container without systemd**, run the proxy in the foreground with `mintweir start`
 after the setup. It only listens on `127.0.0.1`, so the clients must run in the same container.
 
 ## Use the models in Copilot CLI
@@ -160,7 +163,7 @@ your usual signed-in terminal, without `sudo`, and without old `COPILOT_HOME`, `
 provider environment overrides:
 
 ```sh
-foundry-local-proxy configure
+mintweir configure
 copilot
 ```
 
@@ -190,7 +193,7 @@ key that an already-open session's provider reads, without creating or replacing
 Install Codex CLI (tested with 0.179.0) on `PATH`. Then, without `sudo`:
 
 ```sh
-foundry-local-proxy configure --client codex
+mintweir configure --client codex
 codex --profile foundry
 ```
 
@@ -237,11 +240,11 @@ is not enough, the client sees one of these:
 | The text alone exceeds the deployment's whole TPM | HTTP 413 `request_exceeds_tpm_budget` | Shorten the conversation, or use a deployment with more capacity |
 | The text alone exceeds the model's context window | HTTP 400 `context_length_exceeded` | Shorten the conversation; the proxy never does that itself |
 
-While the proxy runs, `foundry-local-proxy status` shows each deployment's limits, usage,
+While the proxy runs, `mintweir status` shows each deployment's limits, usage,
 queue and counters. The wait limit, retries, queue size and more can be set in
-[`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml), which lists
+[`litellm.policy.yaml`](mintweir/data/litellm.policy.yaml), which lists
 the defaults. The packages install it in
-`/usr/lib/foundry-local-proxy/lib/python3.15/site-packages/foundry_local_proxy/data`; restart the
+`/usr/lib/mintweir/lib/python3.15/site-packages/mintweir/data`; restart the
 service after a change, and keep a copy, because an upgrade replaces the file.
 [Rate limiting, diagnostics and telemetry](docs/rate-limiting.md)
 explains the behavior, the counters, and how to record local performance data. If 429s start
@@ -274,20 +277,20 @@ rejected it.
 - `setup`, or the first start, generates a **separate local** `.secrets/proxy.key`, reused on restart.
   Copilot's provider configuration contains a command that reads only this key, not the
   Azure key.
-- Only members of `foundry-proxy-users` can read it.
+- Only members of `mintweir-users` can read it.
 
 **Behavior**
 
 - The proxy serves HTTP only and answers every WebSocket connection with 403, because
   admission control does not cover WebSockets. Do not turn them on in the generated Copilot
   and Codex profiles.
-- [`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml) holds router, retry and
+- [`litellm.policy.yaml`](mintweir/data/litellm.policy.yaml) holds router, retry and
   admission settings and optional local caps, not a model list. The proxy
   [generates its LiteLLM configuration](docs/litellm-primer.md#2-configuration-file) from this
   file and the [deployment snapshot](#sync-deployments-from-azure).
 - Unsupported request parameters are not dropped: Responses API parameters such as reasoning
   effort go to Azure, which can reject the request if the deployment does not support one.
-- For the models pinned in [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json),
+- For the models pinned in [`foundry-models.json`](mintweir/data/foundry-models.json),
   the generated Copilot entries advertise its values for vision, tool calls, thinking, token
   limits and reasoning effort levels. Other model IDs get Copilot's own defaults rather than
   guesses. Rerunning `configure` adds the values to entries that lack them.
@@ -302,14 +305,14 @@ enabling this setup.
 
 ## Optional Azure operations
 
-`foundry-local-proxy` also manages the Azure account behind the proxy. It does not change VS Code,
+`mintweir` also manages the Azure account behind the proxy. It does not change VS Code,
 Azure CLI's default subscription, or the proxy's local key. To switch to another existing account,
 [sign in](#sign-in-to-azure) and run the first command below. This **reads** the account's keys; it
 does not deploy, rename or regenerate anything.
 
 ```sh
-sudo foundry-local-proxy target --subscription SUBSCRIPTION_ID --resource-group GROUP --name RESOURCE
-sudo foundry-local-proxy target
+sudo mintweir target --subscription SUBSCRIPTION_ID --resource-group GROUP --name RESOURCE
+sudo mintweir target
 ```
 
 The second command shows the saved subscription, group and account without contacting Azure
@@ -326,11 +329,11 @@ because it only uses the saved model key.
 
 | Situation | Command |
 | --- | --- |
-| Any machine, also over SSH: enter a code in a browser on another device | `sudo foundry-local-proxy login` |
-| This machine has a browser; also for security keys and single sign-on | `sudo foundry-local-proxy login --method browser` |
-| An Azure virtual machine with a managed identity | `sudo foundry-local-proxy login --method managed-identity` |
+| Any machine, also over SSH: enter a code in a browser on another device | `sudo mintweir login` |
+| This machine has a browser; also for security keys and single sign-on | `sudo mintweir login --method browser` |
+| An Azure virtual machine with a managed identity | `sudo mintweir login --method managed-identity` |
 | A guest account, or an account in several organizations | add `--tenant TENANT_ID` |
-| Sign out | `sudo foundry-local-proxy logout` |
+| Sign out | `sudo mintweir logout` |
 
 Your organization may block device codes; use the browser then. The sign-in is saved in the
 private `.secrets/azure-login.json`. It can manage everything that your Azure account can, so
@@ -346,17 +349,17 @@ and run `az login` as root.
 
 | Operation on the selected account | Command |
 | --- | --- |
-| Refresh the local upstream key **without rotating** | `sudo foundry-local-proxy credentials` |
-| Switch the local credential to an existing slot | `sudo foundry-local-proxy credentials --slot key2` |
-| **Regenerate** one Azure key and refresh the local copy | `sudo foundry-local-proxy rotate-key --slot key1 --yes` |
-| Update the firewall to this machine's current public IPv4 | `sudo foundry-local-proxy firewall` |
-| Adopt an existing firewall rule on first use | `sudo foundry-local-proxy firewall --old-ip PREVIOUS_PUBLIC_IPV4` |
-| Allow this machine too, next to the rules of others | `sudo foundry-local-proxy firewall --keep-existing` |
-| Read deployment models, versions, and rate limits into the local proxy snapshot | `sudo foundry-local-proxy sync-deployments` |
-| Report unallocated quota (not remaining TPM this minute) | `sudo foundry-local-proxy quotas --region francecentral --deployment-type GlobalStandard --json` |
-| **Deploy an account without models** | `sudo foundry-local-proxy deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral` |
-| **Deploy an account and four models at their largest preflighted capacity** | `sudo foundry-local-proxy deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral --max-quota` |
-| Export key-free LiteLLM YAML from the current Azure deployments | `sudo foundry-local-proxy render-config` |
+| Refresh the local upstream key **without rotating** | `sudo mintweir credentials` |
+| Switch the local credential to an existing slot | `sudo mintweir credentials --slot key2` |
+| **Regenerate** one Azure key and refresh the local copy | `sudo mintweir rotate-key --slot key1 --yes` |
+| Update the firewall to this machine's current public IPv4 | `sudo mintweir firewall` |
+| Adopt an existing firewall rule on first use | `sudo mintweir firewall --old-ip PREVIOUS_PUBLIC_IPV4` |
+| Allow this machine too, next to the rules of others | `sudo mintweir firewall --keep-existing` |
+| Read deployment models, versions, and rate limits into the local proxy snapshot | `sudo mintweir sync-deployments` |
+| Report unallocated quota (not remaining TPM this minute) | `sudo mintweir quotas --region francecentral --deployment-type GlobalStandard --json` |
+| **Deploy an account without models** | `sudo mintweir deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral` |
+| **Deploy an account and four models at their largest preflighted capacity** | `sudo mintweir deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral --max-quota` |
+| Export key-free LiteLLM YAML from the current Azure deployments | `sudo mintweir render-config` |
 
 **Quotas:** omit `--region` for discovery, or repeat `--region` or `--model` to filter. Without
 a selected account, pass `--subscription`.
@@ -367,7 +370,7 @@ a selected account, pass `--subscription`.
 2. Run `rotate-key --slot key1 --yes`. It leaves `key2` valid and saves the new `key1` privately.
 3. Restart the proxy when ready to use it.
 
-After an interrupted or ambiguous rotation, run `sudo foundry-local-proxy credentials --slot key1` to
+After an interrupted or ambiguous rotation, run `sudo mintweir credentials --slot key1` to
 refresh from Azure; do **not** regenerate again just to recover. Without `--slot`,
 `credentials` keeps a matching local key, otherwise it uses `key1`.
 
@@ -386,7 +389,7 @@ managed one. Other IP ranges, VNet rules and network access settings are preserv
 - Ownership is stored per account under `.local/foundry-firewall`. Avoid simultaneous firewall
   edits from other tools or checkouts.
 
-**Deployment is different from a firewall update.** [`main.bicep`](foundry_local_proxy/data/main.bicep)
+**Deployment is different from a firewall update.** [`main.bicep`](mintweir/data/main.bicep)
 replaces the account's allow-list with the supplied egress IP and enables public network
 access and key authentication.
 
@@ -413,8 +416,8 @@ failures print a general message.
 
 | Reason | Codes | What to do |
 | --- | --- | --- |
-| Quota exhausted | `InsufficientQuota`, `QuotaExceeded` | Free quota by lowering other deployments, or request an increase in the Azure AI Foundry portal under **Management center > Quota** for the subscription and region. `sudo foundry-local-proxy quotas --deployment-type GlobalStandard` shows what is unallocated. |
-| Model or capacity not available here | `SkuNotAvailable`, `DeploymentModelNotSupported`; preflight: version not listed, or no regional capacity | Deploy in another region with `--location`, or choose another model or version in [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json). |
+| Quota exhausted | `InsufficientQuota`, `QuotaExceeded` | Free quota by lowering other deployments, or request an increase in the Azure AI Foundry portal under **Management center > Quota** for the subscription and region. `sudo mintweir quotas --deployment-type GlobalStandard` shows what is unallocated. |
+| Model or capacity not available here | `SkuNotAvailable`, `DeploymentModelNotSupported`; preflight: version not listed, or no regional capacity | Deploy in another region with `--location`, or choose another model or version in [`foundry-models.json`](mintweir/data/foundry-models.json). |
 | Capacity not allowed | `InvalidResourceProperties` when its message names a capacity; preflight: no valid size fits | Use a capacity within the model's minimum, maximum and step. `--max-quota` picks the largest valid one; with `--capacity N`, N must satisfy those limits. |
 | Azure data missing or inconsistent | preflight only | Check that the [Azure sign-in](#sign-in-to-azure) has access to the subscription and that the region name is right, then rerun. |
 
@@ -425,8 +428,8 @@ Azure's raw messages or request details, and nothing about the failure is saved.
 ### Sync deployments from Azure
 
 ```sh
-sudo foundry-local-proxy sync-deployments
-sudo systemctl restart foundry-local-proxy
+sudo mintweir sync-deployments
+sudo systemctl restart mintweir
 ```
 
 The sync reads the selected account and changes neither Azure resources nor
@@ -451,7 +454,7 @@ profile.
   reported, never inferred from SKU capacity, subscription quota or the other metric. These are
   not live remaining capacity and do not prevent all 429s.
 - **Local caps:** to stay below Azure's allocation, set `foundry_sync.local_caps` in
-  [`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml), keyed by Azure deployment
+  [`litellm.policy.yaml`](mintweir/data/litellm.policy.yaml), keyed by Azure deployment
   name with `tpm` and/or `rpm`. A cap never raises an Azure limit, and works even if Azure omits
   that limit. The proxy warns at startup about a name here, or under
   `foundry_admission.deployments`, that matches no synced deployment.
@@ -460,22 +463,22 @@ profile.
 
 | What | Flag | Environment variable | Default |
 | --- | --- | --- | --- |
-| **State:** keys, the Azure sign-in, the selected account, the port, snapshots, firewall journals, telemetry | `--state-dir DIR` on every command | `FOUNDRY_PROXY_STATE_DIR` | see below |
-| **Runtime:** the generated LiteLLM configuration, deleted on exit | `--runtime-dir DIR` on `start` | `FOUNDRY_PROXY_RUNTIME_DIR` | the system's temporary directory |
+| **State:** keys, the Azure sign-in, the selected account, the port, snapshots, firewall journals, telemetry | `--state-dir DIR` on every command | `MINTWEIR_STATE_DIR` | see below |
+| **Runtime:** the generated LiteLLM configuration, deleted on exit | `--runtime-dir DIR` on `start` | `MINTWEIR_RUNTIME_DIR` | the system's temporary directory |
 | **Copilot's provider list** | `configure --providers-file FILE` | `COPILOT_PROVIDERS_CONFIG`, `COPILOT_HOME` | `~/.copilot` |
 | **Codex profile and catalog** | | `CODEX_HOME` | `~/.codex` |
 
-A flag wins over its variable. The two `FOUNDRY_PROXY_` variables must hold absolute paths. Every
+A flag wins over its variable. The two `MINTWEIR_` variables must hold absolute paths. Every
 command, including `configure`, must use the same state directory, which the variable makes
 easy. Keep it on storage that survives a restart. The runtime directory can be a `tmpfs`.
 
-The packages keep the state in `/var/lib/foundry-local-proxy`, shared by the service and everyone who
+The packages keep the state in `/var/lib/mintweir`, shared by the service and everyone who
 uses it: keys are in `.secrets`, and snapshots, firewall journals and telemetry are in `.local`.
 [Running from the source code](docs/run-from-source.md) uses the same two directories in the
 checkout. A copy installed from the Python wheel keeps them under:
 
-- Linux and macOS: `$XDG_STATE_HOME/foundry-local-proxy`, by default
-  `~/.local/state/foundry-local-proxy`.
-- Windows: `%LOCALAPPDATA%\foundry-local-proxy`.
+- Linux and macOS: `$XDG_STATE_HOME/mintweir`, by default
+  `~/.local/state/mintweir`.
+- Windows: `%LOCALAPPDATA%\mintweir`.
 
 Nothing is moved from one place to the other.

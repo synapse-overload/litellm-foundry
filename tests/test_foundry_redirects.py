@@ -8,8 +8,8 @@ from unittest.mock import patch
 import httpx
 from httpx import _client
 
-from foundry_local_proxy import foundry_redirects
-from foundry_local_proxy.foundry_redirects import CREDENTIAL_HEADERS
+from mintweir import foundry_redirects
+from mintweir.foundry_redirects import CREDENTIAL_HEADERS
 from tests.test_foundry_routes import (
     ROUTES,
     LoopbackAzure,

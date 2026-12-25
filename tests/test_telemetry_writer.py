@@ -15,9 +15,9 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from foundry_local_proxy import paths
-from foundry_local_proxy import telemetry_writer as writer
-from foundry_local_proxy.foundry_outcomes import FailureClass, Outcome
+from mintweir import paths
+from mintweir import telemetry_writer as writer
+from mintweir.foundry_outcomes import FailureClass, Outcome
 
 
 class TelemetryTests(unittest.TestCase):
@@ -135,7 +135,7 @@ class TelemetryTests(unittest.TestCase):
         # A second signal comes at the worst moment: while the writer stops.
         code = """\
 import signal
-from foundry_local_proxy import foundry_proxy_server, telemetry_writer
+from mintweir import foundry_proxy_server, telemetry_writer
 
 stop = telemetry_writer.stop
 

@@ -17,7 +17,7 @@ from typing import override
 import unittest
 from unittest import mock
 
-from foundry_local_proxy import (
+from mintweir import (
     cli,
     foundry,
     foundry_deployments,
@@ -109,16 +109,16 @@ class UserTests(SystemStateTestCase):
         self.assertEqual(effective.call_args.args[2], ENDPOINT)
 
     def test_an_endpoint_that_was_never_saved_is_reported(self):
-        with self.assertRaisesRegex(ValueError, "foundry-local-proxy setup"):
+        with self.assertRaisesRegex(ValueError, "mintweir setup"):
             settings.saved_endpoint()
 
     def test_a_refusal_says_which_access_is_missing(self):
         refused = PermissionError("no")
 
         with mock.patch.object(proxy, "check", side_effect=refused):
-            self.assertIn("usermod -aG foundry-proxy-users", self.errors("check"))
+            self.assertIn("usermod -aG mintweir-users", self.errors("check"))
         with mock.patch.object(settings, "saved_port", side_effect=refused):
-            self.assertIn("usermod -aG foundry-proxy-users", self.errors("check"))
+            self.assertIn("usermod -aG mintweir-users", self.errors("check"))
         with mock.patch.object(proxy, "start", side_effect=refused):
             self.assertIn("sudo systemctl start", self.errors("start"))
 
@@ -166,13 +166,13 @@ class ServiceTests(SystemStateTestCase):
         actions = [call.args[0][1] for call in self.systemctl.call_args_list]
         self.assertEqual(actions, ["enable", "restart"])
         self.assertIn("The proxy listens on", output)
-        self.assertIn("foundry-proxy-users", output)
+        self.assertIn("mintweir-users", output)
 
     def test_a_container_without_systemd_starts_it_in_the_foreground(self):
         output = self.report()
 
         self.systemctl.assert_not_called()
-        self.assertIn("foundry-local-proxy start", output)
+        self.assertIn("mintweir start", output)
 
     def test_a_private_setup_leaves_the_service_alone(self):
         self.systemd.mkdir()
@@ -186,7 +186,7 @@ class ServiceTests(SystemStateTestCase):
         self.systemd.mkdir()
         self.systemctl.return_value = SimpleNamespace(returncode=1)
 
-        with self.assertRaisesRegex(OSError, "journalctl -u foundry-local-proxy"):
+        with self.assertRaisesRegex(OSError, "journalctl -u mintweir"):
             system_state.restart_service()
 
 
@@ -271,7 +271,7 @@ class PackagedFileTests(unittest.TestCase):
     """The packaged files repeat names that the code uses."""
 
     def text(self, suffix):
-        path = PACKAGING / f"foundry-local-proxy.{suffix}"
+        path = PACKAGING / f"mintweir.{suffix}"
         return path.read_text(encoding="utf-8")
 
     def test_the_unit_agrees_with_the_code(self):
@@ -280,7 +280,7 @@ class PackagedFileTests(unittest.TestCase):
         unit.read_string(self.text("service"))
         service = unit["Service"]
 
-        self.assertEqual(system_state.SERVICE, "foundry-local-proxy.service")
+        self.assertEqual(system_state.SERVICE, "mintweir.service")
         self.assertEqual(service["User"], system_state.SERVICE_GROUP)
         self.assertEqual(service["SupplementaryGroups"], system_state.CLIENT_GROUP)
         self.assertEqual(service["ExecStart"], f"/usr/bin/{cli.PROGRAM} start")
@@ -346,9 +346,7 @@ class PackagedFileTests(unittest.TestCase):
             self.assertRegex(build.runtime_version(), r"^[\d.]+\.202601010000$")
 
     def test_the_command_uses_the_shared_state(self):
-        script = (PACKAGING.parent / "foundry-local-proxy.sh").read_text(
-            encoding="utf-8"
-        )
+        script = (PACKAGING.parent / "mintweir.sh").read_text(encoding="utf-8")
 
         self.assertIn(
             f"{{{paths.STATE_VARIABLE}:={system_state.STATE.as_posix()}}}", script

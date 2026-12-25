@@ -8,5 +8,5 @@ if [ -d /run/systemd/system ]; then
 fi
 
 if [ "$1" = purge ]; then
-    rm -rf /var/lib/foundry-local-proxy
+    rm -rf /var/lib/mintweir
 fi

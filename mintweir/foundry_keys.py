@@ -111,7 +111,7 @@ def target_command(args: argparse.Namespace) -> None:
     if target is None:
         raise FoundryError(
             "No Foundry account selected; supply the account flags to "
-            "'foundry-local-proxy target'."
+            "'mintweir target'."
         )
     print(target)
 
@@ -156,7 +156,7 @@ def rotate_key(args: argparse.Namespace) -> None:
         if active is None:
             raise FoundryError(
                 "Cannot match the local upstream key to this account. "
-                "Run 'foundry-local-proxy credentials' for the account before rotating."
+                "Run 'mintweir credentials' for the account before rotating."
             )
 
         slot = args.slot
@@ -196,7 +196,7 @@ def rotate_key(args: argparse.Namespace) -> None:
         except FoundryError:
             raise FoundryError(
                 f"Could not complete rotation of {slot}; Azure may have changed it. "
-                "Run 'foundry-local-proxy credentials' for the same account "
+                "Run 'mintweir credentials' for the same account "
                 f"(optionally with --slot {slot}) to refresh without regenerating "
                 "again."
             ) from None

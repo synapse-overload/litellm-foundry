@@ -1,10 +1,10 @@
 [Unit]
-Description=Foundry local proxy
+Description=MintWeir
 Documentation=https://github.com/synapse-overload/litellm-foundry
 Wants=network-online.target
 After=network-online.target
-# Before "foundry-local-proxy setup" there is nothing to serve.
-ConditionPathExists=/var/lib/foundry-local-proxy/.secrets/foundry.json
+# Before "mintweir setup" there is nothing to serve.
+ConditionPathExists=/var/lib/mintweir/.secrets/foundry.json
 
 [Service]
 # The proxy reports when it accepts requests. LiteLLM can take over a minute to
@@ -17,20 +17,20 @@ KillMode=mixed
 Restart=on-failure
 RestartSec=10
 
-ExecStart=/usr/bin/foundry-local-proxy start
-Environment=FOUNDRY_PROXY_STATE_DIR=/var/lib/foundry-local-proxy
-Environment=FOUNDRY_PROXY_RUNTIME_DIR=/run/foundry-local-proxy
-Environment=HOME=/run/foundry-local-proxy
-RuntimeDirectory=foundry-local-proxy
+ExecStart=/usr/bin/mintweir start
+Environment=MINTWEIR_STATE_DIR=/var/lib/mintweir
+Environment=MINTWEIR_RUNTIME_DIR=/run/mintweir
+Environment=HOME=/run/mintweir
+RuntimeDirectory=mintweir
 RuntimeDirectoryMode=0700
 UMask=0077
 
 # The account can read the model key, but not the Azure sign-in, and can change
 # none of its configuration. Only telemetry, if enabled, is written.
-User=foundry-local-proxy
-Group=foundry-local-proxy
-SupplementaryGroups=foundry-proxy-users
-ReadWritePaths=-/var/lib/foundry-local-proxy/.local/telemetry
+User=mintweir
+Group=mintweir
+SupplementaryGroups=mintweir-users
+ReadWritePaths=-/var/lib/mintweir/.local/telemetry
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=

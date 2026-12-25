@@ -115,15 +115,15 @@ async def probe(root, measure):
     from litellm.proxy import proxy_server as server
     from litellm.responses import streaming_iterator
 
-    from foundry_local_proxy import foundry_backoff as backoff
-    from foundry_local_proxy import (
+    from mintweir import foundry_backoff as backoff
+    from mintweir import (
         foundry_proxy_server,
         foundry_redirects,
         foundry_websockets,
         paths,
         proxy,
     )
-    from foundry_local_proxy.foundry_deployments import effective_config, save_snapshot
+    from mintweir.foundry_deployments import effective_config, save_snapshot
     from tests.test_foundry_routes import LoopbackAzure, rate_limits
 
     upstream = LoopbackAzure()

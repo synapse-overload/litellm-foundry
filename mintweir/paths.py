@@ -9,12 +9,12 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-APPLICATION = "foundry-local-proxy"
+APPLICATION = "mintweir"
 
 # Where the operator wants files kept. The command-line flags set the same
 # variables, so that the proxy process, which gets no flags, inherits them.
-STATE_VARIABLE = "FOUNDRY_PROXY_STATE_DIR"
-RUNTIME_VARIABLE = "FOUNDRY_PROXY_RUNTIME_DIR"
+STATE_VARIABLE = "MINTWEIR_STATE_DIR"
+RUNTIME_VARIABLE = "MINTWEIR_RUNTIME_DIR"
 
 _PACKAGE = Path(__file__).resolve().parent
 

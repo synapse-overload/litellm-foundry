@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from foundry_local_proxy import (
+from mintweir import (
     foundry_account,
     foundry_deployments,
     foundry_proxy_server,
@@ -23,8 +23,8 @@ from foundry_local_proxy import (
     proxy,
     proxy_codex,
 )
-from foundry_local_proxy.foundry_azure import FoundryError
-from foundry_local_proxy.foundry_models import pinned_models
+from mintweir.foundry_azure import FoundryError
+from mintweir.foundry_models import pinned_models
 
 
 def deployment(
@@ -800,9 +800,7 @@ class ProxyTests(unittest.TestCase):
 
         args, kwargs = run.call_args
 
-        self.assertEqual(
-            args[0][1:3], ["-m", "foundry_local_proxy.foundry_proxy_server"]
-        )
+        self.assertEqual(args[0][1:3], ["-m", "mintweir.foundry_proxy_server"])
         self.assert_one_worker(args[0][3:])
         self.assertEqual(args[0][-4:], ["--host", "127.0.0.1", "--port", "4012"])
         self.assertNotIn("fake-upstream", args[0])

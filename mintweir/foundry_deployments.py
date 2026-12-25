@@ -299,7 +299,7 @@ def load_snapshot(root: Path, endpoint: str) -> dict[str, Any] | None:
     except KeyError, TypeError, AttributeError, ValueError:
         raise ValueError(
             "Invalid, outdated, or mismatched deployment snapshot; "
-            "rerun 'foundry-local-proxy sync-deployments'."
+            "rerun 'mintweir sync-deployments'."
         ) from None
 
     return snapshot
@@ -383,7 +383,7 @@ def effective_config(
     if snapshot is None:
         raise ValueError(
             "No deployment snapshot for this endpoint. Run "
-            "'foundry-local-proxy sync-deployments' for the account used by the proxy."
+            "'mintweir sync-deployments' for the account used by the proxy."
         )
 
     config, caps, admission = load_policy(path)
@@ -401,7 +401,7 @@ def effective_config(
     if age > SNAPSHOT_MAX_AGE:
         notes.append(
             "Deployment snapshot is older than 24 hours; "
-            "rerun 'foundry-local-proxy sync-deployments'."
+            "rerun 'mintweir sync-deployments'."
         )
 
     for key, row in sorted(snapshot["deployments"].items()):
@@ -417,7 +417,7 @@ def effective_config(
     if not routes:
         raise ValueError(
             "No healthy Azure OpenAI Responses deployments in the snapshot; "
-            "check the account and rerun 'foundry-local-proxy sync-deployments'."
+            "check the account and rerun 'mintweir sync-deployments'."
         )
 
     config["model_list"] = routes
@@ -434,7 +434,7 @@ def _unmatched(
     """
     return [
         f"{section}: no deployment is named {name!r}, so its settings have no "
-        "effect; check the spelling or rerun 'foundry-local-proxy sync-deployments'."
+        "effect; check the spelling or rerun 'mintweir sync-deployments'."
         for name in sorted(names)
         if name not in snapshot["deployments"]
     ]

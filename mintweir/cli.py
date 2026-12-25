@@ -8,7 +8,7 @@ import sys
 
 from . import foundry, proxy
 
-PROGRAM = "foundry-local-proxy"
+PROGRAM = "mintweir"
 
 
 def main(argv: list[str] | None = None) -> int:

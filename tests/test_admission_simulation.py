@@ -19,8 +19,8 @@ import httpx
 with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     import litellm
 
-    from foundry_local_proxy import foundry_backoff as backoff
-    from foundry_local_proxy.foundry_admission import AdmissionSettings
+    from mintweir import foundry_backoff as backoff
+    from mintweir.foundry_admission import AdmissionSettings
 
 from tests.fakes import FakeClock
 

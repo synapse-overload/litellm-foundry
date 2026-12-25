@@ -40,7 +40,7 @@ def _read() -> dict[str, Any]:
 
 def _invalid() -> ValueError:
     return ValueError(
-        f"Invalid settings in {settings_path()}; run 'foundry-local-proxy setup' again."
+        f"Invalid settings in {settings_path()}; run 'mintweir setup' again."
     )
 
 
