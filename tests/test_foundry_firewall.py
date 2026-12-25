@@ -406,13 +406,14 @@ class FirewallTests(unittest.TestCase):
 
             self.assertEqual([x[0] for x in self.azure.calls], ["show"])
 
-        self.state_path().write_text('{"broken": true}', encoding="utf-8")
-        self.azure.calls.clear()
+        for state in (b'{"broken": true}', b"not json", b"\xff\xfe not text"):
+            self.state_path().write_bytes(state)
+            self.azure.calls.clear()
 
-        with self.assertRaises(foundry.FoundryError):
-            self.update(public_ip=NEW)
+            with self.subTest(state), self.assertRaises(foundry.FoundryError):
+                self.update(public_ip=NEW)
 
-        self.assertEqual(self.azure.calls, [])
+            self.assertEqual(self.azure.calls, [])
 
     def test_invalid_inputs_and_target_isolation(self):
         for bad in (

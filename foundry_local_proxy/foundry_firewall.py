@@ -140,13 +140,10 @@ def _load(path: Path, target: list[str]) -> State | None:
     """Read the account's state, or None if there is none yet."""
     private_files._reject_links(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        _check_state(data, target)
     except FileNotFoundError:
         return None
-
-    try:
-        data = json.loads(text)
-        _check_state(data, target)
     except (ValueError, TypeError, KeyError, foundry.FoundryError):
         raise foundry.FoundryError(
             "Invalid firewall state; refusing to guess managed IP."
