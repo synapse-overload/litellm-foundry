@@ -36,6 +36,12 @@ dev = [
 
 [tool.uv]
 exclude-newer = "7 days"
+# Part of LiteLLM's "proxy" extra, but not installed:
+# - litellm-enterprise is proprietary. Its license forbids distributing it, and
+#   using it in production without a subscription.
+# - polars (170 MB) and pyroscope-io serve cost exports and profiling, which
+#   this proxy does not offer.
+exclude-dependencies = ["litellm-enterprise", "polars", "pyroscope-io"]
 
 [tool.ruff]
 target-version = "py315"
