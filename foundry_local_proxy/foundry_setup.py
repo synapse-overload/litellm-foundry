@@ -237,7 +237,8 @@ def _save_local(port: int) -> None:
 def _report(port: int) -> None:
     print(
         f"\nSetup is complete. The proxy will listen on {proxy.base_url(port)}.\n"
-        f"Clients authenticate with the key in {proxy.default_key_path()}.\n"
+        f"Its files are in {paths.state_root()}; clients authenticate with the "
+        "key in .secrets/proxy.key there.\n"
         "Start it with 'proxy start', then add the models to Copilot CLI with "
         "'proxy configure'."
     )

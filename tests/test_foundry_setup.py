@@ -184,6 +184,9 @@ class FlagTests(SetupTestCase):
             self.assertEqual(status, 0, output)
             self.assert_configured()
             self.assertIn(f"127.0.0.1:{self.port}/v1", output)
+            self.assertIn(str(self.state), output)
+            self.assertIn(".secrets/proxy.key", output)
+            self.assertTrue((self.state / ".secrets/proxy.key").is_file())
             self.assertEqual(self.azure.writes, [])
 
     def test_every_missing_flag_is_named_at_once(self):
