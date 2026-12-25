@@ -1,6 +1,6 @@
 # Reporting a security issue
 
-Please [report a vulnerability privately](https://github.com/synapse-overload/litellm-foundry/security/advisories/new)
+Please [report a vulnerability privately](https://github.com/synapse-overload/mintweir/security/advisories/new)
 instead of opening a public issue or pull request.
 
 Include the affected version or commit, the impact, and reproduction steps

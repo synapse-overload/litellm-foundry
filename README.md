@@ -34,7 +34,7 @@ Packages exist for Debian 13, Ubuntu 24.04 and 26.04, Fedora 45 and openSUSE Lea
 and arm64 (such as a Raspberry Pi with a 64-bit system). They contain everything, including Python.
 On Windows, macOS and other systems, [run the proxy from its source code](docs/run-from-source.md).
 
-Download two files from the [latest release](https://github.com/synapse-overload/litellm-foundry/releases/latest)
+Download two files from the [latest release](https://github.com/synapse-overload/mintweir/releases/latest)
 into an empty directory, `mintweir` and `mintweir-runtime`, both for your system:
 
 | System | x86-64 | arm64 |

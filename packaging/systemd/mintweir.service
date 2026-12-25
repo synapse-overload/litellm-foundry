@@ -1,6 +1,6 @@
 [Unit]
 Description=MintWeir
-Documentation=https://github.com/synapse-overload/litellm-foundry
+Documentation=https://github.com/synapse-overload/mintweir
 Wants=network-online.target
 After=network-online.target
 # Before "mintweir setup" there is nothing to serve.
