@@ -7,6 +7,7 @@ This is for changing the code. To use the proxy, read the [README](README.md).
 | Document | Contents |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | module layout, commit format, code conventions and what must never be committed, for people and coding agents alike |
+| [docs/litellm-primer.md](docs/litellm-primer.md) | the LiteLLM concepts used here, and how the proxy uses or overrides each; start here |
 | [docs/admission-control.md](docs/admission-control.md) | why admission control works the way it does, and the evidence for it |
 | [docs/litellm-contract.md](docs/litellm-contract.md) | what the proxy assumes about the pinned LiteLLM, and the checks before upgrading it |
 | [.agents/skills/README.md](.agents/skills/README.md) | the skills and the reviewer role shared by the coding agents |

@@ -2,7 +2,8 @@
 
 What the proxy does when a deployment runs out of capacity, how to see it, and
 which settings change it. For setup and daily use, the [README](../README.md) is
-enough. The design and its reasons are in [admission-control.md](admission-control.md).
+enough. New to LiteLLM? Read [just enough LiteLLM](litellm-primer.md) first. The
+design and its reasons are in [admission-control.md](admission-control.md).
 
 ## How rate limiting works
 
@@ -82,7 +83,8 @@ are returned at once. The last two are deliberately cautious:
 
 ### Retries
 
-The controller is the only owner of retries. LiteLLM's own retries, stream replay and
+The controller is the only owner of retries
+([why, in two diagrams](litellm-primer.md#5-retries-and-fallbacks)). LiteLLM's own retries, stream replay and
 fallbacks are off, a request's `num_retries`, fallbacks and router-settings overrides
 are dropped, and the proxy refuses to start if the policy configures any.
 
@@ -142,7 +144,8 @@ covers `window_seconds` (61).
 | `client_retry_controls_removed_unadmitted` | those of them the router did not serve with one deployment |
 | `rejected_unsupported_model_list` (top level) | requests whose `model` contained a comma, which LiteLLM would send to every listed deployment at once. Refused with 400 `unsupported_model_list` before anything is sent; send one request per model |
 
-A local Chat slot refusal can also appear as an upstream 429.
+A refusal by LiteLLM's own [limit on parallel Chat calls](litellm-primer.md#6-rate-limits) can
+also appear as an upstream 429.
 
 `proxy start` logs refusals and 429s as JSON on stderr. Set
 `FOUNDRY_ADMISSION_LOG_LEVEL` before starting it to log more: `INFO` adds requests that
@@ -247,7 +250,7 @@ provider's correlation identifiers are never recorded.
 
 Known limits:
 
-- A stream that no callback ever ends, such as when a client leaves before the first
+- A stream that no [callback](litellm-primer.md#7-callbacks-and-usage) ever ends, such as when a client leaves before the first
   chunk, is `unknown` when its lease expires.
 - A converted, non-streamed Chat reply to a refusal lacks the refusal text and is
   reported `empty`; the same refusal streamed is `refused`.

@@ -16,6 +16,7 @@ This page is all you need to use the proxy:
   or [in Codex CLI](#use-a-foundry-profile-in-codex-cli).
 - **Requests wait or fail with 429:** [rate limits](#rate-limits).
 - **Manage the Azure account:** [keys, firewall, quota and deployments](#optional-azure-operations).
+- **What LiteLLM does underneath:** [just enough LiteLLM](docs/litellm-primer.md).
 
 To change the code instead, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -202,7 +203,10 @@ While the proxy runs, `uv run proxy status` shows each deployment's limits, usag
 queue and counters. The wait limit, retries, queue size and more can be set in
 [`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml), which lists
 the defaults. [Rate limiting, diagnostics and telemetry](docs/rate-limiting.md)
-explains the behavior, the counters, and how to record local performance data.
+explains the behavior, the counters, and how to record local performance data. If 429s start
+right after a key change, check the key first: LiteLLM
+[briefly blocks a deployment](docs/litellm-primer.md#4-router-choosing-a-deployment) that
+rejected it.
 
 ## Credentials and configuration
 
@@ -238,7 +242,9 @@ explains the behavior, the counters, and how to record local performance data.
   admission control does not cover WebSockets. Do not turn them on in the generated Copilot
   and Codex profiles.
 - [`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml) holds router, retry and
-  admission settings and optional local caps, not a model list. The proxy generates its LiteLLM configuration from the [deployment snapshot](#sync-deployments-from-azure).
+  admission settings and optional local caps, not a model list. The proxy
+  [generates its LiteLLM configuration](docs/litellm-primer.md#2-configuration-file) from this
+  file and the [deployment snapshot](#sync-deployments-from-azure).
 - Unsupported request parameters are not dropped: Responses API parameters such as reasoning
   effort go to Azure, which can reject the request if the deployment does not support one.
 - For the models pinned in [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json),
@@ -372,7 +378,7 @@ profile.
   and once when upgrading from a snapshot that did not record paused deployments. The proxy
   warns about a snapshot over 24 hours old but uses it. A failed sync leaves the last one intact.
 - **Routes:** each unpaused Azure OpenAI deployment that has succeeded and advertises Responses
-  API support becomes a route under its deployment name, even when several use the same base
+  API support becomes a [route](docs/litellm-primer.md#3-routes-and-adapters) under its deployment name, even when several use the same base
   model. Paused, deleted, unhealthy and unsupported ones are omitted. Startup fails if no route
   is left.
 - **Limits:** routes use Azure's base model and reported per-deployment limits, from

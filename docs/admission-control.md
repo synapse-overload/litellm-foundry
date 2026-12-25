@@ -3,6 +3,7 @@
 This note records the audit of the proxy's original rate-limit handling and the
 design that replaced it. [Rate limiting](rate-limiting.md) describes the behaviour
 from a user's point of view; this file explains why it is built the way it is.
+It assumes the concepts in [just enough LiteLLM](litellm-primer.md).
 
 ## Interpreting telemetry
 
@@ -714,7 +715,7 @@ client gets Azure's original error. The request is not resent.
 
 ### Settlement
 
-A callback has to find the attempt it reports on. The call id cannot identify
+A [callback](litellm-primer.md#7-callbacks-and-usage) has to find the attempt it reports on. The call id cannot identify
 it, because the client may choose it and reuse it. Each reservation therefore
 has its own random token, stored in the `model_call_details` that LiteLLM hands
 to the callbacks and never sends to Azure. A callback with a token settles that

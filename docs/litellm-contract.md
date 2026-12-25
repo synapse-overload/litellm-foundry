@@ -1,5 +1,8 @@
 # LiteLLM integration contract
 
+This is the evidence. For the concepts, read [just enough LiteLLM](litellm-primer.md) first;
+it also lists [where this project hooks in](litellm-primer.md#where-this-project-hooks-in).
+
 **Decision: the controller is the only retry owner for managed Responses and
 Chat routes.** Dispatch returning a stream was not the last point at which
 LiteLLM could resend inference, and a zero router default is not a ceiling, so
