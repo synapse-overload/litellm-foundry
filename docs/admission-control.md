@@ -552,7 +552,8 @@ left. Cancelled waiters leave the queue at once.
 
 **One owner.** For a managed Responses or Chat request, the controller is the
 only layer that resends to Azure. Every send it makes was admitted and is
-counted. The pinned LiteLLM has these resend layers, and each is controlled
+counted. The pinned LiteLLM has these resend layers; the last column says how
+each is controlled, or that it is not
 ([evidence](litellm-contract.md#what-the-trace-disproved)):
 
 | Layer | What decides it | Control |
@@ -585,7 +586,7 @@ a retry budget or a fallback is a startup error, because two owners would send
 unadmitted requests.
 
 Only rate-limit exceptions and 503 errors from dispatch go through
-`foundry_response`. Its handlers choose a typed action without waiting,
+`foundry_response.decide_failure`. It chooses a typed action without waiting,
 retrying or changing a reservation. Budget and iteration limits are final even
 if the error also carries a local limiter marker. Router cooldowns and minute
 limits come next: these attempts never reached Azure, so both charges are
@@ -604,7 +605,7 @@ Recovery that used to be silent, such as a pre-content stream error in a
 converted Chat stream, now surfaces as an error.
 
 The loop in `foundry_backoff` owns dispatch, cooldown, settlement and rethrow.
-Cancellation and ordinary errors bypass the registry. Complete responses are
+Cancellation and ordinary errors bypass that decision. Complete responses are
 settled immediately; once a stream is handed off, its callbacks own settlement.
 
 Upstream 429s are classified as TPM, RPM, reduced limit, backend capacity, or
@@ -660,7 +661,7 @@ request leaves the queue, nothing is dispatched, and the cooldown stays for
 others.
 
 **503 before a stream.** A 503 is resent only on positive evidence that Azure
-rejected the request before any stream existed. Three facts must hold: LiteLLM
+rejected the request before any stream existed. Four facts must hold: LiteLLM
 raised its 503 error from `dispatch` itself, so no stream had been returned;
 LiteLLM recorded 503 as *the provider's own* HTTP status
 (`exception_mapping_utils.provider_origin_status`, which it never sets for a

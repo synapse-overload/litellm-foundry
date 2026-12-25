@@ -2549,6 +2549,7 @@ def chat_chunk(delta, finish=None):
 
 
 def results(deployment):
+    """The deployment's result counters, which hold only bounded labels."""
     return {
         key: count
         for key, count in deployment.counters.items()

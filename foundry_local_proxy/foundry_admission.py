@@ -10,7 +10,7 @@ import asyncio
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
 import hashlib
 import heapq
 import json
@@ -106,7 +106,7 @@ class AdmissionSettings:
         checked: dict[str, Any] = {
             key: _setting(key, value) for key, value in values.items()
         }
-        return replace(cls(), **checked)
+        return cls(**checked)
 
     def as_dict(self) -> dict[str, object]:
         result: dict[str, object] = {}
@@ -253,20 +253,16 @@ class AdmissionRejected(Exception):
     def headers(self) -> dict[str, str]:
         return {} if self.retry_after_ms is None else retry_headers(self.retry_after_ms)
 
-    def body(self) -> dict[str, object]:
+    def details(self) -> dict[str, object]:
         return {
-            "error": {
-                "message": self.message,
-                "type": "foundry_admission",
-                "code": self.code,
-                "diagnostics": self.diagnostics,
-            }
+            "message": self.message,
+            "type": "foundry_admission",
+            "code": self.code,
+            "diagnostics": self.diagnostics,
         }
 
 
-ReservationState = Literal[
-    "admitted", "dispatched", "streaming", "abandoned", "settled"
-]
+ReservationState = Literal["admitted", "streaming", "abandoned", "settled"]
 
 
 # Who counted the usage reported for a stream: Azure; LiteLLM, because the client
@@ -281,10 +277,8 @@ class Reservation:
     deployment: "Deployment"
     charge: Charge
     estimate: Estimate
-    flow: str
     call_id: str | None
     admitted_at: float
-    waited: float
     lease_until: float
     state: ReservationState = "admitted"
     # Names this attempt in LiteLLM's callbacks. The call id cannot: a client
@@ -567,8 +561,7 @@ class Deployment:
         if not waiter.future.done():
             if self.occupancy() > self.settings.max_queue:
                 self._remove(waiter)
-                if telemetry.writer.enabled():
-                    self.sampler.sample(self)
+                self.sampler.sample(self)
                 raise self.queue_full(estimate, cost)
             waiter.queued = True
             self.counters["queued"] += 1
@@ -721,8 +714,7 @@ class Deployment:
                 self._refuse_expired(waiter, forecast)
 
         self._arm_timer(now, forecast)
-        if telemetry.writer.enabled():
-            self.sampler.sample(self)
+        self.sampler.sample(self)
 
     def _take(self, waiters: list[_Waiter]) -> list[_Waiter]:
         for waiter in waiters:
@@ -832,10 +824,8 @@ class Deployment:
             deployment=self,
             charge=charge,
             estimate=waiter.estimate,
-            flow=waiter.flow,
             call_id=waiter.call_id,
             admitted_at=now,
-            waited=waited,
             lease_until=now + self.settings.reservation_lease_seconds,
         )
         self.controller.register(reservation)
@@ -943,7 +933,7 @@ class Deployment:
         reservation.charge.reported = from_azure
         if output_tokens > 0:
             output = self.budget.charge(
-                output_tokens, now, reservation.flow, request=False
+                output_tokens, now, reservation.charge.flow, request=False
             )
             output.settled = output.reported = True
 

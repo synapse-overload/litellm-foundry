@@ -30,7 +30,6 @@ def estimate(
         continuation=continuation,
         confidence=confidence,
         effort="default",
-        images=0,
         certain_text_tokens=tokens - prior,
     )
 
@@ -462,7 +461,8 @@ class FairnessTests(AdmissionTestCase):
                 await settle()
 
                 # 48,000 fits; with the follower it would have been 53,000.
-                self.assertEqual(head.result().waited, 5.0)
+                head.result()
+                self.assertEqual(d.queue_wait.longest, 5.0)
                 self.assertFalse(follower.done())
                 follower.cancel()
                 await settle()
@@ -741,7 +741,8 @@ class LateWakeupTests(AdmissionTestCase):
         await self.admitted(d, 1_000)
         waiting = self.admit(d, 1_000, wait=60)
         await self.clock.advance(60)
-        self.assertEqual(waiting.result().waited, 60.0)
+        waiting.result()
+        self.assertEqual(d.queue_wait.longest, 60.0)
 
     async def test_a_grant_that_is_noticed_too_late_is_returned(self):
         d = self.deployment(tpm=1_000)

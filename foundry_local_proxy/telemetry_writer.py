@@ -99,9 +99,7 @@ class _Writer:
             deadline = time.monotonic()
             while True:
                 if time.monotonic() >= deadline:
-                    with suppress(OSError):
-                        _reject_links(self.directory.parent)
-                        _prune(self.directory.parent)
+                    _prune(self.directory.parent)
                     deadline = time.monotonic() + 86400
                 try:
                     record = self.queue.get(timeout=max(0, deadline - time.monotonic()))

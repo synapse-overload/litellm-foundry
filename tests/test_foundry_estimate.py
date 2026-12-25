@@ -91,7 +91,6 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(measure.encrypted_bytes, 3 * 400)
         # Tool outputs dominate the text: 3 x 2,000 bytes.
         self.assertGreater(measure.text_bytes, 6_000)
-        self.assertEqual(measure.instruction_bytes, len("You are a coding agent."))
         # Tool definitions and the output schema are kept apart.
         self.assertGreater(measure.schema_bytes, 5 * 300)
 

@@ -40,7 +40,7 @@ format, and only two of them can take away the tools to edit:
 | Codex | `.codex/agents/failure-path-reviewer.toml` | its instructions only |
 
 Without a shell it cannot run `git diff`, so pass it the diff or the commit
-range. The three files share their name, description and instructions, which
+range. The three files share their name and description, which
 `tests/test_agent_skills.py` checks.
 
 The vendored `microsoft-foundry` skill is kept in

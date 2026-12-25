@@ -17,7 +17,6 @@ requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "foundry_local_proxy"
 module-root = ""
 
 [dependency-groups]
@@ -57,7 +56,6 @@ select = [
 
 [tool.ruff.lint.isort]
 force-sort-within-sections = true
-known-first-party = ["foundry_local_proxy"]
 
 [tool.ruff.format]
 line-ending = "lf"
@@ -80,16 +78,12 @@ patch = ["subprocess"]
 fail_under = 92
 show_missing = true
 skip_covered = true
-exclude_also = [
-    "if TYPE_CHECKING:",
-    'if __name__ == "__main__":',
-]
+exclude_also = ['if __name__ == "__main__":']
 
 [tool.mypy]
 files = ["foundry_local_proxy", "tests"]
 # Name modules from the project root, so that the "tests.*" override matches.
 explicit_package_bases = true
-mypy_path = "."
 python_version = "3.13"
 strict = true
 # Beyond strict: report code that can never run, a name a branch may leave
@@ -109,7 +103,7 @@ enable_error_code = [
     "truthy-iterable",
     "unused-awaitable",
 ]
-# Tests read module attributes such as foundry.az in order to patch them.
+# Tests read module attributes such as proxy.shutil in order to patch them.
 implicit_reexport = true
 
 [[tool.mypy.overrides]]

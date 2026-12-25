@@ -1120,10 +1120,7 @@ class ProxyTests(unittest.TestCase):
         path = self.directory / "master.key"
         old_key = "sk-" + "ab" * 24
 
-        with (
-            patch.object(proxy.shutil, "which", return_value="litellm"),
-            patch.object(proxy.subprocess, "Popen", return_value=worker()) as run,
-        ):
+        with patch.object(proxy.subprocess, "Popen", return_value=worker()) as run:
             with self.assertRaises(FileNotFoundError):
                 proxy.start(4000, None, path)
 

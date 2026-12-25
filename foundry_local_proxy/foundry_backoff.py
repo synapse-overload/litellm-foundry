@@ -57,6 +57,7 @@ from foundry_local_proxy.foundry_estimate import (
     BodyTooLarge,
     TokenCounter,
     TokenEstimator,
+    get_field,
     measure_body,
     measure_bytes,
     reasoning_tokens,
@@ -125,9 +126,9 @@ RETRY_CONTROL_KEYS = (
 
 # The same controls inside ``router_settings_override``, which LiteLLM also fills
 # from a key's or a team's router settings. Only these are removed from it: the
-# rest (a timeout, a routing strategy) is the key's own business. The first four
-# are the per-request settings LiteLLM copies into the request; the others only
-# matter to a router and are removed so that no source can turn them on.
+# rest (a timeout, a routing strategy) is the key's own business. LiteLLM copies
+# some of them into the request; the others only matter to a router and are
+# removed so that no source can turn them on.
 RETRY_OVERRIDE_KEYS = (
     "num_retries",
     "retry_policy",
@@ -202,8 +203,7 @@ class AdmissionError(ProxyException):
     """
 
     def __init__(self, rejected: AdmissionRejected) -> None:
-        details = rejected.body()["error"]
-        assert isinstance(details, dict)
+        details = rejected.details()
         super().__init__(
             message=rejected.message,
             type=openai_error_type_for_status(rejected.status),
@@ -404,7 +404,6 @@ class FoundryBackoff(CustomLogger):
                 )
             return await dispatch()
 
-        # Only requests the controller admits; unmanaged ones pass untouched.
         if isinstance(data, MutableMapping) and (
             removed := own_retries(data, routed=router is not None)
         ):
@@ -553,7 +552,6 @@ class FoundryBackoff(CustomLogger):
             reservation.earlier_errors = tuple(errors)
             reservation.earlier_markers = tuple(markers)
             reservation.tagged = _tag(details, reservation.token)
-            reservation.state = "dispatched"
             try:
                 # Converted Chat may relay output before dispatch returns, and
                 # observation must not depend on telemetry being enabled.
@@ -572,7 +570,7 @@ class FoundryBackoff(CustomLogger):
                     deployment.release_unsent(reservation)
                     raise
                 if action is FailureAction.PASS_THROUGH:
-                    # Not a failure the registry may replay, such as a 503
+                    # Not a failure that may be replayed, such as a 503
                     # that could have started to run: settle like any other.
                     deployment.settle_failed(
                         reservation, azure_may_be_working=_may_still_run(error)
@@ -679,8 +677,7 @@ class FoundryBackoff(CustomLogger):
             kind = ThrottleKind.LOCAL_LIMITER
             if action is FailureAction.RETRY_ROUTER:
                 assert isinstance(error, RouterRateLimitError)
-                hint = retry_delay_ms(raw, self.clock.wall())
-                delay = max(1000, hint, math.ceil(error.cooldown_time * 1000))
+                delay = max(1000, math.ceil(error.cooldown_time * 1000))
             else:
                 # LiteLLM keys usage by UTC minute despite advertising 60s.
                 wall = self.clock.wall()
@@ -909,7 +906,7 @@ class FoundryBackoff(CustomLogger):
 
         self._record(deployment, reservation.observation, reservation.trace, verdict)
 
-        usage_source = _field(response_obj, "usage")
+        usage_source = get_field(response_obj, "usage")
         usage = usage_tokens(usage_source)
         if disconnected:
             deployment.settle_interrupted(reservation, usage)
@@ -924,7 +921,7 @@ class FoundryBackoff(CustomLogger):
 
         if reservation.trace:
             reservation.trace.cached(usage_source)
-        response_id = _field(response_obj, "id")
+        response_id = get_field(response_obj, "id")
         deployment.settle_success(
             reservation,
             *usage,
@@ -981,12 +978,7 @@ class FoundryBackoff(CustomLogger):
             if partial:
                 deployment.count("failed_after_output")
             if trace:
-                failure = verdict.failure
-                trace.result(
-                    str(verdict.outcome),
-                    None if failure is None else str(failure),
-                    partial,
-                )
+                trace.result(verdict.outcome, verdict.failure, partial)
         except Exception as error:  # Observation never costs a request.
             event(logging.ERROR, "outcome_failed", error=type(error).__name__)
 
@@ -1331,9 +1323,7 @@ def _reports_earlier_attempt(
             ):
                 return True
     marker = kwargs.get(ATTEMPT_MARKER_KEY)
-    return marker is not None and any(
-        marker == earlier for earlier in current.earlier_markers if earlier is not None
-    )
+    return marker is not None and marker in current.earlier_markers
 
 
 def _client_disconnected(kwargs: Mapping[str, object]) -> bool:
@@ -1419,12 +1409,12 @@ def route_limits(
         return None
 
     entry = deployments[0]
-    params = _field(entry, "litellm_params")
-    info = _field(entry, "model_info")
-    tpm, rpm = _limit(_field(params, "tpm")), _limit(_field(params, "rpm"))
+    params = get_field(entry, "litellm_params")
+    info = get_field(entry, "model_info")
+    tpm, rpm = _limit(get_field(params, "tpm")), _limit(get_field(params, "rpm"))
 
     settings = AdmissionSettings()
-    policy = _field(info, "foundry_admission")
+    policy = get_field(info, "foundry_admission")
     if policy is not None:
         try:
             if not isinstance(policy, Mapping):
@@ -1434,7 +1424,7 @@ def route_limits(
             event(logging.ERROR, "invalid_settings", deployment=model, error=str(error))
 
     if settings.context_tokens is None:
-        context = _litellm_context_limit(_field(info, "base_model"))
+        context = _litellm_context_limit(get_field(info, "base_model"))
         if context is not None:
             settings = replace(settings, context_tokens=context)
 
@@ -1442,23 +1432,11 @@ def route_limits(
 
 
 def _router_deployments(router: object, model: str) -> list[object]:
-    if router is None:
-        return []
     try:
-        registry = getattr(router, "registry", None)
-        if callable(registry):
-            found = registry().deployments(model)
-        else:
-            found = router.get_model_list(model_name=model)  # type: ignore[attr-defined]
+        found = router.registry().deployments(model)  # type: ignore[attr-defined]
     except Exception:  # A diagnostic lookup must not fail the request.
         return []
     return list(found) if isinstance(found, list) else []
-
-
-def _field(value: object, name: str) -> object:
-    if isinstance(value, Mapping):
-        return value.get(name)
-    return getattr(value, name, None)
 
 
 def _limit(value: object) -> int | None:
@@ -1475,8 +1453,7 @@ def _litellm_context_limit(base_model: object) -> int | None:
         info = litellm.get_model_info(base_model)
     except Exception:  # Unknown models raise; that only means "not known".
         return None
-    limit = info.get("max_input_tokens")
-    return limit if type(limit) is int and limit > 0 else None
+    return _limit(info.get("max_input_tokens"))
 
 
 # --- Wiring -------------------------------------------------------------------

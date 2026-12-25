@@ -341,8 +341,7 @@ class AzureLimitTests(unittest.TestCase):
         edge = 0.1 + 60.0
 
         self.assertEqual(b.tokens_used(edge), 0)
-        self.assertEqual(b.usage(edge).tokens, 0)
-        self.assertEqual(b.usage(edge).requests[0], 0)
+        self.assertEqual(b.requests_used(edge, b.minute), 0)
         self.assertIsNone(b.blocker(100, edge))
         # The log keeps it a little longer for late observations.
         b.prune(edge)

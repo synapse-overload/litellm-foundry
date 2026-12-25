@@ -133,25 +133,18 @@ def parse_rate_limit_headers(
     """Read the documented headers; malformed values become None."""
     hint = retry_delay_ms(headers, wall_now)
     return RateLimitHeaders(
-        limit_tokens=_count(headers.get("x-ratelimit-limit-tokens"), positive=True),
-        remaining_tokens=_count(headers.get("x-ratelimit-remaining-tokens")),
+        limit_tokens=_decimal(headers.get("x-ratelimit-limit-tokens")) or None,
+        remaining_tokens=_decimal(headers.get("x-ratelimit-remaining-tokens")),
         reset_tokens=parse_duration(headers.get("x-ratelimit-reset-tokens")),
-        limit_requests=_count(headers.get("x-ratelimit-limit-requests"), positive=True),
-        remaining_requests=_count(headers.get("x-ratelimit-remaining-requests")),
+        limit_requests=_decimal(headers.get("x-ratelimit-limit-requests")) or None,
+        remaining_requests=_decimal(headers.get("x-ratelimit-remaining-requests")),
         reset_requests=parse_duration(headers.get("x-ratelimit-reset-requests")),
         retry_after_ms=hint or None,
     )
 
 
-def _count(value: str | None, *, positive: bool = False) -> int | None:
-    """A non-negative decimal integer of a plausible size, or None."""
-    number = _decimal(value)
-    if positive and number == 0:
-        return None
-    return number
-
-
 def _decimal(value: str | None) -> int | None:
+    """A non-negative decimal integer of a plausible size, or None."""
     if value is None or not value.isascii() or not value.isdecimal():
         return None
     return int(value) if len(value) <= MAXIMUM_COUNT_DIGITS else None

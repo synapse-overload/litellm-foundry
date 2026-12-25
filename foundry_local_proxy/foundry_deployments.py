@@ -69,8 +69,6 @@ def _check_admission(admission: Any) -> None:
     """Validate foundry_admission now, so a mistake stops startup."""
     if admission is None:
         return
-    if not isinstance(admission, dict):
-        raise ValueError("foundry_admission must be a map of settings.")
 
     # Checking the defaults and each override validates every value.
     settings_for(admission, "")
@@ -301,22 +299,17 @@ def load_snapshot(root: Path, endpoint: str) -> dict[str, Any] | None:
     path = snapshot_path(root, endpoint)
     try:
         _reject_links(path)
-        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        snapshot: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        _check_snapshot(snapshot, endpoint)
     except FileNotFoundError:
         return None
-    except ValueError:
-        snapshot = None  # Reported as invalid by the check below.
-
-    try:
-        _check_snapshot(snapshot, endpoint)
     except (KeyError, TypeError, AttributeError, ValueError):
         raise ValueError(
             "Invalid, outdated, or mismatched deployment snapshot; "
             "rerun 'foundry sync-deployments'."
         ) from None
 
-    checked: dict[str, Any] = snapshot
-    return checked
+    return snapshot
 
 
 def _check_snapshot(snapshot: Any, endpoint: str) -> None:

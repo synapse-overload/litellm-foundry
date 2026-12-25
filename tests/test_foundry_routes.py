@@ -32,7 +32,7 @@ with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
 from foundry_local_proxy import paths
 from foundry_local_proxy.foundry_deployments import _route, load_policy
 from tests.fakes import FakeClock, until
-from tests.test_foundry_backoff import proxy_app
+from tests.test_foundry_backoff import proxy_app, results
 
 LIMITS = {"tpm": 100_000, "rpm": 600}
 
@@ -321,7 +321,7 @@ class ObservedBackoff(backoff.FoundryBackoff):
 
     @override
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        usage = backoff.usage_tokens(backoff._field(response_obj, "usage"))
+        usage = backoff.usage_tokens(backoff.get_field(response_obj, "usage"))
         self.trace.append("callback:success")
         self.events.append(("success", usage))
         await super().async_log_success_event(
@@ -330,7 +330,7 @@ class ObservedBackoff(backoff.FoundryBackoff):
 
     @override
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        usage = backoff.usage_tokens(backoff._field(response_obj, "usage"))
+        usage = backoff.usage_tokens(backoff.get_field(response_obj, "usage"))
         self.trace.append("callback:failure")
         self.events.append(("failure", usage))
         await super().async_log_failure_event(
@@ -1612,15 +1612,6 @@ class GeneratedRouteTests(RouteCase):
         self.assertEqual(len(self.azure.bodies) - sends, 1)
         self.assertEqual(self.used(name), reserved)
         self.assertEqual(self.controller.estimator.calibration(name).samples, 0)
-
-
-def results(deployment):
-    """The deployment's result counters, which hold only bounded labels."""
-    return {
-        key: count
-        for key, count in deployment.counters.items()
-        if key.startswith(("outcome_", "failure_", "failed_after"))
-    }
 
 
 class OutcomeTests(ProxyRouteCase):

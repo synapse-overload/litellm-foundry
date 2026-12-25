@@ -222,7 +222,4 @@ def _submit_deployment(
             "none",
         )
     except foundry_azure.AzureError as error:
-        explained = foundry_diagnostics.deployment_failure(error, location)
-        if explained is error:
-            raise
-        raise explained from None
+        raise foundry_diagnostics.deployment_failure(error, location) from None

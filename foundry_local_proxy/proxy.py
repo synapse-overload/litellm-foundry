@@ -4,7 +4,6 @@ import argparse
 import base64
 from collections.abc import Iterator, Set
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 import json
 import os
@@ -25,12 +24,12 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 if TYPE_CHECKING or __package__:
-    from . import paths
+    from . import paths, telemetry_replay, telemetry_report
     from .foundry_deployments import effective_config
     from .foundry_models import pinned_model
     from .foundry_proxy_server import STATUS_PATH
     from .private_files import _reject_links, atomic_write
-    from .proxy_codex import CodexConfigurator
+    from .proxy_codex import configure_codex
     from .upstream_credentials import (
         BASE_VAR,
         KEY_VAR,
@@ -48,7 +47,9 @@ else:
     from foundry_proxy_server import STATUS_PATH
     import paths
     from private_files import _reject_links, atomic_write
-    from proxy_codex import CodexConfigurator
+    from proxy_codex import configure_codex
+    import telemetry_replay
+    import telemetry_report
     from upstream_credentials import (
         BASE_VAR,
         KEY_VAR,
@@ -184,15 +185,16 @@ def configure(
     if client == "codex":
         if path is not None:
             raise ValueError("--providers-file is only for Copilot.")
-        configurator: CodexConfigurator | CopilotConfigurator = CodexConfigurator(
-            default_model
-        )
+    elif default_model is not None:
+        raise ValueError("--default-model requires --client codex.")
     else:
-        if default_model is not None:
-            raise ValueError("--default-model requires --client codex.")
-        configurator = CopilotConfigurator(path or providers_path())
+        path = path or providers_path()
 
-    configurator.configure(base_url(port), key_argv(key_path), catalog(credentials))
+    url, key, models = base_url(port), key_argv(key_path), catalog(credentials)
+    if path is None:  # Codex, which has no providers file.
+        configure_codex(url, key, models, default_model)
+    else:
+        _merge_providers(path, *provider_entries(url, key, models))
 
 
 def _configured_key_path(existing_key: Path | None) -> Path:
@@ -269,17 +271,6 @@ def provider_entries(
         models.append(entry)
 
     return provider, models
-
-
-@dataclass
-class CopilotConfigurator:
-    path: Path
-
-    def configure(
-        self, url: str, key: list[str], models_by_alias: dict[str, str]
-    ) -> None:
-        provider, models = provider_entries(url, key, models_by_alias)
-        _merge_providers(self.path, provider, models)
 
 
 def _merge_providers(
@@ -417,33 +408,35 @@ def _clean_exit_on_sigterm() -> Iterator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
+def _server_arguments(config_path: Path, port: int) -> list[str]:
+    return [
+        "--num_workers",
+        "1",
+        "--config",
+        str(config_path),
+        "--host",
+        HOST,
+        "--port",
+        str(port),
+    ]
+
+
 def start(port: int, credentials: Path | None, existing_key: Path | None = None) -> int:
     """Run LiteLLM in the foreground and return its exit status."""
     config, environment = prepare_proxy(credentials)
 
-    if existing_key:
-        master_key = proxy_key(existing_key)
-    else:
-        master_key = proxy_key(default_key_path(), create=True)
-    _set_proxy_runtime(environment, master_key)
+    key_path = existing_key or default_key_path()
+    _set_proxy_runtime(environment, proxy_key(key_path, create=not existing_key))
 
     with (
         _clean_exit_on_sigterm(),
         paths.runtime_directory("foundry-proxy-") as directory,
     ):
-        path = write_config(directory, config)
         command = [
             sys.executable,
             "-m",
             "foundry_local_proxy.foundry_proxy_server",
-            "--num_workers",
-            "1",
-            "--config",
-            str(path),
-            "--host",
-            HOST,
-            "--port",
-            str(port),
+            *_server_arguments(write_config(directory, config), port),
         ]
         process = subprocess.Popen(command, env=environment, cwd=paths.IMPORT_ROOT)
         try:
@@ -663,18 +656,8 @@ def _spawn_proxy(
             sysconfig.get_path("purelib"),
         ]
 
-    arguments = [
-        "--config",
-        str(config_path),
-        "--host",
-        HOST,
-        "--port",
-        str(port),
-        "--num_workers",
-        "1",
-    ]
     return subprocess.Popen(
-        [*command, *arguments],
+        [*command, *_server_arguments(config_path, port)],
         env=environment,
         cwd=paths.IMPORT_ROOT,
         stdin=subprocess.DEVNULL,
@@ -733,11 +716,6 @@ def _parser() -> argparse.ArgumentParser:
         epilog="With no arguments, start the proxy on the default port.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    if TYPE_CHECKING or __package__:
-        from . import telemetry_replay, telemetry_report
-    else:
-        import telemetry_replay
-        import telemetry_report
     telemetry_report.register(commands)
     telemetry_replay.register(commands)
 

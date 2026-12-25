@@ -422,6 +422,12 @@ def from_provider(error, status):
     return error
 
 
+def with_status(error, status):
+    """An error whose status LiteLLM replaced after it chose the class."""
+    error.status_code = status
+    return error
+
+
 class FailureTests(unittest.TestCase):
     def test_codes_decide_before_status_or_class(self):
         def api(status, **body):
@@ -492,6 +498,10 @@ class FailureTests(unittest.TestCase):
                     message="words", llm_provider="azure", model="astra"
                 ),
                 litellm.exceptions.MidStreamFallbackError("words", "astra", "azure"),
+                with_status(status_error(litellm.ServiceUnavailableError), 402),
+                with_status(status_error(litellm.InternalServerError), 402),
+                with_status(status_error(litellm.BadGatewayError), 402),
+                with_status(status_error(litellm.APIConnectionError), 402),
             ],
             FailureClass.OTHER: [
                 api(200),
