@@ -6,6 +6,7 @@ always runs one worker. Extra workers would each admit against the full budget.
 
 import logging
 import os
+import signal
 import sys
 from typing import TYPE_CHECKING
 
@@ -98,6 +99,22 @@ def install_status_route() -> None:
     app.router.routes.insert(0, app.router.routes.pop())
 
 
+def flush_telemetry(signum: int, frame: object) -> None:
+    """Write the last telemetry records, then let the signal end the process.
+
+    uvicorn shuts down on SIGTERM and then raises it again. By default that ends
+    the process at once, before ``main`` can stop the writer.
+    """
+    from foundry_local_proxy import telemetry_writer
+
+    # Stopping is bounded. A second signal must not enter it again, because the
+    # writer's lock would then wait for this same thread.
+    signal.signal(signum, signal.SIG_IGN)
+    telemetry_writer.stop()
+    signal.signal(signum, signal.SIG_DFL)
+    signal.raise_signal(signum)
+
+
 def main() -> None:
     try:
         sys.argv[1:] = single_worker_arguments(sys.argv[1:])
@@ -141,9 +158,12 @@ def main() -> None:
     from foundry_local_proxy import telemetry_writer
 
     telemetry_writer.start()
+    signal.signal(signal.SIGTERM, flush_telemetry)
     try:
         run_server()
     finally:
+        # From here on flush_telemetry must not interrupt stop, which it calls too.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         telemetry_writer.stop()
 
 
