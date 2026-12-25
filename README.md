@@ -25,12 +25,10 @@ To change the code instead, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 Clone this repository and work from its root. Install [uv](https://docs.astral.sh/uv/)
 (0.13.15+), and GitHub Copilot CLI or Codex CLI. Azure CLI is not needed.
 
-Once per subscription, someone with subscription-level permission must register two resource
-providers, `Microsoft.CognitiveServices` and `Microsoft.Network`: in the Azure portal under the
-subscription's **Resource providers**, or with
-`az provider register --namespace NAMESPACE --subscription SUB --wait`.
-
-Then replace the placeholders below. The first command [signs in](#sign-in-to-azure).
+Replace the placeholders below. The second command [signs in](#sign-in-to-azure). The first
+deployment in a subscription also registers two resource providers, `Microsoft.CognitiveServices`
+and `Microsoft.Network`. That takes subscription-level permission; without it, ask a subscription
+owner to register them under **Resource providers** in the Azure portal.
 
 ```sh
 uv sync --locked
@@ -310,6 +308,7 @@ precedence, and an existing `az login`, which is used when nothing was saved.
 | **Regenerate** one Azure key and refresh the local copy | `uv run foundry rotate-key --slot key1 --yes` |
 | Update the firewall to this machine's current public IPv4 | `uv run foundry firewall` |
 | Adopt an existing firewall rule on first use | `uv run foundry firewall --old-ip PREVIOUS_PUBLIC_IPV4` |
+| Allow this machine too, next to the rules of others | `uv run foundry firewall --keep-existing` |
 | Read deployment models, versions, and rate limits into the local proxy snapshot | `uv run foundry sync-deployments` |
 | Report unallocated quota (not remaining TPM this minute) | `uv run foundry quotas --region francecentral --deployment-type GlobalStandard --json` |
 | **Deploy an account without models** | `uv run foundry deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral` |

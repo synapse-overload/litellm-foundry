@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import types
 from typing import Any, override
 import unittest
 from unittest import mock
@@ -174,6 +175,9 @@ class FoundryTests(unittest.TestCase):
         )
         self.path = foundry_account.credentials_path()
         self.path.parent.mkdir()
+        self.register = self.enterContext(
+            mock.patch.object(foundry_deploy, "register_providers")
+        )
 
     def cli(self, *args):
         output = io.StringIO()
@@ -1066,6 +1070,7 @@ class DiagnosticsTests(unittest.TestCase):
 
         failure = azure_failure(document)
         calls = []
+        self.enterContext(mock.patch.object(foundry_deploy, "register_providers"))
 
         def azure(method, path, api_version, **_):
             calls.append((method, path))
@@ -1202,6 +1207,54 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("InsufficientQuota (quota exhausted)", output)
         self.assertNotIn("capacity not allowed", output)
         self.assertNotIn("another region with --location", output)
+
+
+class ProviderRegistrationTests(unittest.TestCase):
+    REGISTERED = types.MappingProxyType({"registrationState": "Registered"})
+    MISSING = types.MappingProxyType({"registrationState": "NotRegistered"})
+
+    def register(self, *replies):
+        with (
+            mock.patch.object(transport, "request", side_effect=replies) as azure,
+            mock.patch.object(foundry_deploy.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            foundry_deploy.register_providers(SUB)
+        return sent(azure)
+
+    def test_only_a_missing_provider_is_registered(self):
+        done, missing = dict(self.REGISTERED), dict(self.MISSING)
+        network = "Microsoft.Network"
+
+        self.assertEqual(
+            self.register(done, missing, None, missing, done),
+            [
+                ("GET", "Microsoft.CognitiveServices"),
+                ("GET", network),
+                ("POST", "register"),
+                ("GET", network),
+                ("GET", network),
+            ],
+        )
+
+    def test_a_limited_account_may_still_try_to_deploy(self):
+        refused = transport.AzureError("no", status=403)
+
+        self.assertEqual(
+            [method for method, _ in self.register(refused, refused)], ["GET", "GET"]
+        )
+
+    def test_a_registration_that_fails_or_never_ends_is_an_error(self):
+        missing = dict(self.MISSING)
+
+        with self.assertRaises(foundry.FoundryError):
+            self.register(missing, transport.AzureError("no", status=403))
+
+        with (
+            mock.patch.object(foundry_deploy, "REGISTRATION_POLLS", 2),
+            self.assertRaisesRegex(foundry.FoundryError, "still registering"),
+        ):
+            self.register(missing, None, missing, missing)
 
 
 class PreflightDiagnosticsTests(unittest.TestCase):

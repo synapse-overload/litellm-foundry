@@ -26,6 +26,7 @@ def firewall(args: argparse.Namespace) -> None:
         target.name,
         public_ip=args.public_ip,
         old_ip=args.old_ip,
+        keep_existing=args.keep_existing,
     )
     print(f"Confirmed firewall IP for {target}: {ip}")
 
@@ -70,8 +71,14 @@ def parser() -> argparse.ArgumentParser:
     firewall_parser.add_argument(
         "--public-ip", help="new public IPv4 (default: discover via ipify.org)"
     )
-    firewall_parser.add_argument(
+    previous = firewall_parser.add_mutually_exclusive_group()
+    previous.add_argument(
         "--old-ip", help="existing host rule to explicitly adopt if none is managed"
+    )
+    previous.add_argument(
+        "--keep-existing",
+        action="store_true",
+        help="add a rule for this machine next to those of other machines",
     )
     sync = commands.add_parser(
         "sync-deployments", help="read Azure deployment metadata for the local proxy"

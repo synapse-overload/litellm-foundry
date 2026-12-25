@@ -80,12 +80,17 @@ def update(
     name: str,
     public_ip: str | None = None,
     old_ip: str | None = None,
+    *,
+    keep_existing: bool = False,
 ) -> str:
     """Allow public_ip, then remove only the tracked (or explicit) old host rule.
 
     Existing unrelated rules are never guessed as the old IP. For initial
     adoption with other IP rules, provide old_ip explicitly. A pending change
     must be retried with the same new IP; concurrent updates are rejected.
+
+    With keep_existing, a first rule for this machine is added next to rules that
+    may belong to other machines, instead of asking which one it replaces.
     """
     account = Target(subscription, resource_group, name)
     target = _target(subscription, resource_group, name)
@@ -95,7 +100,22 @@ def update(
     path = _state_path(root, target)
 
     with _locked(path):
-        return _update_locked(path, target, account, new, old_ip)
+        return _update_locked(
+            path, target, account, new, old_ip, keep_existing=keep_existing
+        )
+
+
+def is_allowed(account: Target, address: str) -> bool:
+    """Whether the account's firewall already admits this address."""
+    response = read_account(account)
+    try:
+        acl = response["properties"].get("networkAcls")
+        if acl is None or acl["defaultAction"] == "Allow":
+            return True
+        host = ipaddress.IPv4Address(address)
+        return any(host in network for _, network in _parse_rules(acl))
+    except AttributeError, KeyError, TypeError, ValueError:
+        raise foundry.FoundryError("Unexpected account network ACLs.") from None
 
 
 # --- State file ---------------------------------------------------------------
@@ -414,6 +434,8 @@ def _update_locked(
     account: Target,
     new: str,
     old_ip: str | None,
+    *,
+    keep_existing: bool,
 ) -> str:
     """Carry out ``update`` while holding the account's lock."""
     state = _recover_deployment(path, target, account, old_ip=old_ip)
@@ -429,7 +451,13 @@ def _update_locked(
     # A pending change from a current record is resumed exactly as planned.
     if not (trusted and pending):
         pending = _plan_change(
-            pending, rules, trusted=trusted, managed=managed, new=new, old_ip=old_ip
+            pending,
+            rules,
+            trusted=trusted,
+            managed=managed,
+            new=new,
+            old_ip=old_ip,
+            keep_existing=keep_existing,
         )
         _save(path, target, managed, pending)
 
@@ -464,6 +492,7 @@ def _plan_change(
     managed: str | None,
     new: str,
     old_ip: str | None,
+    keep_existing: bool,
 ) -> State:
     """Decide which rule the change replaces, refusing to guess.
 
@@ -487,10 +516,10 @@ def _plan_change(
 
     if not pending:
         has_other_rules = len(new_rules) != len(rules)
-        if not trusted and old is None and has_other_rules:
+        if not trusted and old is None and has_other_rules and not keep_existing:
             raise foundry.FoundryError(
-                "Specify --old-ip for the previous host rule; "
-                "other rules are left alone."
+                "Specify --old-ip for the previous host rule, or --keep-existing "
+                "to add a rule for this machine; other rules are left alone."
             )
         if managed is None and old_ip is not None and not _matches(rules, old_ip):
             raise foundry.FoundryError(
