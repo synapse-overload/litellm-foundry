@@ -1,8 +1,10 @@
 name: Packages
 
 # Only builds the deb and RPM packages. Installing them is tested during
-# development, with packaging/test-install.sh.
+# development, with packaging/test-install.sh. A version tag also drafts a release.
 on:
+  push:
+    tags: [v*]
   pull_request:
     paths:
       - packaging/**
@@ -66,3 +68,29 @@ jobs:
           # The packages are compressed already.
           compression-level: 0
           retention-days: 7
+
+  release:
+    # Only a draft: someone installs these packages before publishing them.
+    name: Draft the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          # The tag has to name the version in pyproject.toml, which was built.
+          test -f "foundry-local-proxy_${TAG#v}-1_amd64.deb"
+          sha256sum -- * > SHA256SUMS
+          gh release create "$TAG" --draft --verify-tag --generate-notes --title "$TAG" ./*

@@ -1,6 +1,6 @@
 [project]
 name = "foundry-local-proxy"
-version = "0.1.1"
+version = "0.2.0"
 requires-python = ">=3.15.2,<3.16"
 dependencies = [
     "azure-core>=1.41,<2",

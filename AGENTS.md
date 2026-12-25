@@ -47,6 +47,7 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/paths.py` | where the bundled files are and where state is kept; no other module builds these paths |
 | `foundry_local_proxy/data/` | files shipped in the wheel: `main.bicep` with its compiled `main.json`, the pinned `foundry-models.json`, and the LiteLLM policy |
 | `README.md`, `docs/rate-limiting.md` | for users: setup and daily use; limits, counters, settings and telemetry |
+| `docs/run-from-source.md` | for users without a package: running from a checkout with `uv` |
 | `docs/litellm-primer.md` | for both: the LiteLLM concepts used here, and what the proxy overrides |
 | `CONTRIBUTING.md` | for developers: where things are documented, and the local checks |
 | `docs/admission-control.md` | for developers: why admission control works the way it does |

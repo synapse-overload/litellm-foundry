@@ -1,6 +1,7 @@
 # Developing the proxy
 
-This is for changing the code. To use the proxy, read the [README](README.md).
+This is for changing the code. To use the proxy, read the [README](README.md); to start it from a
+checkout, [docs/run-from-source.md](docs/run-from-source.md).
 
 ## Where things are documented
 
@@ -75,6 +76,13 @@ done
 
 `packaging/test-install.sh` also tests the service on a machine that runs systemd. Run it only on
 a system you can throw away: it adds users and removes the proxy's state.
+
+### Release
+
+1. Raise `version` in `pyproject.toml`, run `uv lock`, and merge that.
+2. Tag the merge commit `vVERSION` and push the tag. The `Packages` workflow builds everything again
+   and attaches it, with checksums, to a **draft** release. A `v` tag cannot be moved or deleted.
+3. Test the draft's packages as above, then publish the release on GitHub.
 
 ## Source control and local checks
 

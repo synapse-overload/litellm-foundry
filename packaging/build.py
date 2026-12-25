@@ -96,14 +96,27 @@ def runtime_version() -> str:
         packages = tomllib.load(stream)["package"]
     (litellm,) = (p["version"] for p in packages if p["name"] == "litellm")
 
-    changed = run(
-        *("git", "log", "-1", "--format=%cd", "--date=format-local:%Y%m%d%H%M"),
+    history = run(
+        *("git", "log", "--format=%H %cd", "--date=format-local:%Y%m%d%H%M"),
         *("--", "uv.lock", "packaging/build.py"),
         environment={"TZ": "UTC"},
     )
-    if not changed:
-        raise SystemExit("The runtime's version needs the Git history of uv.lock.")
-    return f"{litellm}.{changed}"
+    for line in history.splitlines():
+        commit, changed = line.split()
+        if runtime_inputs(commit) != runtime_inputs(f"{commit}^"):
+            return f"{litellm}.{changed}"
+    raise SystemExit("The runtime's version needs the Git history of uv.lock.")
+
+
+def runtime_inputs(commit: str) -> tuple[list[object], str]:
+    """Return what decided the runtime's contents at a commit.
+
+    The lock file also records this project's own version. Without leaving that
+    out, every release would make users download the same runtime again.
+    """
+    lock = tomllib.loads(run("git", "show", f"{commit}:uv.lock"))
+    dependencies = [p for p in lock["package"] if p["name"] != NAME]
+    return dependencies, run("git", "show", f"{commit}:packaging/build.py")
 
 
 # --- Contents -----------------------------------------------------------------

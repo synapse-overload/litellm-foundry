@@ -2,6 +2,7 @@
 
 import configparser
 import contextlib
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -314,6 +315,35 @@ class PackagedFileTests(unittest.TestCase):
         self.assertIn(f'requires-python = ">={python},', project)
         self.assertIn('exclude-dependencies = ["litellm-enterprise"', project)
         self.assertIn(f'{{"schema": {foundry_deployments.SNAPSHOT_SCHEMA},', install)
+
+    def test_a_release_of_the_proxy_alone_keeps_the_runtime(self):
+        path = PACKAGING.parent / "build.py"
+        spec = importlib.util.spec_from_file_location("packaging_build", path)
+        assert spec is not None and spec.loader is not None
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
+
+        def lock(proxy: str, httpx: str) -> str:
+            versions = {build.NAME: proxy, "httpx": httpx}
+            return "".join(
+                f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+                for name, version in versions.items()
+            )
+
+        answers = {
+            "release:uv.lock": lock("0.2.0", "2"),
+            "release^:uv.lock": lock("0.1.0", "2"),
+            "update:uv.lock": lock("0.1.0", "2"),
+            "update^:uv.lock": lock("0.1.0", "1"),
+        }
+
+        def run(*command: str, environment: object = None) -> str:
+            if command[1] == "log":
+                return "release 202602010000\nupdate 202601010000"
+            return answers.get(command[2], "the same build script")
+
+        with mock.patch.object(build, "run", run):
+            self.assertRegex(build.runtime_version(), r"^[\d.]+\.202601010000$")
 
     def test_the_command_uses_the_shared_state(self):
         script = (PACKAGING.parent / "foundry-local-proxy.sh").read_text(
