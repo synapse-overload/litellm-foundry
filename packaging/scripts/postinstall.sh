@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs after an installation and after an upgrade, on Debian and Red Hat systems.
+# Runs after an installation and after an upgrade, for the deb and for the RPM.
 set -e
 
 systemd-sysusers foundry-local-proxy.conf

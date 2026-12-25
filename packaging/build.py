@@ -31,8 +31,8 @@ PREFIX = Path("/usr/lib") / NAME
 PYTHON = "3.15.2"
 SITE_PACKAGES = "lib/python3.15/site-packages"
 
-# The oldest C library that the compiled dependencies accept: Debian 12,
-# Ubuntu 22.04 and RHEL 9.
+# The oldest C library that the compiled dependencies accept. Every supported
+# system has a newer one.
 GLIBC = "2.34"
 
 ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}

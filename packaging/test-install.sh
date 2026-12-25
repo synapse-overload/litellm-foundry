@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the packages on this machine, use them, and remove them again.
 #
-# Run as root on a disposable system: a container, or a CI machine. Give it the
+# Run as root on a disposable system, such as a container. Give it the
 # directory with the packages. It uses a made-up key and never contacts Azure.
 set -eu
 
@@ -22,6 +22,13 @@ if command -v apt-get >/dev/null; then
     install() { apt-get install -qq -y --reinstall "$packages"/*_"$architecture".deb >/dev/null; }
     remove() { apt-get remove -qq -y foundry-local-proxy >/dev/null; }
     apt-get update -qq
+elif command -v zypper >/dev/null; then
+    architecture=$(uname -m)
+    install() {
+        zypper --quiet --non-interactive install --force --allow-unsigned-rpm \
+            "$packages"/*."$architecture".rpm >/dev/null
+    }
+    remove() { zypper --quiet --non-interactive remove foundry-local-proxy >/dev/null; }
 else
     architecture=$(uname -m)
     install() {

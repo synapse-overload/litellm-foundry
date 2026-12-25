@@ -60,12 +60,21 @@ uv run packaging/build.py --nfpm PATH_TO_NFPM
 - **Modules are compiled during the build**, because the service cannot write next to them.
 - **`litellm-enterprise` is never included.** Its license forbids distributing it. `pyproject.toml`
   excludes it, and the build fails if it appears.
-- **Supported:** x86-64 and arm64, with glibc 2.34 or later: Debian 12, Ubuntu 22.04, RHEL 9 and
-  Fedora, or later.
+- **Supported:** Debian 13, Ubuntu 24.04 and 26.04, Fedora 45 and openSUSE Leap 16.1, on x86-64 and
+  arm64.
 
-The `Packages` workflow installs them on those systems with `packaging/test-install.sh`, with and
-without systemd. Run that script only on a system you can throw away: it adds users and removes
-the proxy's state.
+The `Packages` workflow only builds them. Before a release, or after a change in `packaging`, test
+the installation in containers, using the packages in `dist`:
+
+```sh
+for image in debian:13 ubuntu:24.04 ubuntu:26.04 fedora:45 opensuse/leap:16.1; do
+    podman run --rm --volume "$PWD:/src:ro" "docker.io/$image" \
+        /src/packaging/test-install.sh /src/dist || echo "$image failed"
+done
+```
+
+`packaging/test-install.sh` also tests the service on a machine that runs systemd. Run it only on
+a system you can throw away: it adds users and removes the proxy's state.
 
 ## Source control and local checks
 
