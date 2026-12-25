@@ -20,7 +20,12 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/foundry_{deploy,keys,quotas,sync}.py` | one command group each |
 | `foundry_local_proxy/foundry_firewall.py` | IP rule replacement and the deployment journal |
 | `foundry_local_proxy/foundry_setup.py`, `foundry_local_proxy/foundry_setup_screens.py` | the `setup` command: flags and what it configures; its terminal questions |
-| `foundry_local_proxy/settings.py` | the port that setup saves |
+| `foundry_local_proxy/cli.py` | `foundry-local-proxy`, the one command that the packages install: every subcommand of `foundry` and `proxy` |
+| `foundry_local_proxy/settings.py` | the port and endpoint that setup saves, readable by users of a system-wide proxy |
+| `foundry_local_proxy/system_state.py` | who may read each file of a system-wide installation, and restarting its service |
+| `packaging/systemd/` | the service, its account and its directories, for the deb and RPM packages |
+| `packaging/build.py`, `packaging/scripts/` | builds the runtime and application packages; what they run when installed and removed |
+| `packaging/test-install.sh` | installs, uses and removes the packages; for disposable systems only |
 | `foundry_local_proxy/foundry_azure.py` | the only place that sends Azure management requests: retries, paging, errors |
 | `foundry_local_proxy/foundry_login.py` | Azure sign-in: saved, service principal or Azure CLI; the `login` and `logout` commands |
 | `foundry_local_proxy/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |

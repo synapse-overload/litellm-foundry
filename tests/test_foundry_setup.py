@@ -226,7 +226,7 @@ class FlagTests(SetupTestCase):
             status, output = self.cli(*self.flags("update"))
 
         self.assertEqual(status, 1)
-        self.assertIn("foundry firewall --keep-existing", output)
+        self.assertIn("foundry-local-proxy firewall --keep-existing", output)
         self.assertIn("refused", output)
         self.assert_configured()
 
@@ -248,7 +248,7 @@ class FlagTests(SetupTestCase):
                 foundry.main(["setup", "--port", port])
 
     def test_the_port_of_the_running_proxy_can_be_kept(self):
-        settings.save_port(self.port)
+        settings.save(port=self.port)
 
         with socket.socket() as running:
             running.bind((proxy.HOST, self.port))
@@ -258,7 +258,7 @@ class FlagTests(SetupTestCase):
         self.assertEqual(status, 0, output)
 
     def test_the_commands_use_the_saved_port(self):
-        settings.save_port(self.port)
+        settings.save(port=self.port)
 
         with mock.patch.object(proxy, "start", return_value=0) as start:
             self.assertEqual(proxy.main([]), 0)
@@ -266,7 +266,7 @@ class FlagTests(SetupTestCase):
             self.assertEqual(proxy.main(["start", "--port", "4999"]), 0)
             self.assertEqual(start.call_args.args[0], 4999)
 
-            for text in ("not json", "{}", '{"port": "4000"}', '{"port": 0}'):
+            for text in ("not json", "[]", '{"port": "4000"}', '{"port": 0}'):
                 settings.settings_path().write_text(text, encoding="utf-8")
                 errors = io.StringIO()
                 with (
@@ -275,7 +275,7 @@ class FlagTests(SetupTestCase):
                     self.assertRaises(SystemExit),
                 ):
                     proxy.main([])
-                self.assertIn("foundry setup", errors.getvalue())
+                self.assertIn("foundry-local-proxy setup", errors.getvalue())
 
         # Setup itself repairs the file.
         self.assertEqual(self.cli(*self.flags())[0], 0)
@@ -481,12 +481,12 @@ class ScreenTests(SetupTestCase):
         self.azure.accounts = []
         status, output = self.press([PICK])
         self.assertEqual(status, 1)
-        self.assertIn("foundry deploy", output)
+        self.assertIn("foundry-local-proxy deploy", output)
 
         self.azure.subscriptions = []
         status, output = self.press([])
         self.assertEqual(status, 1)
-        self.assertIn("foundry login --tenant", output)
+        self.assertIn("foundry-local-proxy login --tenant", output)
 
     def test_an_unknown_public_address_skips_the_firewall(self):
         refused = foundry.FoundryError("offline")

@@ -736,7 +736,7 @@ class FoundryTests(unittest.TestCase):
             status, output = self.cli("rotate-key", "--slot", "key1", "--yes")
 
         self.assertEqual(status, 1)
-        self.assertIn("foundry credentials", output)
+        self.assertIn("foundry-local-proxy credentials", output)
         self.assertNotIn("test-secret-write-error", output)
         self.assertEqual(self.saved()["api_key"], updated["key2"])
 

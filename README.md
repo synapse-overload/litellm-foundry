@@ -288,6 +288,9 @@ need no reconfiguration.
 3. the port on which the proxy listens;
 4. whether to admit this machine in the account's firewall, if it is not admitted yet.
 
+Messages name the command `foundry-local-proxy`, which offers every subcommand of `foundry` and
+`proxy`; in a checkout, all three work.
+
 It shows a summary before it changes anything. Then it saves the account's key, its deployments
 and limits, the port and a new local proxy key in the [state directory](#where-files-are-kept).
 You can run it again at any time; an existing local proxy key is kept.

@@ -1,0 +1,68 @@
+name: Packages
+
+# Only builds the deb and RPM packages. Installing them is tested during
+# development, with packaging/test-install.sh.
+on:
+  pull_request:
+    paths:
+      - packaging/**
+      - foundry_local_proxy/**
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/packages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build for ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            uv: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+            nfpm: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            uv: 8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef
+            nfpm: c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The runtime's version is the time its contents last changed.
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          checksum: ${{ matrix.uv }}
+          enable-cache: false
+      - name: Get nfpm
+        env:
+          VERSION: 2.49.2
+          ARCH: ${{ matrix.arch }}
+          SHA256: ${{ matrix.nfpm }}
+        run: |
+          archive="$RUNNER_TEMP/nfpm.tar.gz"
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://github.com/goreleaser/nfpm/releases/download/v$VERSION/nfpm_${VERSION}_Linux_$ARCH.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" nfpm
+      - run: uv run --locked packaging/build.py --nfpm "$RUNNER_TEMP/nfpm"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/
+          # The packages are compressed already.
+          compression-level: 0
+          retention-days: 7

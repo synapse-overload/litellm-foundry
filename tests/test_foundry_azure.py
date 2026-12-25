@@ -168,7 +168,9 @@ class RequestTests(unittest.TestCase):
         self.credential.get_token.side_effect = ClientAuthenticationError("SECRET")
         session = self.azure()
 
-        with self.assertRaisesRegex(foundry.FoundryError, "foundry login") as error:
+        with self.assertRaisesRegex(
+            foundry.FoundryError, "foundry-local-proxy login"
+        ) as error:
             self.read()
 
         self.assertEqual(session.sent, [])
@@ -372,7 +374,9 @@ class LoginTests(unittest.TestCase):
         path.parent.mkdir()
         for text in ("not json", "[]", '{"method": "device-code"}'):
             path.write_text(text, encoding="utf-8")
-            with self.assertRaisesRegex(foundry.FoundryError, "run 'foundry login'"):
+            with self.assertRaisesRegex(
+                foundry.FoundryError, "run 'foundry-local-proxy login'"
+            ):
                 foundry_login.credential(SUB)
 
 

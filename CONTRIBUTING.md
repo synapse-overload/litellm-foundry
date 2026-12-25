@@ -17,6 +17,65 @@ The README and [docs/rate-limiting.md](docs/rate-limiting.md) are for users. Upd
 same change that alters what a user sees or types; put reasons, evidence and internals in the
 documents above.
 
+## The system-wide installation
+
+The deb and RPM packages install the files in `packaging/systemd`. They run the proxy as a
+system service, from `/var/lib/foundry-local-proxy`, under its own account.
+
+| File in the state directory | Who can read it, besides root |
+| --- | --- |
+| `.secrets/foundry.json`, the Azure key | the service |
+| `.secrets/proxy.key`, the port and endpoint, the deployment snapshot | the service and members of `foundry-proxy-users` |
+| `.secrets/azure-login.json`, the Azure sign-in, and everything else | nobody |
+
+- **Root owns the configuration.** The service can write only its telemetry, so a fault in the
+  proxy cannot change its own settings or reach the Azure sign-in. Only root runs `setup`.
+- **`private_files.atomic_write` sets the access** before a file appears, using the list in
+  `system_state.py`. A new shared file must be added there; anything else stays private to root.
+- **The service never changes the firewall.** That needs the Azure sign-in, which it cannot read.
+- **`Type=notify`:** the proxy tells systemd when its port accepts connections. LiteLLM can take
+  over half a minute to load on a small computer.
+- **Containers** without systemd run the same `setup`, then `foundry-local-proxy start` in the
+  foreground.
+
+`systemd-analyze security --offline=true packaging/systemd/foundry-local-proxy.service` rates the
+unit's sandbox.
+
+## The packages
+
+`packaging/build.py` builds a deb and an RPM of each package, for the architecture it runs on. It
+needs [nfpm](https://nfpm.goreleaser.com) and writes to `dist`:
+
+```sh
+uv run packaging/build.py --nfpm PATH_TO_NFPM
+```
+
+| Package | Contents | Changes |
+| --- | --- | --- |
+| `foundry-local-proxy-runtime`, about 200 MB | Python and the locked dependencies, in `/usr/lib/foundry-local-proxy` | when `uv.lock` or the build script changes |
+| `foundry-local-proxy`, under 1 MB | the proxy, its command and its service | with every release |
+
+- **The proxy requires the exact runtime it was built with**, because it relies on internals of one
+  LiteLLM version. The runtime's version is LiteLLM's, followed by the time of its last change.
+- **Modules are compiled during the build**, because the service cannot write next to them.
+- **`litellm-enterprise` is never included.** Its license forbids distributing it. `pyproject.toml`
+  excludes it, and the build fails if it appears.
+- **Supported:** Debian 13, Ubuntu 24.04 and 26.04, Fedora 45 and openSUSE Leap 16.1, on x86-64 and
+  arm64.
+
+The `Packages` workflow only builds them. Before a release, or after a change in `packaging`, test
+the installation in containers, using the packages in `dist`:
+
+```sh
+for image in debian:13 ubuntu:24.04 ubuntu:26.04 fedora:45 opensuse/leap:16.1; do
+    podman run --rm --volume "$PWD:/src:ro" "docker.io/$image" \
+        /src/packaging/test-install.sh /src/dist || echo "$image failed"
+done
+```
+
+`packaging/test-install.sh` also tests the service on a machine that runs systemd. Run it only on
+a system you can throw away: it adds users and removes the proxy's state.
+
 ## Source control and local checks
 
 Commit the Bicep template, Python package, LiteLLM configuration, and `uv.lock`.

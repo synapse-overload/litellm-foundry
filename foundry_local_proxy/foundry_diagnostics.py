@@ -98,7 +98,7 @@ ADVICE = {
     Reason.EXHAUSTED_QUOTA: (
         "Free quota by lowering the capacity of other deployments, or request an "
         "increase in the Azure AI Foundry portal under Management center > Quota"
-        "{where}. 'foundry quotas --deployment-type GlobalStandard' "
+        "{where}. 'foundry-local-proxy quotas --deployment-type GlobalStandard' "
         "shows the unallocated quota."
     ),
     Reason.NO_CAPACITY: (
@@ -162,6 +162,6 @@ def deployment_failure(error: FoundryError, region: str | None) -> FoundryError:
         f"Deployment failed: Azure reported {causes}.\n  {steps}\n"
         "Azure's own output is not shown; the failed deployment's details are in "
         "the Azure portal under the resource group's Deployments. After fixing "
-        "the cause, rerun the same deploy command; 'foundry firewall' covers an "
-        "interrupted deployment."
+        "the cause, rerun the same deploy command; 'foundry-local-proxy firewall' "
+        "covers an interrupted deployment."
     )
