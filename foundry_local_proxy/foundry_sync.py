@@ -29,7 +29,7 @@ def sync_deployments(
             # A successful sync replaces an older or malformed snapshot.
             previous = None
 
-        response = foundry_account.account_az(["deployment", "list"], target)
+        response = foundry_account.read_deployments(target)
         try:
             deployments = foundry_deployments.normalize_deployments(response)
         except ValueError as error:

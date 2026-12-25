@@ -27,7 +27,7 @@ ACCOUNT_ID = (
 
 
 class FakeAzure:
-    """An in-memory stand-in for the Azure CLI calls the firewall code makes."""
+    """An in-memory stand-in for the requests that the firewall code makes."""
 
     def __init__(self, rules=None):
         # Any: some tests replace it with a malformed value.
@@ -39,7 +39,8 @@ class FakeAzure:
         }
         self.public_network_access: object = "Enabled"
 
-        # (action, arguments) for every account command, in order.
+        # (action, address) for every account request, in order. The address is
+        # None for "show".
         self.calls = []
 
         # Set to (action, "before" or "after") to fail that change once.
@@ -49,53 +50,54 @@ class FakeAzure:
         self.deployment_status = {}
         self.operations = {}
 
-    def __call__(self, args, subscription, output="json"):
-        assert subscription == SUB
+    def __call__(self, method, path, api_version, *, body=None, **_):
+        if "/Microsoft.Resources/deployments/" in path:
+            return self._deployment(path)
 
-        if args[:3] == ["deployment", "group", "list"]:
-            return self._deployment_states(args)
+        assert path == ACCOUNT_ID, path
 
-        if args[:4] == ["deployment", "operation", "group", "list"]:
-            return self.operations[args[args.index("--name") + 1]]
-
-        assert args[args.index("--name") + 1] == NAME
-        assert args[args.index("--resource-group") + 1] == GROUP
-
-        action = args[3] if args[2] == "network-rule" else "show"
-        self.calls.append((action, args[:]))
-
-        if action == "show":
+        if method == "GET":
+            self.calls.append(("show", None))
             return self._show()
 
-        assert output == "none"
-        self._change_rule(action, args[args.index("--ip-address") + 1])
+        assert method == "PATCH"
+        self._replace_acl(body)
 
-    def _deployment_states(self, args):
-        # The name is quoted inside the --query argument.
-        deployment_name = args[-1].split("'")[1]
-        status = self.deployment_status.get(deployment_name)
-        return [{"state": status}] if status else []
+    def _deployment(self, path):
+        name = path.split("/deployments/")[1].removesuffix("/operations")
+        if path.endswith("/operations"):
+            return {"value": [{"properties": row} for row in self.operations[name]]}
+
+        if name not in self.deployment_status:
+            entries = (transport.ErrorEntry("DeploymentNotFound"),)
+            raise transport.AzureError("not found", entries, 404)
+        return {"properties": {"provisioningState": self.deployment_status[name]}}
 
     def _show(self):
-        properties: dict[str, object] = {"networkAcls": copy.deepcopy(self.acl)}
+        properties: dict[str, object] = {
+            "networkAcls": copy.deepcopy(self.acl),
+            "provisioningState": "Succeeded",
+        }
 
         if self.public_network_access is not OMITTED:
             properties["publicNetworkAccess"] = self.public_network_access
 
         return {"properties": properties}
 
-    def _change_rule(self, action, ip):
+    def _replace_acl(self, body):
+        # Only the network settings are sent, so nothing else can change.
+        assert list(body) == ["properties"]
+        assert list(body["properties"]) == ["networkAcls"]
+        acl = body["properties"]["networkAcls"]
+
+        before = [rule["value"] for rule in self.acl["ipRules"] or []]
+        after = [rule["value"] for rule in acl["ipRules"]]
+        action = "add" if len(after) > len(before) else "remove"
+        (address,) = set(before) ^ set(after)
+        self.calls.append((action, address))
+
         self._fail_if_requested(action, "before")
-
-        if action == "add":
-            if self.acl["ipRules"] is None:
-                self.acl["ipRules"] = []
-            self.acl["ipRules"].append({"value": ip + "/32"})
-        elif action == "remove":
-            self.acl["ipRules"] = [r for r in self.acl["ipRules"] if r["value"] != ip]
-        else:
-            raise AssertionError(action)
-
+        self.acl = copy.deepcopy(acl)
         self._fail_if_requested(action, "after")
 
     def _fail_if_requested(self, action, moment):
@@ -111,7 +113,9 @@ class FirewallTests(unittest.TestCase):
         self.azure = FakeAzure(
             [{"value": OLD + "/32"}, {"value": "9.9.9.0/24"}, {"value": "4.2.2.2"}]
         )
-        self.enterContext(mock.patch.object(transport, "az", side_effect=self.azure))
+        self.enterContext(
+            mock.patch.object(transport, "request", side_effect=self.azure)
+        )
 
     def update(self, **kwargs):
         return firewall.update(self.root, SUB, GROUP, NAME, **kwargs)
@@ -133,13 +137,9 @@ class FirewallTests(unittest.TestCase):
 
         self.assertLess(actions.index("add"), actions.index("remove"))
 
-        remove_args = next(
-            args for action, args in self.azure.calls if action == "remove"
-        )
-
-        self.assertEqual(remove_args[-1], OLD + "/32")
+        self.assertIn(("remove", OLD + "/32"), self.azure.calls)
         self.assertEqual(
-            self.azure.acl["ipRules"], [*before["ipRules"][1:], {"value": NEW + "/32"}]
+            self.azure.acl["ipRules"], [*before["ipRules"][1:], {"value": NEW}]
         )
 
         for key in ("defaultAction", "virtualNetworkRules", "bypass"):
@@ -245,7 +245,7 @@ class FirewallTests(unittest.TestCase):
                     root = self.root / (action + when)
                     azure = FakeAzure([{"value": OLD + "/32"}, {"value": "9.9.9.0/24"}])
 
-                    with mock.patch.object(transport, "az", side_effect=azure):
+                    with mock.patch.object(transport, "request", side_effect=azure):
                         with firewall.deployment(root, SUB, GROUP, NAME, OLD) as begin:
                             begin()
 
@@ -264,22 +264,22 @@ class FirewallTests(unittest.TestCase):
 
                     self.assertEqual(
                         azure.acl["ipRules"],
-                        [{"value": "9.9.9.0/24"}, {"value": NEW + "/32"}],
+                        [{"value": "9.9.9.0/24"}, {"value": NEW}],
                     )
 
     def test_unconfirmed_add_never_removes_old(self):
         self.remember()
         real_azure = self.azure
 
-        def stale_add(args, subscription, output="json"):
-            if args[:4] == ["cognitiveservices", "account", "network-rule", "add"]:
-                real_azure.calls.append(("add", args))
+        def stale_add(method, path, api_version, **options):
+            if method == "PATCH":
+                real_azure.calls.append(("add", NEW))
                 return None
 
-            return real_azure(args, subscription, output)
+            return real_azure(method, path, api_version, **options)
 
         with (
-            mock.patch.object(transport, "az", side_effect=stale_add),
+            mock.patch.object(transport, "request", side_effect=stale_add),
             self.assertRaises(foundry.FoundryError),
         ):
             self.update(public_ip=NEW)
@@ -461,6 +461,19 @@ class FirewallTests(unittest.TestCase):
         ):
             self.update()
 
+    def test_only_a_missing_deployment_counts_as_never_submitted(self):
+        """A missing resource group may be a mistake, so it settles nothing."""
+        self.remember()
+        self.interrupt_deployment(NEW, "Running")
+        entries = (transport.ErrorEntry("ResourceGroupNotFound"),)
+        refusal = transport.AzureError("no such group", entries, 404)
+
+        with (
+            mock.patch.object(transport, "request", side_effect=refusal),
+            self.assertRaisesRegex(foundry.FoundryError, "no such group"),
+        ):
+            self.remember(NEW)
+
     def test_concurrent_operation_rejected_and_lock_released(self):
         with (
             firewall._locked(self.state_path()),
@@ -474,16 +487,11 @@ class FirewallTests(unittest.TestCase):
         self.remember()
         unrelated = self.azure.acl["ipRules"][1:]
 
-        def deploy(command, subscription, output="json"):
-            if command[:2] == ["group", "exists"]:
-                return True
+        def deploy(method, path, api_version, **_):
+            if method != "PUT":
+                return None  # The group and the account exist.
 
-            if command[:2] == ["resource", "list"]:
-                return [ACCOUNT_ID]
-
-            self.assertEqual(command[:3], ["deployment", "group", "create"])
-
-            deployment_name = command[command.index("--name") + 1]
+            deployment_name = path.rpartition("/")[2]
             journal = json.loads(self.state_path().read_bytes())
 
             self.assertEqual(
@@ -493,14 +501,14 @@ class FirewallTests(unittest.TestCase):
             self.azure.deployment_status[deployment_name] = "Failed"
             self.azure.operations[deployment_name] = [
                 {
-                    "resource": ACCOUNT_ID.upper(),
-                    "action": "Create",
-                    "state": "Succeeded",
+                    "targetResource": {"id": ACCOUNT_ID.upper()},
+                    "provisioningOperation": "Create",
+                    "provisioningState": "Succeeded",
                 },
                 {
-                    "resource": ACCOUNT_ID + "/deployments/astra",
-                    "action": "Create",
-                    "state": "Failed",
+                    "targetResource": {"id": ACCOUNT_ID + "/deployments/astra"},
+                    "provisioningOperation": "Create",
+                    "provisioningState": "Failed",
                 },
             ]
             self.azure.acl["ipRules"] = [{"value": NEW + "/32"}, *unrelated]
@@ -508,7 +516,7 @@ class FirewallTests(unittest.TestCase):
 
         with (
             mock.patch.object(paths, "state_root", return_value=self.root),
-            mock.patch.object(transport, "az", side_effect=deploy),
+            mock.patch.object(transport, "request", side_effect=deploy),
             redirect_stdout(StringIO()),
         ):
             args = foundry.parser().parse_args(
@@ -535,43 +543,36 @@ class FirewallTests(unittest.TestCase):
 
         self.update(public_ip=OLD)
 
-        self.assertEqual(
-            self.azure.acl["ipRules"], [*unrelated, {"value": OLD + "/32"}]
-        )
+        self.assertEqual(self.azure.acl["ipRules"], [*unrelated, {"value": OLD}])
 
     def test_explained_quota_failure_leaves_the_journal_and_next_deploy_working(self):
         self.remember()
-        stderr = json.dumps(
-            {
-                "error": {
-                    "code": "DeploymentFailed",
-                    "message": "wrapper with SECRET-DETAIL",
-                    "details": [{"code": "InsufficientQuota", "message": "SECRET"}],
-                }
+        refusal = {
+            "error": {
+                "code": "DeploymentFailed",
+                "message": "wrapper with SECRET-DETAIL",
+                "details": [{"code": "InsufficientQuota", "message": "SECRET"}],
             }
-        )
+        }
         attempts = []
 
-        def deploy(command, subscription, output="json"):
-            if command[:2] == ["group", "exists"]:
-                return True
+        def deploy(method, path, api_version, **options):
+            if method != "PUT":
+                if "/deployments/" in path:
+                    # Recovery, or waiting for the deployment to finish.
+                    return self.azure(method, path, api_version, **options)
+                return None  # The group and the account exist.
 
-            if command[:2] == ["resource", "list"]:
-                return [ACCOUNT_ID]
-
-            if command[:3] != ["deployment", "group", "create"]:
-                # Recovery asks about earlier deployments.
-                return self.azure(command, subscription, output)
-
-            attempts.append(command[command.index("--name") + 1])
+            name = path.rpartition("/")[2]
+            attempts.append(name)
+            self.azure.operations[name] = []
 
             if len(attempts) == 1:
-                self.azure.deployment_status[attempts[0]] = "Failed"
-                self.azure.operations[attempts[0]] = []
-                raise transport.AzureError(
-                    "Azure CLI operation az deployment group create failed: " + stderr,
-                    transport.error_entries(stderr),
-                )
+                self.azure.deployment_status[name] = "Failed"
+                entries = transport.error_entries(refusal)
+                raise transport.failure("deploy the template", entries, 400)
+
+            self.azure.deployment_status[name] = "Succeeded"
 
         args = foundry.parser().parse_args(
             [
@@ -592,7 +593,7 @@ class FirewallTests(unittest.TestCase):
 
         with (
             mock.patch.object(paths, "state_root", return_value=self.root),
-            mock.patch.object(transport, "az", side_effect=deploy),
+            mock.patch.object(transport, "request", side_effect=deploy),
             redirect_stdout(StringIO()),
         ):
             with self.assertRaises(foundry.FoundryError) as error:
@@ -642,11 +643,15 @@ class FirewallTests(unittest.TestCase):
 
         self.azure.deployment_status[deployment_name] = "Failed"
         self.azure.operations[deployment_name] = [
-            {"resource": ACCOUNT_ID, "action": "Read", "state": "Succeeded"},
             {
-                "resource": ACCOUNT_ID + "/deployments/astra",
-                "action": "Create",
-                "state": "Succeeded",
+                "targetResource": {"id": ACCOUNT_ID},
+                "provisioningOperation": "Read",
+                "provisioningState": "Succeeded",
+            },
+            {
+                "targetResource": {"id": ACCOUNT_ID + "/deployments/astra"},
+                "provisioningOperation": "Create",
+                "provisioningState": "Succeeded",
             },
         ]
 
@@ -687,7 +692,19 @@ class FirewallTests(unittest.TestCase):
             path.write_text(json.dumps(target))
 
             with mock.patch.object(
-                transport, "az", side_effect=[SUB, True, [ACCOUNT_ID], None]
+                transport,
+                "request",
+                side_effect=[
+                    {
+                        "value": [
+                            {"subscriptionId": SUB, "displayName": "Dev Subscription"}
+                        ]
+                    },
+                    None,
+                    None,
+                    None,
+                    {"properties": {"provisioningState": "Succeeded"}},
+                ],
             ):
                 self.assertEqual(
                     foundry.main(

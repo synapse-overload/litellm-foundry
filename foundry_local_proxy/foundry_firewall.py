@@ -18,12 +18,12 @@ import ipaddress
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from . import foundry_azure as foundry
 from . import private_files
-from .foundry_account import Target, account_az
+from .foundry_account import Target, account_path, deployment_path, read_account
 
 # Version 1 records did not say who added a rule, so they never authorize removal.
 STATE_VERSIONS = (1, 2, 3)
@@ -200,7 +200,7 @@ def _check_address(value: Any, *, public: bool = False) -> None:
 
 def _rules(account: Target, *, require_public_access: bool = False) -> Rules:
     """Return the account's IP rules as (value as Azure wrote it, network)."""
-    response = account_az(["show"], account)
+    response = read_account(account)
 
     try:
         properties = response["properties"]
@@ -256,10 +256,38 @@ def _matches(rules: Rules, address: str) -> list[str]:
     ]
 
 
-def _change(action: str, account: Target, address: str) -> None:
-    """Add or remove one IP rule."""
-    account_az(
-        ["network-rule", action], account, "--ip-address", address, output="none"
+def _change(action: Literal["add", "remove"], account: Target, address: str) -> None:
+    """Add or remove one IP rule.
+
+    Azure has no request for a single rule: the network settings are replaced as
+    a whole. Everything but the one rule is sent back as it was just read.
+    """
+    response = read_account(account)
+    try:
+        acl = response["properties"]["networkAcls"]
+        rules = acl.get("ipRules") or []
+        if action == "add":
+            changed = [*rules, {"value": address}]
+        else:
+            changed = [rule for rule in rules if rule["value"] != address]
+    except AttributeError, KeyError, TypeError:
+        raise foundry.FoundryError(
+            "Unexpected account network ACLs; refusing to modify them."
+        ) from None
+
+    foundry.request(
+        "PATCH",
+        account_path(account),
+        foundry.COGNITIVE_SERVICES_API,
+        action=f"{action} the firewall rule",
+        body={"properties": {"networkAcls": {**acl, "ipRules": changed}}},
+        sensitive=True,
+    )
+    foundry.wait_until_finished(
+        account_path(account),
+        foundry.COGNITIVE_SERVICES_API,
+        action=f"{action} the firewall rule",
+        sensitive=True,
     )
 
 
@@ -328,23 +356,25 @@ def _finished_status(account: Target, deployment_name: str) -> str | None:
 
     Raises if the deployment may still be running.
     """
-    statuses = foundry.az(
-        [
-            "deployment",
-            "group",
-            "list",
-            "--resource-group",
-            account.resource_group,
-            "--query",
-            f"[?name=='{deployment_name}'].{{state: properties.provisioningState}}",
-        ],
-        account.subscription,
-    )
-
-    match statuses:
-        case []:
+    try:
+        response = foundry.request(
+            "GET",
+            deployment_path(account, deployment_name),
+            foundry.RESOURCES_API,
+            action="read the ARM deployment",
+        )
+    except foundry.AzureError as error:
+        # Only this code: the resource group may be missing for other reasons.
+        if [entry.code for entry in error.entries] == ["DeploymentNotFound"]:
             return None
-        case [{"state": ("Succeeded" | "Failed" | "Canceled") as status}]:
+        raise
+
+    match response:
+        case {
+            "properties": {
+                "provisioningState": ("Succeeded" | "Failed" | "Canceled") as status
+            }
+        }:
             return str(status)
         case _:
             raise foundry.FoundryError(
@@ -355,42 +385,24 @@ def _finished_status(account: Target, deployment_name: str) -> str | None:
 
 def _account_write_succeeded(account: Target, deployment_name: str) -> bool:
     """Whether a failed deployment still got as far as writing the account."""
-    resource_id = (
-        f"/subscriptions/{account.subscription}"
-        f"/resourceGroups/{account.resource_group}"
-        f"/providers/Microsoft.CognitiveServices/accounts/{account.name}"
-    )
-    query = (
-        "[].properties.{action: provisioningOperation, state: provisioningState, "
-        "resource: targetResource.id}"
-    )
-    rows = foundry.az(
-        [
-            "deployment",
-            "operation",
-            "group",
-            "list",
-            "--resource-group",
-            account.resource_group,
-            "--name",
-            deployment_name,
-            "--query",
-            query,
-        ],
-        account.subscription,
+    resource_id = account_path(account).casefold()
+    rows = foundry.listing(
+        f"{deployment_path(account, deployment_name)}/operations",
+        foundry.RESOURCES_API,
+        action="read the ARM deployment's operations",
     )
 
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise foundry.FoundryError(
-            f"Could not confirm ACL ownership for ARM deployment {deployment_name}."
-        )
-
-    return any(
-        row.get("action") == "Create"
-        and row.get("state") == "Succeeded"
-        and str(row.get("resource")).casefold() == resource_id.casefold()
-        for row in rows
-    )
+    for row in rows:
+        match row:
+            case {
+                "properties": {
+                    "provisioningOperation": "Create",
+                    "provisioningState": "Succeeded",
+                    "targetResource": {"id": str(resource)},
+                }
+            } if resource.casefold() == resource_id:
+                return True
+    return False
 
 
 # --- Replacing the managed rule -----------------------------------------------
@@ -503,8 +515,7 @@ def _apply_change(account: Target, old: str | None, new: str, *, add: bool) -> N
     if not old or old == new:
         return
 
-    # CLI removal compares strings exactly; use each representation returned
-    # by Azure.
+    # Removal compares strings exactly; use each representation returned by Azure.
     for value in dict.fromkeys(_matches(rules, old)):
         _change("remove", account, value)
 

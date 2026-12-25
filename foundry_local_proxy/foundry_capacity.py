@@ -1,10 +1,9 @@
 """Resolve the largest deployable Global Standard capacities for a new model set."""
 
-from collections.abc import Callable
 from math import floor, isfinite
 from typing import Any
-from urllib.parse import urlsplit
 
+from . import foundry_azure
 from .foundry_azure import AzureError, FoundryError
 from .foundry_diagnostics import (
     Finding,
@@ -19,26 +18,35 @@ from .foundry_models import pinned_models
 SKU = "GlobalStandard"
 FORMAT = "OpenAI"
 
-# The Azure CLI runner, foundry_azure.az, passed in by the caller.
-AzureCli = Callable[..., Any]
+MODEL_CAPACITIES_API = "2024-10-01"
 
 
-def maximum_capacities(az: AzureCli, subscription: str, region: str) -> dict[str, int]:
+def regional_usage(subscription: str, region: str) -> list[dict[str, Any]]:
+    """Return the region's quota meters, with their limits and allocations."""
+    return foundry_azure.listing(
+        f"{_provider(subscription)}/locations/{region}/usages",
+        foundry_azure.COGNITIVE_SERVICES_API,
+        action="read the quota",
+    )
+
+
+def _provider(subscription: str) -> str:
+    return f"/subscriptions/{subscription}/providers/Microsoft.CognitiveServices"
+
+
+def maximum_capacities(subscription: str, region: str) -> dict[str, int]:
     """Return the largest capacity each model in foundry-models.json can use.
 
     Every model is checked before failing, so the error lists all problems.
     """
     models = pinned_models()
 
-    location = ["--location", region]
-    catalog = entries(
-        az(["cognitiveservices", "model", "list", *location], subscription),
-        "catalog",
+    catalog = foundry_azure.listing(
+        f"{_provider(subscription)}/locations/{region}/models",
+        foundry_azure.COGNITIVE_SERVICES_API,
+        action="list the available models",
     )
-    usage = entries(
-        az(["cognitiveservices", "usage", "list", *location], subscription),
-        "quota",
-    )
+    usage = regional_usage(subscription, region)
 
     capacities: dict[str, int] = {}
     meters: set[str] = set()
@@ -51,7 +59,7 @@ def maximum_capacities(az: AzureCli, subscription: str, region: str) -> dict[str
             meter = _claim_meter(sku, model, meters)
             free = _unallocated_quota(usage, meter)
 
-            available = regional_capacity(az, subscription, region, model)
+            available = regional_capacity(subscription, region, model)
             if available <= 0:
                 raise Problem("no Azure-reported regional capacity", Reason.NO_CAPACITY)
 
@@ -94,13 +102,6 @@ def field(data: Any, key: str) -> Any:
 def text(value: Any) -> str:
     """Casefold a string for comparison; anything else becomes empty."""
     return value.casefold() if isinstance(value, str) else ""
-
-
-def entries(data: Any, source: str) -> list[dict[str, Any]]:
-    """Require a list of dictionaries from Azure."""
-    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
-        raise FoundryError(f"Azure returned invalid {source} data.")
-    return data
 
 
 def whole(value: Any) -> int:
@@ -177,49 +178,28 @@ def _unallocated_quota(usage: list[dict[str, Any]], meter: str) -> int:
     return limit - allocated
 
 
-def regional_capacity(
-    az: AzureCli, subscription: str, region: str, model: dict[str, str]
-) -> int:
+def regional_capacity(subscription: str, region: str, model: dict[str, str]) -> int:
     """Return the smallest capacity Azure reports for the model in the region."""
-    endpoint = (
-        f"/subscriptions/{subscription}/providers/"
-        "Microsoft.CognitiveServices/modelCapacities"
+    rows = foundry_azure.listing(
+        f"{_provider(subscription)}/modelCapacities",
+        MODEL_CAPACITIES_API,
+        action="read the regional capacity",
+        query={
+            "modelFormat": FORMAT,
+            "modelName": model["name"],
+            "modelVersion": model["version"],
+        },
     )
-    url: str | None = endpoint
-    parameters = [
-        "--url-parameters",
-        "api-version=2024-10-01",
-        f"modelFormat={FORMAT}",
-        f"modelName={model['name']}",
-        f"modelVersion={model['version']}",
-    ]
-    capacities: list[int] = []
-    seen: set[str] = set()
-
-    while url:
-        if url in seen:
-            raise Problem(
-                "regional capacity response contains a repeated page",
-                Reason.MISSING_DATA,
-            )
-        seen.add(url)
-
-        result = az(
-            ["rest", "--method", "get", "--url", url, *parameters], subscription
-        )
-        capacities.extend(_page_capacities(result, region, model))
-
-        url = _next_page(field(result, "nextLink"), endpoint)
-        parameters = []  # A next-page link already carries its query string.
-
-    return min(capacities, default=0)
+    return min(_matching_capacities(rows, region, model), default=0)
 
 
-def _page_capacities(result: Any, region: str, model: dict[str, str]) -> list[int]:
-    """Pick this region, SKU and model out of one page of capacity rows."""
+def _matching_capacities(
+    rows: list[dict[str, Any]], region: str, model: dict[str, str]
+) -> list[int]:
+    """Pick this region, SKU and model out of the capacity rows."""
     capacities = []
 
-    for row in entries(field(result, "value"), "regional capacity"):
+    for row in rows:
         properties = row.get("properties")
         if (
             text(row.get("location")) != region.casefold()
@@ -234,25 +214,6 @@ def _page_capacities(result: Any, region: str, model: dict[str, str]) -> list[in
         capacities.append(floor(value))
 
     return capacities
-
-
-def _next_page(link: Any, endpoint: str) -> str | None:
-    """Turn an Azure nextLink into a relative URL, refusing to go elsewhere."""
-    if not link:
-        return None
-
-    parts = urlsplit(link)
-    if (
-        parts.scheme != "https"
-        or parts.netloc.casefold() != "management.azure.com"
-        or parts.path.casefold() != endpoint.casefold()
-        or not parts.query
-    ):
-        raise Problem(
-            "unexpected next page URL for regional capacity", Reason.MISSING_DATA
-        )
-
-    return f"{endpoint}?{parts.query}"
 
 
 def largest_allowed(ceiling: int, config: Any) -> int:

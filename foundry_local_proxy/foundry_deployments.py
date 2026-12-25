@@ -150,7 +150,7 @@ def valid_limits(limits: Any) -> bool:
 def normalize_deployments(response: Any) -> dict[str, Row]:
     """Reduce Azure's deployment list to snapshot rows keyed by casefolded name."""
     if not isinstance(response, list):
-        raise ValueError("Azure CLI did not return a deployment list.")
+        raise ValueError("Azure did not return a deployment list.")
 
     deployments: dict[str, Row] = {}
 

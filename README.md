@@ -22,16 +22,19 @@ To change the code instead, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Bootstrap a fresh subscription
 
-Clone this repository and work from its root. Install Azure CLI with Bicep,
-[uv](https://docs.astral.sh/uv/) (0.13.15+), and GitHub Copilot CLI or Codex CLI.
-Replace the placeholders below. Registering the resource providers is needed once per
-subscription and takes subscription-level permission.
+Clone this repository and work from its root. Install [uv](https://docs.astral.sh/uv/)
+(0.13.15+), and GitHub Copilot CLI or Codex CLI. Azure CLI is not needed.
+
+Once per subscription, someone with subscription-level permission must register two resource
+providers, `Microsoft.CognitiveServices` and `Microsoft.Network`: in the Azure portal under the
+subscription's **Resource providers**, or with
+`az provider register --namespace NAMESPACE --subscription SUB --wait`.
+
+Then replace the placeholders below. The first command [signs in](#sign-in-to-azure).
 
 ```sh
-az login
-az provider register --namespace Microsoft.CognitiveServices --subscription SUB --wait
-az provider register --namespace Microsoft.Network --subscription SUB --wait
 uv sync --locked
+uv run foundry login
 uv run foundry deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral
 ```
 
@@ -101,7 +104,7 @@ uv run proxy configure
 uv run proxy
 ```
 
-The first sync needs an Azure CLI login and a [selected account](#optional-azure-operations)
+The first sync needs an [Azure sign-in](#sign-in-to-azure) and a [selected account](#optional-azure-operations)
 (or explicit target flags for legacy credentials). After that, configuration and startup
 work offline.
 
@@ -264,7 +267,7 @@ enabling this setup.
 
 `uv run foundry` manages the Azure account used by this checkout. It does not change VS Code,
 Azure CLI's default subscription, or the proxy's local key. To select an existing account,
-sign in with Azure CLI and run the first command below. This **reads** the account's keys; it
+[sign in](#sign-in-to-azure) and run the first command below. This **reads** the account's keys; it
 does not deploy, rename or regenerate anything.
 
 ```sh
@@ -276,6 +279,29 @@ The second command shows the saved subscription, group and account without conta
 or revealing a key. To switch accounts in the same group, `--name NEW_RESOURCE` is enough;
 otherwise pass the full target. Then restart the proxy. With the same model aliases, clients
 need no reconfiguration.
+
+### Sign in to Azure
+
+The `foundry` commands that contact Azure need a sign-in; the proxy itself does not, because it
+only uses the saved model key.
+
+| Situation | Command |
+| --- | --- |
+| Any machine, also over SSH: enter a code in a browser on another device | `uv run foundry login` |
+| This machine has a browser; also for security keys and single sign-on | `uv run foundry login --method browser` |
+| An Azure virtual machine with a managed identity | `uv run foundry login --method managed-identity` |
+| A guest account, or an account in several organizations | add `--tenant TENANT_ID` |
+| Sign out | `uv run foundry logout` |
+
+Your organization may block device codes; use the browser then. The sign-in is saved in the
+private `.secrets/azure-login.json`. It can manage everything that your Azure account can, so
+sign out on a machine that you do not keep.
+
+Two others work without `foundry login`: a service principal in `AZURE_CLIENT_ID`,
+`AZURE_TENANT_ID` and `AZURE_CLIENT_SECRET` (or `AZURE_CLIENT_CERTIFICATE_PATH`), which takes
+precedence, and an existing `az login`, which is used when nothing was saved.
+
+### Operations
 
 | Operation on the selected account | Command |
 | --- | --- |
@@ -339,7 +365,7 @@ access and key authentication.
 
 When `deploy` or its `--max-quota` preflight fails for a cause Azure reports with a stable
 service code, the command prints `Deployment failed: Azure reported CODE (reason).` and what
-to do, instead of Azure CLI's output. The code comes from the structured error, including a
+to do, instead of Azure's own text. The code comes from the structured error, including a
 cause nested in a wrapper such as `DeploymentFailed`, never from a message's wording. Other
 failures print a general message.
 
@@ -348,7 +374,7 @@ failures print a general message.
 | Quota exhausted | `InsufficientQuota`, `QuotaExceeded` | Free quota by lowering other deployments, or request an increase in the Azure AI Foundry portal under **Management center > Quota** for the subscription and region. `uv run foundry quotas --deployment-type GlobalStandard` shows what is unallocated. |
 | Model or capacity not available here | `SkuNotAvailable`, `DeploymentModelNotSupported`; preflight: version not listed, or no regional capacity | Deploy in another region with `--location`, or choose another model or version in [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json). |
 | Capacity not allowed | `InvalidResourceProperties` when its message names a capacity; preflight: no valid size fits | Use a capacity within the model's minimum, maximum and step. `--max-quota` picks the largest valid one; with `--capacity N`, N must satisfy those limits. |
-| Azure data missing or inconsistent | preflight only | Check that Azure CLI is signed in with access to the subscription and that the region name is right, then rerun. |
+| Azure data missing or inconsistent | preflight only | Check that the [Azure sign-in](#sign-in-to-azure) has access to the subscription and that the region name is right, then rerun. |
 
 Once the cause is fixed, rerun the same command. The output names the portal location because
 the quota page's address cannot be built and verified offline. It never includes keys,
@@ -361,7 +387,7 @@ uv run foundry sync-deployments
 uv run proxy
 ```
 
-The sync reads the selected account via Azure CLI and changes neither Azure resources nor
+The sync reads the selected account and changes neither Azure resources nor
 local credentials. It reports what Azure returned and which routes changed since the previous
 sync. With a legacy credentials file, pass `--subscription`, `--resource-group` and `--name`;
 there is no need to switch credentials first. The key-free snapshot is saved under
@@ -392,8 +418,8 @@ profile.
 
 | What | Flag | Environment variable | Default |
 | --- | --- | --- | --- |
-| **State:** keys, the selected account, snapshots, firewall journals, telemetry | `--state-dir DIR` on every command | `FOUNDRY_PROXY_STATE_DIR` | see below |
-| **Runtime:** the generated LiteLLM configuration and deployment parameters, deleted on exit | `--runtime-dir DIR` on `proxy start` and `foundry deploy` | `FOUNDRY_PROXY_RUNTIME_DIR` | the system's temporary directory |
+| **State:** keys, the Azure sign-in, the selected account, snapshots, firewall journals, telemetry | `--state-dir DIR` on every command | `FOUNDRY_PROXY_STATE_DIR` | see below |
+| **Runtime:** the generated LiteLLM configuration, deleted on exit | `--runtime-dir DIR` on `proxy start` | `FOUNDRY_PROXY_RUNTIME_DIR` | the system's temporary directory |
 | **Copilot's provider list** | `proxy configure --providers-file FILE` | `COPILOT_PROVIDERS_CONFIG`, `COPILOT_HOME` | `~/.copilot` |
 | **Codex profile and catalog** | | `CODEX_HOME` | `~/.codex` |
 | **`proxy launch` session** | `--home DIR` | | `.copilot-local` in the state directory |

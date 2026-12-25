@@ -628,7 +628,10 @@ name = "foundry-local-proxy"
 version = "0.1.1"
 source = { editable = "." }
 dependencies = [
+    { name = "azure-core" },
+    { name = "azure-identity" },
     { name = "litellm", extra = ["proxy"] },
+    { name = "msal" },
     { name = "pyyaml" },
     { name = "tomlkit" },
 ]
@@ -645,7 +648,10 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "azure-core", specifier = ">=1.41,<2" },
+    { name = "azure-identity", specifier = ">=1.27.1,<2" },
     { name = "litellm", extras = ["proxy"], specifier = "==1.113.3" },
+    { name = "msal", specifier = ">=1.39,<2" },
     { name = "pyyaml", specifier = ">=6.0.5,<7" },
     { name = "tomlkit", specifier = ">=0.15,<1" },
 ]

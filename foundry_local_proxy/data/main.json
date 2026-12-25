@@ -1,0 +1,269 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.50.24.23643",
+      "templateHash": "14546058654987942432"
+    }
+  },
+  "parameters": {
+    "foundryName": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "metadata": {
+        "description": "Globally unique name for the Foundry resource. Use lowercase letters, numbers, and hyphens only."
+      }
+    },
+    "allowedPublicIp": {
+      "type": "string",
+      "metadata": {
+        "description": "The one IPv4 public egress IP permitted to call the Foundry endpoint, for example 203.0.113.10."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region for the account and any requested model deployments."
+      }
+    },
+    "modelCapacity": {
+      "type": "int",
+      "defaultValue": 0,
+      "minValue": 0,
+      "metadata": {
+        "description": "Fixed Global Standard capacity for all models. Zero leaves models undeployed unless overridden in modelCapacities."
+      }
+    },
+    "modelCapacities": {
+      "type": "object",
+      "defaultValue": {},
+      "metadata": {
+        "description": "Global Standard capacity overrides keyed by deployment alias. Zero leaves that model undeployed."
+      }
+    },
+    "environment": {
+      "type": "string",
+      "defaultValue": "dev",
+      "metadata": {
+        "description": "A short label used in resource tags."
+      }
+    }
+  },
+  "variables": {
+    "$fxv#0": [
+      {
+        "alias": "luna",
+        "name": "gpt-6-luna",
+        "version": "2026-09-22",
+        "max_prompt_tokens": 922000,
+        "max_output_tokens": 128000,
+        "reasoning_efforts": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
+        "alias": "astra",
+        "name": "gpt-6.2-astra",
+        "version": "2026-11-17",
+        "max_prompt_tokens": 922000,
+        "max_output_tokens": 128000,
+        "reasoning_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
+        "alias": "sol",
+        "name": "gpt-6.2-sol",
+        "version": "2026-11-17",
+        "max_prompt_tokens": 922000,
+        "max_output_tokens": 128000,
+        "reasoning_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
+        "alias": "terra",
+        "name": "gpt-6.1-terra",
+        "version": "2026-10-26",
+        "max_prompt_tokens": 922000,
+        "max_output_tokens": 128000,
+        "reasoning_efforts": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    ],
+    "models": "[variables('$fxv#0')]",
+    "requestedModels": "[filter(map(variables('models'), lambda('model', createObject('alias', lambdaVariables('model').alias, 'name', lambdaVariables('model').name, 'version', lambdaVariables('model').version, 'capacity', coalesce(tryGet(parameters('modelCapacities'), lambdaVariables('model').alias), parameters('modelCapacity'))))), lambda('model', greater(lambdaVariables('model').capacity, 0)))]",
+    "allowedPublicIpCidr": "[format('{0}/32', parameters('allowedPublicIp'))]",
+    "commonTags": {
+      "environment": "[parameters('environment')]",
+      "managedBy": "bicep",
+      "workload": "litellm-foundry"
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.CognitiveServices/accounts",
+      "apiVersion": "2025-06-01",
+      "name": "[parameters('foundryName')]",
+      "location": "[parameters('location')]",
+      "kind": "AIServices",
+      "sku": {
+        "name": "S0"
+      },
+      "tags": "[variables('commonTags')]",
+      "properties": {
+        "customSubDomainName": "[parameters('foundryName')]",
+        "publicNetworkAccess": "Enabled",
+        "networkAcls": {
+          "defaultAction": "Deny",
+          "bypass": "None",
+          "ipRules": [
+            {
+              "value": "[parameters('allowedPublicIp')]"
+            }
+          ]
+        },
+        "disableLocalAuth": false,
+        "restrictOutboundNetworkAccess": true
+      }
+    },
+    {
+      "copy": {
+        "name": "deployments",
+        "count": "[length(variables('requestedModels'))]",
+        "mode": "serial",
+        "batchSize": 1
+      },
+      "type": "Microsoft.CognitiveServices/accounts/deployments",
+      "apiVersion": "2025-06-01",
+      "name": "[format('{0}/{1}', parameters('foundryName'), variables('requestedModels')[copyIndex()].alias)]",
+      "sku": {
+        "name": "GlobalStandard",
+        "capacity": "[variables('requestedModels')[copyIndex()].capacity]"
+      },
+      "properties": {
+        "model": {
+          "format": "OpenAI",
+          "name": "[variables('requestedModels')[copyIndex()].name]",
+          "version": "[variables('requestedModels')[copyIndex()].version]"
+        },
+        "raiPolicyName": "Microsoft.DefaultV2"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.CognitiveServices/accounts', parameters('foundryName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2025-01-01",
+      "name": "[format('{0}-client-nsg', parameters('foundryName'))]",
+      "location": "[parameters('location')]",
+      "tags": "[union(variables('commonTags'), createObject('purpose', 'future-private-client-subnet; not a Foundry public-endpoint firewall'))]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "AllowHttpsFromOperatorIp",
+            "properties": {
+              "description": "Allows HTTPS from the operator public IP to future private client workloads only.",
+              "protocol": "Tcp",
+              "sourcePortRange": "*",
+              "destinationPortRange": "443",
+              "sourceAddressPrefix": "[variables('allowedPublicIpCidr')]",
+              "destinationAddressPrefix": "*",
+              "access": "Allow",
+              "priority": 100,
+              "direction": "Inbound"
+            }
+          },
+          {
+            "name": "DenyAllInbound",
+            "properties": {
+              "description": "Explicitly deny every other inbound connection.",
+              "protocol": "*",
+              "sourcePortRange": "*",
+              "destinationPortRange": "*",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "access": "Deny",
+              "priority": 4096,
+              "direction": "Inbound"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2025-01-01",
+      "name": "[format('{0}-vnet', parameters('foundryName'))]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('commonTags')]",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "10.42.0.0/16"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "private-client",
+            "properties": {
+              "addressPrefix": "10.42.1.0/24",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', format('{0}-client-nsg', parameters('foundryName')))]"
+              }
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', format('{0}-client-nsg', parameters('foundryName')))]"
+      ]
+    }
+  ],
+  "outputs": {
+    "foundryResourceName": {
+      "type": "string",
+      "value": "[parameters('foundryName')]"
+    },
+    "openAiV1BaseUrl": {
+      "type": "string",
+      "value": "[format('https://{0}.openai.azure.com/openai/v1', parameters('foundryName'))]"
+    },
+    "allowedPublicIp": {
+      "type": "string",
+      "value": "[parameters('allowedPublicIp')]"
+    },
+    "deploymentNames": {
+      "type": "object",
+      "value": "[toObject(variables('requestedModels'), lambda('model', lambdaVariables('model').alias), lambda('model', lambdaVariables('model').alias))]"
+    },
+    "nsgResourceId": {
+      "type": "string",
+      "value": "[resourceId('Microsoft.Network/networkSecurityGroups', format('{0}-client-nsg', parameters('foundryName')))]"
+    }
+  }
+}

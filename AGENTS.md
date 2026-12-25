@@ -19,7 +19,8 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/foundry_account.py` | selected account and Azure identity, shared by the commands |
 | `foundry_local_proxy/foundry_{deploy,keys,quotas,sync}.py` | one command group each |
 | `foundry_local_proxy/foundry_firewall.py` | IP rule replacement and the deployment journal |
-| `foundry_local_proxy/foundry_azure.py` | the only place that runs Azure CLI |
+| `foundry_local_proxy/foundry_azure.py` | the only place that sends Azure management requests: retries, paging, errors |
+| `foundry_local_proxy/foundry_login.py` | Azure sign-in: saved, service principal or Azure CLI; the `login` and `logout` commands |
 | `foundry_local_proxy/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |
 | `foundry_local_proxy/foundry_deployments.py`, `foundry_local_proxy/foundry_capacity.py` | deployment snapshot and capacity preflight |
 | `foundry_local_proxy/foundry_models.py` | reads the pinned models and what each can do |
@@ -37,7 +38,7 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/telemetry.py`, `foundry_local_proxy/telemetry_writer.py` | opt-in observations of requests, and the background writer of their private files |
 | `foundry_local_proxy/telemetry_report.py`, `foundry_local_proxy/telemetry_replay.py` | the `stats`, `watch`, `report` and `replay` commands |
 | `foundry_local_proxy/paths.py` | where the bundled files are and where state is kept; no other module builds these paths |
-| `foundry_local_proxy/data/` | files shipped in the wheel: `main.bicep` and the pinned `foundry-models.json`, and the LiteLLM policy |
+| `foundry_local_proxy/data/` | files shipped in the wheel: `main.bicep` with its compiled `main.json`, the pinned `foundry-models.json`, and the LiteLLM policy |
 | `README.md`, `docs/rate-limiting.md` | for users: setup and daily use; limits, counters, settings and telemetry |
 | `docs/litellm-primer.md` | for both: the LiteLLM concepts used here, and what the proxy overrides |
 | `CONTRIBUTING.md` | for developers: where things are documented, and the local checks |
@@ -80,9 +81,10 @@ The earliest commits predate this rule.
 
 - Prefer readable over compact: blank lines between steps, named intermediate
   values, small functions, and docstrings that say why.
-- Tests never call Azure. Patch `foundry_local_proxy.foundry_azure.az`, and patch
+- Tests never call Azure. Patch `foundry_local_proxy.foundry_azure.request`, and patch
   `foundry_local_proxy.paths.state_root` to redirect files to a temporary directory.
-- Never print or log keys, or the output of Azure CLI credential commands.
+- Never print or log keys or tokens. Pass `sensitive=True` for an Azure request whose
+  response holds keys or account details.
 
 ## Agent skills and prompts
 

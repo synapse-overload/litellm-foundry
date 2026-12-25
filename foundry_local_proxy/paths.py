@@ -18,10 +18,9 @@ RUNTIME_VARIABLE = "FOUNDRY_PROXY_RUNTIME_DIR"
 
 _PACKAGE = Path(__file__).resolve().parent
 
-# Read-only files that ship in the wheel. They are paths, not importlib.resources
-# streams: Azure CLI opens main.bicep itself, and Bicep then loads
-# foundry-models.json from the same directory.
-BICEP = _PACKAGE / "data" / "main.bicep"
+# Read-only files that ship in the wheel. The template is compiled from main.bicep
+# and foundry-models.json, because only the Bicep compiler can read those.
+TEMPLATE = _PACKAGE / "data" / "main.json"
 MODELS = _PACKAGE / "data" / "foundry-models.json"
 POLICY = _PACKAGE / "data" / "litellm.policy.yaml"
 

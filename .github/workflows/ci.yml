@@ -66,6 +66,29 @@ jobs:
           path: htmlcov/
           retention-days: 14
 
+  template:
+    # The package ships the compiled template, so that deploying needs no Bicep
+    # compiler. Check that it was rebuilt after the last change to its source.
+    name: Compiled Bicep template
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile the template and compare it
+        env:
+          VERSION: v0.50.24
+          SHA256: 34ed5bae619f0f3ed2a131ea8b297a4a7236ca848ff31118a36732b52885a01f
+        run: |
+          bicep="$RUNNER_TEMP/bicep"
+          curl --fail --silent --show-error --location --output "$bicep" \
+            "https://github.com/Azure/bicep/releases/download/$VERSION/bicep-linux-x64"
+          echo "$SHA256  $bicep" | sha256sum --check
+          chmod +x "$bicep"
+          cd foundry_local_proxy/data
+          "$bicep" build main.bicep --stdout | diff main.json -
+
   wheel:
     # In a checkout every file is present, which hides one that the wheel lacks.
     # Install the wheel with the locked dependencies and run it from elsewhere.
@@ -97,7 +120,7 @@ jobs:
           installed/bin/python - <<'PYTHON'
           from foundry_local_proxy import paths
 
-          for path in (paths.BICEP, paths.MODELS, paths.POLICY):
+          for path in (paths.TEMPLATE, paths.MODELS, paths.POLICY):
               assert path.is_file(), f"missing from the wheel: {path.name}"
           assert paths.IMPORT_ROOT.name == "site-packages", paths.IMPORT_ROOT
           state = paths.state_root()

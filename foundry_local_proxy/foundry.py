@@ -8,6 +8,7 @@ from . import (
     foundry_deploy,
     foundry_firewall,
     foundry_keys,
+    foundry_login,
     foundry_quotas,
     foundry_sync,
     paths,
@@ -44,8 +45,12 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
 
     # Creation order is the order in --help.
+    login_parser = commands.add_parser("login", help="sign in to Azure")
+    logout_parser = commands.add_parser(
+        "logout", help="remove the Azure sign-in saved by login"
+    )
     deployment = commands.add_parser(
-        "deploy", help="create a resource group and deploy main.bicep"
+        "deploy", help="create a resource group and deploy the account template"
     )
     selection = commands.add_parser(
         "target", help="show or select the Foundry account to use"
@@ -90,12 +95,14 @@ def parser() -> argparse.ArgumentParser:
 
     for command in commands.choices.values():
         paths.add_state_argument(command)
-    paths.add_runtime_argument(deployment)
 
+    _add_login_arguments(login_parser)
     _add_deploy_arguments(deployment)
     _add_key_arguments(credentials_parser, rotation)
     _add_quota_arguments(quota_parser)
 
+    login_parser.set_defaults(handler=foundry_login.login)
+    logout_parser.set_defaults(handler=foundry_login.logout)
     deployment.set_defaults(handler=foundry_deploy.deploy)
     selection.set_defaults(handler=foundry_keys.target_command)
     credentials_parser.set_defaults(handler=foundry_keys.credentials)
@@ -105,6 +112,25 @@ def parser() -> argparse.ArgumentParser:
     sync.set_defaults(handler=foundry_sync.sync_deployments)
     render.set_defaults(handler=foundry_sync.render_config)
     return root
+
+
+def _add_login_arguments(login_parser: argparse.ArgumentParser) -> None:
+    login_parser.add_argument(
+        "--method",
+        choices=foundry_login.METHODS,
+        default=foundry_login.METHODS[0],
+        help=(
+            "device-code: enter a code in a browser on any device (default); "
+            "browser: open one on this machine, also for security keys and "
+            "single sign-on; managed-identity: use this Azure machine's own"
+        ),
+    )
+    login_parser.add_argument(
+        "--tenant",
+        type=foundry_login.tenant_value,
+        default=foundry_login.DEFAULT_TENANT,
+        help="tenant ID or domain (default: your own organization's)",
+    )
 
 
 def _add_deploy_arguments(deployment: argparse.ArgumentParser) -> None:

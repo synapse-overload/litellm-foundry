@@ -1,8 +1,8 @@
-"""The deploy command: preflight, then deploy main.bicep."""
+"""The deploy command: preflight, then deploy the template built from main.bicep."""
 
 import argparse
 import json
-from pathlib import Path
+from typing import Any
 
 from . import (
     foundry_account,
@@ -15,9 +15,9 @@ from . import (
 from .foundry_azure import FoundryError
 
 DEFAULT_LOCATION = "francecentral"
-DEPLOYMENT_PARAMETERS_SCHEMA = (
-    "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#"
-)
+
+# The name Bicep gives to the first file that a template loads.
+MODELS_VARIABLE = "$fxv#0"
 
 
 def capacity_value(value: str) -> int:
@@ -33,9 +33,13 @@ def capacity_value(value: str) -> int:
 
 
 def deploy(args: argparse.Namespace) -> None:
-    """Create the resource group if needed and deploy main.bicep."""
+    """Create the resource group if needed and deploy the template."""
     target = foundry_account.resolve_target(args, allow_generate=True)
     public_ip = foundry_azure.egress_ip(args.public_ip)
+
+    # Before the journal records a request, so that a mistake in the models file
+    # does not leave a deployment behind that Azure never received.
+    template = deployment_template()
 
     journal = foundry_firewall.deployment(
         paths.state_root(),
@@ -44,10 +48,7 @@ def deploy(args: argparse.Namespace) -> None:
         target.name,
         public_ip,
     )
-    with (
-        journal as begin_deployment,
-        paths.runtime_directory("foundry-deploy-") as directory,
-    ):
+    with journal as begin_deployment:
         group_exists, account_exists = deployment_target_exists(target)
 
         acknowledged = args.name and args.allow_existing_account
@@ -59,18 +60,16 @@ def deploy(args: argparse.Namespace) -> None:
                 "authentication. No Azure resources were changed."
             )
 
-        parameters = [
-            f"foundryName={target.name}",
-            f"allowedPublicIp={public_ip}",
-            f"location={args.location}",
-            f"modelCapacity={args.capacity or 0}",
-        ]
+        parameters = {
+            "foundryName": target.name,
+            "allowedPublicIp": public_ip,
+            "location": args.location,
+            "modelCapacity": args.capacity or 0,
+        }
 
         if args.max_quota:
             capacities = foundry_capacity.maximum_capacities(
-                foundry_azure.az,
-                target.subscription,
-                args.location,
+                target.subscription, args.location
             )
             if account_exists:
                 require_new_model_aliases(target, capacities)
@@ -78,14 +77,14 @@ def deploy(args: argparse.Namespace) -> None:
             summary = ", ".join(f"{alias}={n}" for alias, n in capacities.items())
             print(f"Preflight capacity units: {summary}", flush=True)
 
-            # The file comes first, so that later name=value pairs override it.
-            parameter_file = _write_capacities(Path(directory), capacities)
-            parameters.insert(0, f"@{parameter_file}")
+            parameters["modelCapacities"] = capacities
 
         if not group_exists:
             _create_resource_group(target, args.location)
 
-        _submit_deployment(target, begin_deployment(), parameters, args.location)
+        _submit_deployment(
+            target, begin_deployment(), template, parameters, args.location
+        )
 
     print(f"Deployed Foundry target: {target}\nPermitted public IP: {public_ip}")
     print("Use 'foundry target' with the deployed account flags to select it.")
@@ -93,50 +92,30 @@ def deploy(args: argparse.Namespace) -> None:
 
 def deployment_target_exists(target: foundry_account.Target) -> tuple[bool, bool]:
     """Return whether the resource group and the account already exist."""
-    group_exists = foundry_azure.az(
-        ["group", "exists", "--name", target.resource_group], target.subscription
+    group_exists = foundry_azure.exists(
+        foundry_account.group_path(target),
+        foundry_azure.RESOURCES_API,
+        action="check the resource group",
+        method="HEAD",
     )
-    if type(group_exists) is not bool:
-        raise FoundryError("Could not confirm whether the Azure resource group exists.")
     if not group_exists:
         return False, False
 
-    ids = foundry_azure.az(
-        [
-            "resource",
-            "list",
-            "--resource-group",
-            target.resource_group,
-            "--resource-type",
-            "Microsoft.CognitiveServices/accounts",
-            "--name",
-            target.name,
-            "--query",
-            "[].id",
-        ],
-        target.subscription,
+    account_exists = foundry_azure.exists(
+        foundry_account.account_path(target),
+        foundry_azure.COGNITIVE_SERVICES_API,
+        action="check the account",
     )
-    if not isinstance(ids, list) or any(not isinstance(value, str) for value in ids):
-        raise FoundryError("Could not confirm whether the Foundry account exists.")
-
-    expected = (
-        f"/subscriptions/{target.subscription}"
-        f"/resourceGroups/{target.resource_group}"
-        f"/providers/Microsoft.CognitiveServices/accounts/{target.name}"
-    ).casefold()
-    return True, any(value.casefold() == expected for value in ids)
+    return True, account_exists
 
 
 def require_new_model_aliases(
     target: foundry_account.Target, capacities: dict[str, int]
 ) -> None:
     """Stop --max-quota from resizing deployments that already exist."""
-    deployments = foundry_account.account_az(["deployment", "list"], target)
+    deployments = foundry_account.read_deployments(target)
 
-    if not isinstance(deployments, list) or any(
-        not isinstance(row, dict) or not isinstance(row.get("name"), str)
-        for row in deployments
-    ):
+    if any(not isinstance(row.get("name"), str) for row in deployments):
         raise FoundryError(
             "Could not confirm which Foundry deployment aliases already exist."
         )
@@ -150,64 +129,68 @@ def require_new_model_aliases(
         )
 
 
-def _write_capacities(directory: Path, capacities: dict[str, int]) -> Path:
-    """Write the per-model capacities as an ARM parameter file."""
-    document = {
-        "$schema": DEPLOYMENT_PARAMETERS_SCHEMA,
-        "contentVersion": "1.0.0.0",
-        "parameters": {"modelCapacities": {"value": capacities}},
-    }
-    path = directory / "capacity.json"
-    path.write_text(json.dumps(document), encoding="utf-8")
-    return path
+def deployment_template() -> dict[str, Any]:
+    """Return the compiled template with the current foundry-models.json.
+
+    Compiling main.bicep copied that file into a variable. Read it again, so that
+    choosing another model or version does not need the Bicep compiler.
+    """
+    template: dict[str, Any] = json.loads(paths.TEMPLATE.read_bytes())
+    try:
+        models = json.loads(paths.MODELS.read_bytes())
+    except ValueError as error:
+        raise FoundryError(f"{paths.MODELS} is not valid JSON: {error}") from None
+
+    template["variables"][MODELS_VARIABLE] = models
+    return template
 
 
 def _create_resource_group(target: foundry_account.Target, location: str) -> None:
-    foundry_azure.az(
-        [
-            "group",
-            "create",
-            "--name",
-            target.resource_group,
-            "--location",
-            location,
-        ],
-        target.subscription,
-        "none",
+    foundry_azure.request(
+        "PUT",
+        foundry_account.group_path(target),
+        foundry_azure.RESOURCES_API,
+        action="create the resource group",
+        body={"location": location},
     )
 
 
 def _submit_deployment(
     target: foundry_account.Target,
     deployment_name: str,
-    parameters: list[str],
+    template: dict[str, Any],
+    parameters: dict[str, Any],
     location: str,
 ) -> None:
-    """Submit the ARM deployment, explaining a failure whose cause is known.
+    """Run the ARM deployment, explaining a failure whose cause is known.
 
     Anything not recognised propagates unchanged. The journal and firewall
     recovery see the same exception either way: it is raised from here and the
     journal's pending record is left for the next run to settle.
     """
+    path = foundry_account.deployment_path(target, deployment_name)
+    action = "deploy the template"
+    properties = {
+        # Incremental: resources that the template does not name are left alone.
+        "mode": "Incremental",
+        "template": template,
+        "parameters": {name: {"value": value} for name, value in parameters.items()},
+    }
+
     try:
-        foundry_azure.az(
-            [
-                "deployment",
-                "group",
-                "create",
-                "--resource-group",
-                target.resource_group,
-                "--name",
-                deployment_name,
-                "--mode",
-                "Incremental",
-                "--template-file",
-                str(paths.BICEP),
-                "--parameters",
-                *parameters,
-            ],
-            target.subscription,
-            "none",
+        foundry_azure.request(
+            "PUT",
+            path,
+            foundry_azure.RESOURCES_API,
+            action=action,
+            body={"properties": properties},
         )
+        finished = foundry_azure.wait_until_finished(
+            path, foundry_azure.RESOURCES_API, action=action
+        )
+
+        if finished["properties"]["provisioningState"] != "Succeeded":
+            entries = foundry_azure.error_entries(finished["properties"])
+            raise foundry_azure.failure(action, entries)
     except foundry_azure.AzureError as error:
         raise foundry_diagnostics.deployment_failure(error, location) from None

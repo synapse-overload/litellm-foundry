@@ -1,214 +1,291 @@
-"""Azure CLI transport and IP discovery for Foundry account operations."""
+"""Azure Resource Manager requests, and IP discovery, for account operations."""
 
+from functools import cache
 import ipaddress
-import json
-import os
 import re
-import shutil
-import subprocess
-from typing import Any, NamedTuple
+import time
+from typing import TYPE_CHECKING, Any, NamedTuple
+from urllib.parse import quote, urlencode, urlsplit
 import urllib.request
 
-# These commands return keys or account details, so their errors are not echoed.
-SENSITIVE_COMMANDS = (
-    ["cognitiveservices", "account", "keys"],
-    ["cognitiveservices", "account", "show"],
-)
+from . import foundry_login
+from .foundry_login import ENDPOINT, FoundryError
 
-# Limits for reading error codes out of a failed command's output.
-MAX_ERROR_OUTPUT = 65536
+if TYPE_CHECKING:
+    from azure.core.pipeline import Pipeline
+    from azure.core.rest import HttpRequest, HttpResponse
+
+# The REST API version used for each resource provider.
+SUBSCRIPTIONS_API = "2022-12-01"
+RESOURCES_API = "2021-04-01"
+COGNITIVE_SERVICES_API = "2025-06-01"
+
+READ_RETRIES = 3
+CONNECTION_TIMEOUT = 30
+READ_TIMEOUT = 120
+POLL_SECONDS = 5
+FINISHED_STATES = ("Succeeded", "Failed", "Canceled")
+
+# Limits for reading error codes out of a failed request's body.
 MAX_ERROR_MESSAGE = 500
 MAX_ERROR_ENTRIES = 20
 MAX_ERROR_DEPTH = 8
 ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.]{1,79}")
-PARENTHESIZED_CODE = re.compile(
-    r"\s*(?:ERROR:\s*)?(?:Exception Details:\s*)?"
-    r"\((?P<code>[A-Za-z][A-Za-z0-9_.]{1,79})\)(?:\s+(?P<message>.*))?$"
-)
-CODE_LINE = re.compile(r"\s*Code:\s*(?P<code>[A-Za-z][A-Za-z0-9_.]{1,79})\s*$")
-MESSAGE_LINE = re.compile(r"\s*Message:\s*(?P<message>.*)$")
 
-# cmd.exe expands percent and exclamation sequences even inside quotes.
-UNSAFE_CMD_CHARACTERS = '"%!\r\n'
-
-
-class FoundryError(Exception):
-    """An operation failed, with a message that is safe to show to the user."""
+__all__ = ["AzureError", "ErrorEntry", "FoundryError"]
 
 
 class ErrorEntry(NamedTuple):
-    """One service error read from Azure CLI's output: a code and its message."""
+    """One service error read from a response: a code and its message."""
 
     code: str
     message: str = ""
 
 
 class AzureError(FoundryError):
-    """An Azure CLI command failed.
+    """Azure refused a request, or an operation it had accepted failed.
 
-    ``entries`` holds the service error codes found in the output, outermost
-    first, so callers can tell why without re-reading the raw output. The
-    message is still the original one; callers that recognise the cause replace
-    it, and the rest keep it.
+    ``status`` is the HTTP status, or None for an operation that failed later.
+    ``entries`` holds the service error codes, outermost first, so callers can
+    tell why without re-reading the response. Callers that recognise the cause
+    replace the message, and the rest keep it.
     """
 
-    def __init__(self, message: str, entries: tuple[ErrorEntry, ...] = ()) -> None:
+    def __init__(
+        self,
+        message: str,
+        entries: tuple[ErrorEntry, ...] = (),
+        status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.entries = entries
+        self.status = status
 
 
-def az(arguments: list[str], subscription: str, output: str = "json") -> Any:
-    """Run Azure CLI, suppressing all output from credential operations.
+# --- Requests -----------------------------------------------------------------
 
-    Returns the decoded JSON response, or None when ``output`` is "none".
+
+def request(
+    method: str,
+    path: str,
+    api_version: str,
+    *,
+    action: str,
+    query: dict[str, str] | None = None,
+    body: dict[str, Any] | None = None,
+    sensitive: bool = False,
+) -> Any:
+    """Send one Azure Resource Manager request and return its decoded JSON.
+
+    ``path`` is a resource path, or a complete next-page link from Azure.
+    ``action`` completes "Azure could not ..." in an error message. The response
+    to a ``sensitive`` request holds keys or account details, so an error only
+    reports its HTTP status. Returns None if the response has no body.
     """
-    executable = _find_cli()
-    command = _command_line(
-        executable,
-        [
-            *arguments,
-            "--subscription",
-            subscription,
-            "--output",
-            output,
-            "--only-show-errors",
-        ],
-    )
-    sensitive = arguments[:3] in SENSITIVE_COMMANDS
+    from azure.core.exceptions import AzureError as TransportError
+    from azure.core.exceptions import ClientAuthenticationError
+    from azure.core.rest import HttpRequest
+
+    url = _url(path, api_version, query or {})
+    message = HttpRequest(method, url, json=body)
+
+    # azure-core would also repeat a POST or PATCH after some server errors. A
+    # repeated write could regenerate a key twice, so only reads are retried.
+    retries = READ_RETRIES if method in ("GET", "HEAD") else 0
 
     try:
-        result = subprocess.run(  # noqa: UP022
-            command,
-            # Spelled out so that tests can assert nothing reaches the console.
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            env=_environment(sensitive=sensitive),
-        )
-    except OSError:
-        raise FoundryError("Could not start Azure CLI.") from None
+        response = _send(message, _subscription(path), retries)
+        content = response.read()
+    except ClientAuthenticationError:
+        raise FoundryError(foundry_login.SIGN_IN_ADVICE) from None
+    except TransportError:
+        raise FoundryError(
+            f"Could not reach Azure to {action}; check the network connection."
+        ) from None
 
-    if result.returncode:
-        if sensitive:
-            raise FoundryError(
-                "Azure CLI account or key request failed; check sign-in and "
-                "permissions."
-            )
-        raise AzureError(
-            _failure_message(arguments, result.stderr),
-            error_entries(result.stderr),
-        )
-
-    if output == "none":
+    if not 200 <= response.status_code < 300:
+        raise _refusal(response, action, sensitive=sensitive)
+    if not content:
         return None
 
     try:
-        return json.loads(result.stdout)
+        return response.json()
     except ValueError:
-        raise FoundryError("Azure CLI returned invalid JSON.") from None
+        raise FoundryError(
+            f"Azure returned invalid JSON when asked to {action}."
+        ) from None
 
 
-def _find_cli() -> str:
-    executable = shutil.which("az.cmd" if os.name == "nt" else "az")
-    if not executable and os.name == "nt":
-        executable = shutil.which("az.exe")
+def listing(
+    path: str,
+    api_version: str,
+    *,
+    action: str,
+    query: dict[str, str] | None = None,
+    sensitive: bool = False,
+) -> list[dict[str, Any]]:
+    """Return the rows of a collection, following its next-page links."""
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    invalid = FoundryError(f"Azure returned an invalid list when asked to {action}.")
 
-    if not executable:
-        raise FoundryError("Azure CLI not found; install it and sign in first.")
-    return executable
+    while True:
+        page = request(
+            "GET", path, api_version, action=action, query=query, sensitive=sensitive
+        )
+        values = page.get("value") if isinstance(page, dict) else None
+        if not isinstance(values, list) or any(
+            not isinstance(row, dict) for row in values
+        ):
+            raise invalid
+        rows.extend(values)
+
+        link = page.get("nextLink")
+        if not link:
+            return rows
+        if not isinstance(link, str) or link in seen:
+            raise invalid
+        seen.add(link)
+
+        # The link already carries the API version and the query.
+        path, query = link, None
 
 
-def _command_line(executable: str, arguments: list[str]) -> str | list[str]:
-    """Build the command, quoting it for cmd.exe when the CLI is a batch file."""
-    command = [executable, *arguments]
+def exists(path: str, api_version: str, *, action: str, method: str = "GET") -> bool:
+    """Whether a resource exists. Any answer but found or not found is an error."""
+    try:
+        request(method, path, api_version, action=action, sensitive=True)
+    except AzureError as error:
+        if error.status == 404:
+            return False
+        raise
+    return True
 
-    is_batch_file = executable.lower().endswith((".cmd", ".bat"))
-    if os.name != "nt" or not is_batch_file:
-        return command
 
-    for argument in command:
-        if any(character in argument for character in UNSAFE_CMD_CHARACTERS):
+def wait_until_finished(
+    path: str, api_version: str, *, action: str, sensitive: bool = False
+) -> dict[str, Any]:
+    """Poll a resource until its last write has finished, however it ended."""
+    while True:
+        resource = request("GET", path, api_version, action=action, sensitive=sensitive)
+
+        properties = resource.get("properties") if isinstance(resource, dict) else None
+        state = (
+            properties.get("provisioningState")
+            if isinstance(properties, dict)
+            else None
+        )
+        if not isinstance(state, str):
             raise FoundryError(
-                "Azure CLI arguments contain unsafe Windows shell characters."
+                f"Azure did not report the state of the request to {action}."
             )
+        if state in FINISHED_STATES:
+            finished: dict[str, Any] = resource
+            return finished
 
-    shell = subprocess.list2cmdline([os.environ.get("COMSPEC", "cmd.exe")])
-    quoted = " ".join(f'"{argument}"' for argument in command)
-    return f'{shell} /d /v:off /s /c "{quoted}"'
+        time.sleep(POLL_SECONDS)
 
 
-def _environment(*, sensitive: bool) -> dict[str, str] | None:
-    """Turn off CLI logging and telemetry for sensitive commands.
+def _url(path: str, api_version: str, query: dict[str, str]) -> str:
+    """Build a request URL, refusing to send the token to any other host."""
+    if not path.startswith("/"):
+        host = urlsplit(ENDPOINT).netloc
+        parts = urlsplit(path)
+        # Azure sometimes spells out the default port.
+        if parts.scheme != "https" or parts.netloc not in (host, f"{host}:443"):
+            raise FoundryError("Azure returned an unexpected next page address.")
+        return path
 
-    None means the child inherits this process's environment unchanged.
-    """
-    if not sensitive:
-        return None
+    parameters = urlencode({"api-version": api_version, **query})
+    return f"{ENDPOINT}{quote(path)}?{parameters}"
 
-    return dict(
-        os.environ,
-        AZURE_LOGGING_ENABLE_LOG_FILE="no",
-        AZURE_CORE_LOG_LEVEL="error",
-        AZURE_CORE_COLLECT_TELEMETRY="no",
+
+def _subscription(path: str) -> str | None:
+    match = re.search(r"/subscriptions/([^/?]+)", path, re.I)
+    return match[1] if match else None
+
+
+def _send(message: HttpRequest, subscription: str | None, retries: int) -> HttpResponse:
+    return (
+        _pipeline(subscription)
+        .run(
+            message,
+            retry_total=retries,
+            connection_timeout=CONNECTION_TIMEOUT,
+            read_timeout=READ_TIMEOUT,
+        )
+        .http_response
     )
 
 
-def _failure_message(arguments: list[str], stderr: str) -> str:
-    """Name the failed operation without echoing its option values."""
-    operation = []
-    for argument in arguments:
-        if argument.startswith("--"):
-            break
-        operation.append(argument)
+@cache
+def _pipeline(subscription: str | None) -> Pipeline[HttpRequest, HttpResponse]:
+    """Return the client for one subscription, which keeps its access token.
 
-    message = f"Azure CLI operation az {' '.join(operation)} failed"
-    detail = stderr.strip()
-    return f"{message}: {detail}" if detail else f"{message}."
+    There is no logging policy, so that no response can reach a log, and no
+    redirect policy, so that the token never follows one.
+    """
+    from azure.core.pipeline import Pipeline
+    from azure.core.pipeline.policies import (
+        BearerTokenCredentialPolicy,
+        RetryPolicy,
+    )
+    from azure.core.pipeline.transport import RequestsTransport
+
+    credential = foundry_login.credential(subscription)
+    policies = [
+        RetryPolicy(),
+        BearerTokenCredentialPolicy(credential, foundry_login.SCOPE),
+    ]
+    return Pipeline(RequestsTransport(), policies)
 
 
-def error_entries(stderr: str) -> tuple[ErrorEntry, ...]:
-    """Read the service error codes out of Azure CLI's error output.
+# --- Errors -------------------------------------------------------------------
+
+
+def _refusal(response: HttpResponse, action: str, *, sensitive: bool) -> AzureError:
+    status = response.status_code
+    if sensitive:
+        return AzureError(
+            f"Azure could not {action} (HTTP {status}); check sign-in and permissions.",
+            status=status,
+        )
+
+    try:
+        entries = error_entries(response.json())
+    except ValueError:
+        entries = ()
+    return failure(action, entries, status)
+
+
+def failure(
+    action: str, entries: tuple[ErrorEntry, ...], status: int | None = None
+) -> AzureError:
+    """Describe a refused request, or an operation that failed after acceptance."""
+    details = "; ".join(f"({entry.code}) {entry.message}".strip() for entry in entries)
+    if not details:
+        details = f"HTTP {status}" if status else "no reason given"
+    return AzureError(f"Azure could not {action}: {details}", entries, status)
+
+
+def error_entries(document: Any) -> tuple[ErrorEntry, ...]:
+    """Read the service error codes out of a JSON error.
 
     Azure nests them: a ``DeploymentFailed`` wrapper can hold the
-    ``InsufficientQuota`` that matters. The output comes in two shapes, and
-    structured JSON wins when both appear because it cannot be confused by
-    message text. Otherwise only strictly formatted lines count: ``(Code) ...``
-    and ``Code: ...`` / ``Message: ...``. A code mentioned inside a sentence is
-    never picked up. Entries are outermost first and de-duplicated by code.
+    ``InsufficientQuota`` that matters. Only structured codes count, never one
+    mentioned in a message. Entries are outermost first and de-duplicated by code.
     """
-    stderr = stderr[:MAX_ERROR_OUTPUT]
-    entries = _json_entries(stderr) or _line_entries(stderr)
+    found: list[ErrorEntry] = []
+    _walk_error(document, found, MAX_ERROR_DEPTH)
 
     merged: dict[str, str] = {}
-    for entry in entries:
+    for entry in found:
         if not merged.get(entry.code):
             merged[entry.code] = entry.message[:MAX_ERROR_MESSAGE]
 
     return tuple(ErrorEntry(code, message) for code, message in merged.items())[
         :MAX_ERROR_ENTRIES
     ]
-
-
-def _json_entries(output: str) -> list[ErrorEntry]:
-    """Collect ``code``/``message`` pairs from JSON objects embedded in output."""
-    decoder = json.JSONDecoder()
-    entries: list[ErrorEntry] = []
-    position = output.find("{")
-
-    while position != -1:
-        try:
-            document, end = decoder.raw_decode(output, position)
-        except ValueError:
-            position = output.find("{", position + 1)
-            continue
-
-        _walk_error(document, entries, MAX_ERROR_DEPTH)
-        position = output.find("{", end)
-
-    return entries
 
 
 def _walk_error(node: Any, entries: list[ErrorEntry], depth: int) -> None:
@@ -226,23 +303,7 @@ def _walk_error(node: Any, entries: list[ErrorEntry], depth: int) -> None:
             _walk_error(item, entries, depth - 1)
 
 
-def _line_entries(output: str) -> list[ErrorEntry]:
-    """Collect codes from ``(Code) message`` and ``Code:``/``Message:`` lines."""
-    entries: list[ErrorEntry] = []
-
-    for line in output.splitlines():
-        if match := PARENTHESIZED_CODE.match(line):
-            # A bare "(Code)" line has no message group.
-            message = match["message"] or ""
-            entries.append(ErrorEntry(match["code"], message.strip()))
-        elif match := CODE_LINE.match(line):
-            entries.append(ErrorEntry(match["code"]))
-        elif (
-            (match := MESSAGE_LINE.match(line)) and entries and not entries[-1].message
-        ):
-            entries[-1] = ErrorEntry(entries[-1].code, match["message"].strip())
-
-    return entries
+# --- IP addresses -------------------------------------------------------------
 
 
 def ipv4(value: Any, *, public: bool = False) -> str:

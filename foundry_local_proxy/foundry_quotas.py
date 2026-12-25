@@ -5,7 +5,7 @@ import json
 import sys
 from typing import Any
 
-from . import foundry_account, foundry_azure
+from . import foundry_account, foundry_azure, foundry_capacity
 from .foundry_azure import FoundryError
 
 # A meter's label names its unit; the first phrase found wins.
@@ -30,6 +30,7 @@ def quotas(args: argparse.Namespace) -> None:
             )
         args.subscription = target.subscription
 
+    args.subscription = foundry_account.subscription_id(args.subscription)
     regions = args.region or discover_regions(args.subscription)
     rows = _collect_quota_rows(args, regions)
 
@@ -53,8 +54,11 @@ def quotas(args: argparse.Namespace) -> None:
 
 def discover_regions(subscription: str) -> list[str]:
     """Return the physical regions that publish Cognitive Services quota."""
-    provider = foundry_azure.az(
-        ["provider", "show", "--namespace", "Microsoft.CognitiveServices"], subscription
+    provider = foundry_azure.request(
+        "GET",
+        f"/subscriptions/{subscription}/providers/Microsoft.CognitiveServices",
+        foundry_azure.RESOURCES_API,
+        action="read the Cognitive Services regions",
     )
 
     usage_locations = set()
@@ -64,7 +68,11 @@ def discover_regions(subscription: str) -> list[str]:
         for location in resource_type.get("locations", []):
             usage_locations.add(location.casefold())
 
-    available = foundry_azure.az(["account", "list-locations"], subscription)
+    available = foundry_azure.listing(
+        f"/subscriptions/{subscription}/locations",
+        foundry_azure.SUBSCRIPTIONS_API,
+        action="list the Azure regions",
+    )
     # The provider may list a region under any of these spellings.
     name_fields = ("name", "displayName", "regionalDisplayName")
 
@@ -94,10 +102,7 @@ def _collect_quota_rows(
 
     for region in sorted(set(regions), key=str.casefold):
         try:
-            usage = foundry_azure.az(
-                ["cognitiveservices", "usage", "list", "--location", region],
-                args.subscription,
-            )
+            usage = foundry_capacity.regional_usage(args.subscription, region)
         except FoundryError as error:
             print(
                 f"Warning: could not read quota in {region}; skipping. {error}",

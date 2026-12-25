@@ -20,8 +20,15 @@ documents above.
 ## Source control and local checks
 
 Commit the Bicep template, Python package, LiteLLM configuration, and `uv.lock`.
-Credentials, virtual environments, session histories, quota exports, and
-generated ARM templates stay local.
+Credentials, virtual environments, session histories, and quota exports stay local.
+
+After changing `main.bicep` or `foundry-models.json`, also rebuild the template that the package
+ships, with the [Bicep](https://github.com/Azure/bicep/releases) version pinned in
+[`ci.yml`](.github/workflows/ci.yml), which compares the two:
+
+```sh
+cd foundry_local_proxy/data && bicep build main.bicep --stdout > main.json
+```
 
 ```text
 uv run pytest --cov

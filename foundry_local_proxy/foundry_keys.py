@@ -5,7 +5,7 @@ from contextlib import AbstractContextManager
 import json
 from typing import Any
 
-from . import foundry_account
+from . import foundry_account, foundry_azure
 from .foundry_azure import FoundryError
 from .private_files import atomic_write, exclusive_lock
 from .upstream_credentials import (
@@ -21,16 +21,20 @@ SLOTS = ("key1", "key2")
 
 def account_keys(target: foundry_account.Target) -> dict[str, str]:
     """Return both of the account's keys, keyed by slot."""
-    keys = foundry_account.account_az(["keys", "list"], target)
+    keys = foundry_azure.request(
+        "POST",
+        f"{foundry_account.account_path(target)}/listKeys",
+        foundry_azure.COGNITIVE_SERVICES_API,
+        action="read the account keys",
+        sensitive=True,
+    )
 
     if (
         not isinstance(keys, dict)
         or any(not valid_key(keys.get(slot)) for slot in SLOTS)
         or keys["key1"] == keys["key2"]
     ):
-        raise FoundryError(
-            "Azure CLI did not return two distinct, nonempty account keys."
-        )
+        raise FoundryError("Azure did not return two distinct, nonempty account keys.")
     return keys
 
 
@@ -172,12 +176,13 @@ def rotate_key(args: argparse.Namespace) -> None:
             print(f"Saved {standby} locally before regenerating {slot}.", flush=True)
 
         try:
-            foundry_account.account_az(
-                ["keys", "regenerate"],
-                target,
-                "--key-name",
-                slot.capitalize(),
-                output="none",
+            foundry_azure.request(
+                "POST",
+                f"{foundry_account.account_path(target)}/regenerateKey",
+                foundry_azure.COGNITIVE_SERVICES_API,
+                action="regenerate the key",
+                body={"keyName": slot.capitalize()},
+                sensitive=True,
             )
 
             after = account_keys(target)

@@ -19,16 +19,16 @@ class BundledFileTests(unittest.TestCase):
     def test_files_ship_inside_the_package(self):
         package = Path(paths.__file__).resolve().parent
 
-        for path in (paths.BICEP, paths.MODELS, paths.POLICY):
+        for path in (paths.TEMPLATE, paths.MODELS, paths.POLICY):
             with self.subTest(path.name):
                 self.assertTrue(path.is_file())
                 self.assertTrue(path.is_relative_to(package))
 
     def test_bicep_finds_the_models_in_its_own_directory(self):
-        self.assertEqual(paths.BICEP.parent, paths.MODELS.parent)
+        source = paths.MODELS.with_name("main.bicep")
         self.assertIn(
             f"loadJsonContent('{paths.MODELS.name}')",
-            paths.BICEP.read_text(encoding="utf-8"),
+            source.read_text(encoding="utf-8"),
         )
         self.assertTrue(json.loads(paths.MODELS.read_text(encoding="utf-8")))
 
