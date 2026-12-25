@@ -1,12 +1,12 @@
 # Admission control for Azure Foundry deployments
 
 This note records the audit of the proxy's original rate-limit handling and the
-design that replaced it. The README describes the behaviour from a user's point
-of view; this file explains why it is built the way it is.
+design that replaced it. [Rate limiting](rate-limiting.md) describes the behaviour
+from a user's point of view; this file explains why it is built the way it is.
 
 ## Interpreting telemetry
 
-[Local recording](../README.md#local-performance-telemetry) observes the existing
+[Local recording](rate-limiting.md#local-performance-telemetry) observes the existing
 scheduler; it never changes the budget. Schema version 1 uses a process `run_id`,
 a random `request_id` and a one-based dispatch `attempt` (zero before dispatch).
 Retries share one completion. `admission_wait` and `budget_snapshot` are deployment
@@ -185,10 +185,9 @@ cooldown is honored.
   loads offline, in under a second. It counts some tens of MB of text per second
   and releases the GIL while it encodes, so a large body can be counted in a
   worker thread [Measured, tiktoken 0.14.0, Python 3.15.3]. Building the list
-  of token ids still holds the GIL for short moments. An earlier version of this note
-  claimed the vocabulary needed a download; that was wrong, and the byte
-  heuristic it justified produced refusals Azure would not make (see
-  Estimation).
+  of token ids still holds the GIL for short moments. An earlier version of this note wrongly claimed
+  the vocabulary needed a download; the byte heuristic it justified produced refusals
+  Azure would not make (see Estimation).
 - [Unverified] Whether the deployed GPT-6.x models use `o200k_base`. Their
   tokenizer is not published, so the counts are calibrated against reported
   usage, and refusals keep a tolerance.
@@ -259,6 +258,8 @@ with a fake clock and without LiteLLM.
 | `foundry_counting.py` | Count large bodies in a fixed number of worker threads. |
 | `foundry_backoff.py` | LiteLLM integration: the `route_request` wrapper, retry loop and callbacks. |
 | `foundry_response.py` | Typed decisions on dispatch failures: which may be resent, which never. |
+| `foundry_outcomes.py` | Bounded outcome and failure labels, and the one result of each request. |
+| `telemetry.py`, `telemetry_writer.py` | Optional numeric observations of a request, and the private files they go to. |
 
 ### Accounting model
 
@@ -669,16 +670,11 @@ LiteLLM recorded 503 as *the provider's own* HTTP status
 (`exception_mapping_utils.provider_origin_status`, which it never sets for a
 status it made up or mapped, such as a 529 reported as 503); the error is not a
 mid-stream failure that LiteLLM re-labelled; and an `httpx.HTTPStatusError` for a
-503 response is among its causes. The fourth fact exists because the provider's
-status is not enough on its own: a Responses error event inside a 200 stream
-whose `code` is all digits (`"503"`) makes LiteLLM build a 503 error from the
-number, with the provider's-own-status record set. On the pinned version the
-event is wrapped as a mid-stream failure and so refused by the third fact (route
-test `test_a_numeric_503_inside_a_stream_error_is_never_replayed`, which covers
-`status`, `status_code` and `code` in a Responses `error` event and a
-`response.failed` event, converted Chat, and native Chat), but nothing but that
-wrapper kept it apart from a real 503. Only a real HTTP response chains the client
-library's status error. The absence of client bytes is not evidence: a timeout, a
+503 response is among its causes. The fourth fact exists because an error event inside a 200 stream can also produce
+a 503 error with the provider's-own-status record set. On the pinned version only
+the mid-stream wrapper (the third fact) tells it from a real 503
+([finding 8](litellm-contract.md#what-the-trace-disproved)); only a real HTTP
+response chains the client library's status error. The absence of client bytes is not evidence: a timeout, a
 dropped connection, a 500, 502 or 504, or an error after the first event may all
 have executed. Anything else is settled and raised like any failure.
 
@@ -710,13 +706,6 @@ lookup instead of running without limits for the life of the process. It still
 loses its retry and fallback controls (`own_retries` runs before the pass-through),
 because the router may serve it after a failed lookup, and the router's model
 list holds only the generated managed routes.
-
-A `model` that contains a comma is never passed through. LiteLLM's
-`route_request` takes it for a list of deployments and sends the request to every
-one of them at once, with the client's `num_retries` and `fallbacks`, without
-the admission of any. The wrapper answers 400 `unsupported_model_list` before
-anything is sent, for Responses and Chat alike, counted as
-`rejected_unsupported_model_list`. Send one request for each model.
 
 If recording a 429 or 503 fails (for example the cooldown cannot be set), the
 reservation is settled at once with its whole charge kept, as for any failure that
@@ -966,19 +955,12 @@ sixfold.
 ## Limitations
 
 - Azure's enforcement algorithm is not published in detail; this is a model.
-- A same-origin redirect (307) and the HTTP client's recovery from a connection
-  failure resend without a separate admission. Neither can be switched off per
-  route; neither creates a second accepted inference request, but a redirect
-  can cost an extra request against RPM. A redirect to another origin is
-  resent without any credential header, so it fails there instead of leaking a
-  key. The router's own retries and
-  fallbacks no longer exist for these routes. Conversely, a Chat concurrency
+- A same-origin redirect and the HTTP client's connection recovery resend without a
+  separate admission (see the table under [Retries](#retries)). Conversely, a Chat concurrency
   refusal inside the router can consume a local request slot and trigger
   Azure-style backoff without an upstream send.
-- Not resending a timeout, a 500, 502, 504, a connection error or a stream error
-  turns failures that LiteLLM used to hide into errors the client sees. That
-  is deliberate (see the intentional reductions) and only a 503 proven to precede
-  a stream is recovered.
+- Failures that LiteLLM used to hide by resending now reach the client, on purpose
+  (see the intentional reductions).
 - The reserved output of a stream that outlives the window is charged at
   admission time; the reported output replaces it only when the stream ends.
 - When another client stops, the proxy keeps assuming its usage until a newer
@@ -991,9 +973,8 @@ sixfold.
   whose diagnostics name `tpm_temporarily_reduced`.
 - The context limit is known only when LiteLLM's model map knows the base model
   or the policy sets `context_tokens`; otherwise only Azure detects overflow.
-- `x-ratelimit-reset-*` units are undocumented; see above.
-- The deployed models' tokenizer may differ from `o200k_base`; refusals keep a
-  10% tolerance for that, which is a judgement, not a measurement.
+- The 10% tolerance that refusals keep for a different tokenizer is a judgement, not
+  a measurement.
 - Usage above its reservation is only known when a response settles. The window
   can then exceed the TPM, and the next requests wait for it to drain.
 - Backfill relies on the likely output of running requests, with every total up

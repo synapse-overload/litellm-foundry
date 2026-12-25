@@ -78,6 +78,22 @@ Paths in the source column are relative to the tagged `litellm` package.
 | Callbacks and state | Keep per-attempt tags, not client call identifiers, authoritative. The complete result settles synchronously; streamed callbacks can settle only a live streaming or abandoned attempt. Missing usage retains capacity. The private estimate marker distinguishes inferred counts from provider usage. Preserve continuation accounting by decoded upstream response identifier, not a client-facing nonce. | `responses/streaming_iterator.py:_estimate_usage_safely`, `AttemptIdentityTests`, `GeneratedRouteTests`, `SettlementTests` |
 | Background work and privacy | LiteLLM schedules logging and stream cleanup independently of the client. A completed request does not imply callbacks have drained. The server stops the optional writer in `finally`, and on SIGTERM before the process ends. Keep body logging off; reports contain fixed scenario labels, counts, status and event categories, not request content or secrets. Synthetic failures still generate diagnostics on standard error. | `proxy/common_request_processing.py:5625`, `router_rust/invoke/streaming.py:_record_in_background`, [writer](../foundry_local_proxy/telemetry_writer.py) |
 
+## Azure API versions
+
+The pinned adapter sends
+`/openai/v1/responses?api-version=preview` for this catalog.
+[Microsoft's API lifecycle](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle)
+also documents versionless v1 GA and the introduction of Responses in
+`2025-03-01-preview`. The [v1](https://github.com/Azure/azure-rest-api-specs/blob/a6943a926f76b3a2f90371b3466157eddf760e25/specification/ai/data-plane/OpenAI.v1/azure-v1-v1-generated.json),
+[March](https://github.com/Azure/azure-rest-api-specs/blob/803d936c40c409ca5bb0106f3155ddb50fdb5408/specification/cognitiveservices/data-plane/AzureOpenAI/inference/preview/2025-03-01-preview/inference.json)
+and [April](https://github.com/Azure/azure-rest-api-specs/blob/803d936c40c409ca5bb0106f3155ddb50fdb5408/specification/cognitiveservices/data-plane/AzureOpenAI/inference/preview/2025-04-01-preview/inference.json)
+Responses specs list a default error, not guaranteed per-version 429 headers.
+Microsoft's [quota guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/quota)
+documents `retry-after-ms` in **milliseconds**; its [provisioned throughput guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/provisioned-get-started)
+documents both `retry-after-ms` and `Retry-After`. This setup uses
+GlobalStandard, so it handles either header or neither rather than switching
+API versions on the assumption that a different version guarantees one.
+
 ## What the trace disproved
 
 Items 1 to 4 describe the router's former policy (budget two). The *Resolution*
@@ -186,10 +202,8 @@ still reproduced in [route tests](../tests/test_foundry_routes.py) as the
    real answer (route test `test_a_numeric_503_inside_a_stream_error_is_never_replayed`). A 503 is therefore proven only when an `httpx.HTTPStatusError`
    for a 503 response is among its causes, which every real pre-stream 503 has on
    all three routes.
-9. **`disable_fallbacks` is a router-only key.** It is in the router's routing
-   keys, so the deployment call never sends it; true, it ends the fallback walk
-   and mid-stream replay. The controller sets it on managed requests when a
-   router exists.
+9. **`disable_fallbacks` is a router-only key.** The deployment call never sends it.
+   See [Retries](admission-control.md#retries) for what it stops and when it is set.
 
 **Release condition for retry work (met for these routes at this pin):** the
 controller is the sole inference retry owner. Before enabling another retry
@@ -230,7 +244,7 @@ three columns of the trace to compare are admissions, adapter calls and sends.
 | Streaming | **Verified:** [route tests](../tests/test_foundry_routes.py) distinguish read-ahead, first body, terminal event and callbacks. No replay after tested visible text or tool arguments. Empty, filtered, incomplete and refusal paths do not all yield usable client output. |
 | Usage | **Verified:** 25 input including 10 cached and 7 output including 4 reasoning cost 32 locally on six route/stream combinations. Missing, estimated, interrupted and reported usage remain distinct. Provider billing is unverified. |
 | Errors | **Verified:** with the former policy 408, 409, 502 and 504 were resent by the router and 422 was not; under the shipped settings none is resent (one send each), and a 529, which LiteLLM reports as 503, is not resent either. A 503 is resent only when LiteLLM recorded it as the provider's own status and no stream existed. Provider retry hints used `llm_provider-` headers; the failure hook replaces them with the controller's for a 429 and for such a 503. Error events after headers can leave status 200. |
-| Outcomes | **Verified:** [route tests](../tests/test_foundry_routes.py) name 30 terminal-state combinations across Responses, converted and native Chat, streamed and not, plus 14 upstream failure statuses and codes on every route, each with one counted result; the same scenarios with observation off and on gave the same client status, body and charge. The deployment hook sees Responses events (also under a converted stream) but, for native Chat, the final chunk only. With message logging off, the success callback's final object is redacted in the proxy path (one constant in every non-`None` string, audio and images dropped; structure kept), so the proxy decides from the ending and from what was relayed, never from that text. A native Chat wrapper keeps `response_uptil_now` and `_emitted_disqualifying_content`, which are read by reference to count output before a mid-stream failure (a refusal delta is not tracked). A mid-stream failure arrives as `MidStreamFallbackError` whose `original_exception` is classified; `litellm_provider_origin_status` separates a provider 5xx (`server`) from LiteLLM's own (`adapter`). Nothing reaches a callback when a client leaves before the first chunk, so that stream ends as `unknown` at lease expiry. A converted non-streamed refusal loses its text inside LiteLLM. See [Response outcomes](admission-control.md#response-outcomes). |
+| Outcomes | **Verified:** [route tests](../tests/test_foundry_routes.py) name 30 terminal-state combinations across Responses, converted and native Chat, streamed and not, plus 14 upstream failure statuses and codes on every route, each with one counted result; the same scenarios with observation off and on gave the same client status, body and charge. What the hooks and callbacks can see, redaction, and the known losses are in [Response outcomes](admission-control.md#response-outcomes). |
 | Callbacks | **Verified:** [identity tests](../tests/test_foundry_backoff.py) compete terminal callbacks in both orders; duplicate, foreign, late and shared-identifier events cannot retire a different tagged attempt. The first eligible settlement wins, which can lose later usage in finding 1. A success callback can also signal disconnect. |
 | Cache and state | **Verified:** [transport tests](../tests/test_adapter_transport.py) use a private clock for client reuse, parameter separation, expiry and deferred closure. Repeated prompts still sent twice. **Source:** local route and continuation caches have different lifetimes; see below. |
 | Diagnostics | **Verified:** no synthetic input or authentication marker in captured default runtime output on success and recovered fallback. [Telemetry tests](../tests/test_telemetry_writer.py) exercise rotation and loss. This does not certify debug logs, arbitrary exception messages or other sinks. |
