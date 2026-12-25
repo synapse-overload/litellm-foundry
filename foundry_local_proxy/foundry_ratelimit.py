@@ -207,7 +207,7 @@ def _hint_ms(name: str, value: str, wall_now: float) -> int:
             date = date.replace(tzinfo=UTC)
         hint = max(0, math.ceil((date.timestamp() - wall_now) * 1000))
         return hint if hint <= MAXIMUM_HINT_MS else 0
-    except (ValueError, OverflowError, OSError):
+    except ValueError, OverflowError, OSError:
         return 0  # An invalid provider hint must not hide the 429.
 
 

@@ -9,15 +9,11 @@ from pathlib import Path
 from queue import Empty, Full, Queue, ShutDown
 from threading import Lock, Thread
 import time
-from typing import TYPE_CHECKING, BinaryIO
+from typing import BinaryIO
 from uuid import uuid4
 
-if TYPE_CHECKING or __package__:
-    from . import paths
-    from .private_files import _reject_links
-else:
-    import paths
-    from private_files import _reject_links
+from . import paths
+from .private_files import _reject_links
 
 _QUEUE_SIZE = 1024
 _MAX_BYTES = 8 * 1024 * 1024

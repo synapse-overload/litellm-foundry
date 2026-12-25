@@ -6,18 +6,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING or __package__:
-    from .foundry_admission import deployment_overrides, settings_for
-    from .private_files import _reject_links, atomic_write
-    from .upstream_credentials import responses_endpoint
-else:
-    # Run directly from the package directory, without the package.
-    from foundry_admission import deployment_overrides, settings_for
-    from private_files import _reject_links, atomic_write
-    from upstream_credentials import responses_endpoint
-
+from .foundry_admission import deployment_overrides, settings_for
+from .private_files import _reject_links, atomic_write
+from .upstream_credentials import responses_endpoint
 
 # Azure rate-limit rule keys, mapped to LiteLLM's parameter names.
 LIMITS = {"token": "tpm", "request": "rpm"}
@@ -157,7 +150,7 @@ def valid_limits(limits: Any) -> bool:
 def normalize_deployments(response: Any) -> dict[str, Row]:
     """Reduce Azure's deployment list to snapshot rows keyed by casefolded name."""
     if not isinstance(response, list):
-        raise ValueError("Azure CLI did not return a deployment list.")
+        raise ValueError("Azure did not return a deployment list.")
 
     deployments: dict[str, Row] = {}
 
@@ -303,13 +296,23 @@ def load_snapshot(root: Path, endpoint: str) -> dict[str, Any] | None:
         _check_snapshot(snapshot, endpoint)
     except FileNotFoundError:
         return None
-    except (KeyError, TypeError, AttributeError, ValueError):
+    except KeyError, TypeError, AttributeError, ValueError:
         raise ValueError(
             "Invalid, outdated, or mismatched deployment snapshot; "
             "rerun 'foundry sync-deployments'."
         ) from None
 
     return snapshot
+
+
+def check_snapshot_text(text: str, endpoint: str) -> None:
+    """Raise ValueError unless ``text`` is a usable snapshot for the endpoint."""
+    try:
+        _check_snapshot(json.loads(text), endpoint)
+    except KeyError, TypeError, AttributeError, ValueError:
+        raise ValueError(
+            "the snapshot is invalid, outdated, or for another endpoint."
+        ) from None
 
 
 def _check_snapshot(snapshot: Any, endpoint: str) -> None:

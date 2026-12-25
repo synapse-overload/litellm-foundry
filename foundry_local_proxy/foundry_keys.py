@@ -3,30 +3,17 @@
 import argparse
 from contextlib import AbstractContextManager
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING or __package__:
-    from . import foundry_account
-    from .foundry_azure import FoundryError
-    from .private_files import atomic_write, exclusive_lock
-    from .upstream_credentials import (
-        LEGACY_FILES,
-        responses_endpoint,
-        saved_credentials,
-        valid_key,
-    )
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_account
-    from foundry_azure import FoundryError
-    from private_files import atomic_write, exclusive_lock
-    from upstream_credentials import (
-        LEGACY_FILES,
-        responses_endpoint,
-        saved_credentials,
-        valid_key,
-    )
-
+from . import foundry_account, foundry_azure
+from .foundry_azure import FoundryError
+from .private_files import atomic_write, exclusive_lock
+from .upstream_credentials import (
+    LEGACY_FILES,
+    responses_endpoint,
+    saved_credentials,
+    valid_key,
+)
 
 # The two interchangeable keys every Azure account has.
 SLOTS = ("key1", "key2")
@@ -34,16 +21,20 @@ SLOTS = ("key1", "key2")
 
 def account_keys(target: foundry_account.Target) -> dict[str, str]:
     """Return both of the account's keys, keyed by slot."""
-    keys = foundry_account.account_az(["keys", "list"], target)
+    keys = foundry_azure.request(
+        "POST",
+        f"{foundry_account.account_path(target)}/listKeys",
+        foundry_azure.COGNITIVE_SERVICES_API,
+        action="read the account keys",
+        sensitive=True,
+    )
 
     if (
         not isinstance(keys, dict)
         or any(not valid_key(keys.get(slot)) for slot in SLOTS)
         or keys["key1"] == keys["key2"]
     ):
-        raise FoundryError(
-            "Azure CLI did not return two distinct, nonempty account keys."
-        )
+        raise FoundryError("Azure did not return two distinct, nonempty account keys.")
     return keys
 
 
@@ -57,7 +48,7 @@ def legacy_credentials() -> dict[str, Any]:
     directory = foundry_account.credentials_path().parent
     try:
         return saved_credentials(directory, LEGACY_FILES) or {}
-    except (OSError, ValueError):
+    except OSError, ValueError:
         raise FoundryError("Cannot read local legacy Foundry credentials.") from None
 
 
@@ -89,18 +80,19 @@ def local_slot(
 
 
 def publish_credentials(
-    target: foundry_account.Target, endpoint: str, key: str
+    target: foundry_account.Target | None, endpoint: str, key: str
 ) -> None:
-    """Save the selected account, its endpoint and one key together."""
-    data = {
-        "target": {
+    """Save the selected account, its endpoint and one key together.
+
+    Without a target, the commands that manage an account have none selected.
+    """
+    data: dict[str, Any] = {"endpoint": endpoint, "api_key": key}
+    if target is not None:
+        data["target"] = {
             "subscription": target.subscription,
             "resource_group": target.resource_group,
             "name": target.name,
-        },
-        "endpoint": endpoint,
-        "api_key": key,
-    }
+        }
     try:
         atomic_write(foundry_account.credentials_path(), json.dumps(data) + "\n")
     except OSError:
@@ -185,12 +177,13 @@ def rotate_key(args: argparse.Namespace) -> None:
             print(f"Saved {standby} locally before regenerating {slot}.", flush=True)
 
         try:
-            foundry_account.account_az(
-                ["keys", "regenerate"],
-                target,
-                "--key-name",
-                slot.capitalize(),
-                output="none",
+            foundry_azure.request(
+                "POST",
+                f"{foundry_account.account_path(target)}/regenerateKey",
+                foundry_azure.COGNITIVE_SERVICES_API,
+                action="regenerate the key",
+                body={"keyName": slot.capitalize()},
+                sensitive=True,
             )
 
             after = account_keys(target)

@@ -48,7 +48,7 @@ def single_worker_arguments(arguments: list[str]) -> list[str]:
     return [*options, *([] if found else [WORKER_OPTION, "1"]), *rest]
 
 
-def check_single_worker(command: "click.Command", arguments: list[str]) -> None:
+def check_single_worker(command: click.Command, arguments: list[str]) -> None:
     """Raise ValueError unless LiteLLM's own parser resolves to one worker.
 
     This is the value the server will use, whatever way of writing an option

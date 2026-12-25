@@ -7,15 +7,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import tomlkit
 from tomlkit.toml_document import TOMLDocument
 
-if TYPE_CHECKING or __package__:
-    from .private_files import _reject_links, atomic_write, exclusive_lock
-else:
-    from private_files import _reject_links, atomic_write, exclusive_lock
+from .private_files import _reject_links, atomic_write, exclusive_lock
 
 PROVIDER = "litellm-foundry"
 
@@ -117,7 +114,7 @@ def _load_profile(profile: str | None, catalog: str | None, home: Path) -> TOMLD
             document = tomlkit.parse(body)
             if header + "\n" == _header(document, catalog):
                 return document
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             pass
     raise ValueError(
         f"Refusing to overwrite an unmanaged, edited or incomplete Codex profile "
@@ -168,7 +165,7 @@ def _publish(
     atomic_write(catalog, models, replace=old_catalog is not None)
     try:
         atomic_write(profile, text, replace=old_profile is not None)
-    except (OSError, KeyboardInterrupt):
+    except OSError, KeyboardInterrupt:
         if _read(catalog) == models and _read(profile) == old_profile:
             if old_catalog is None:
                 catalog.unlink()

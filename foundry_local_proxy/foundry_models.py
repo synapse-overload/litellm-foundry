@@ -6,13 +6,9 @@ anywhere else would have to repeat the names, and could miss them unnoticed.
 """
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING or __package__:
-    from . import paths
-else:
-    # Run directly from the package directory, without the package.
-    import paths
+from . import paths
 
 
 def pinned_models() -> list[dict[str, Any]]:

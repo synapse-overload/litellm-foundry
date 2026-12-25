@@ -20,8 +20,15 @@ documents above.
 ## Source control and local checks
 
 Commit the Bicep template, Python package, LiteLLM configuration, and `uv.lock`.
-Credentials, virtual environments, session histories, quota exports, and
-generated ARM templates stay local.
+Credentials, virtual environments, session histories, and quota exports stay local.
+
+After changing `main.bicep` or `foundry-models.json`, also rebuild the template that the package
+ships, with the [Bicep](https://github.com/Azure/bicep/releases) version pinned in
+[`ci.yml`](.github/workflows/ci.yml), which compares the two:
+
+```sh
+cd foundry_local_proxy/data && bicep build main.bicep --stdout > main.json
+```
 
 ```text
 uv run pytest --cov
@@ -42,6 +49,4 @@ uv run mypy --platform win32
   `uv run ruff check --fix` applies the safe fixes, and `uv run ruff format` reformats.
 - **[mypy](https://mypy.readthedocs.io/)** runs once for Linux and once for Windows.
 
-All are configured in [`pyproject.toml`](pyproject.toml). Ruff and mypy target Python 3.13 rather
-than the project's 3.15 (3.15.2 or newer in that series), so that the Azure commands keep running
-on plain 3.13. CI also runs their tests on a bare Python 3.13, with no packages installed.
+All are configured in [`pyproject.toml`](pyproject.toml), for the project's Python 3.15.

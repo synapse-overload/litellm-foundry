@@ -7,12 +7,8 @@ import math
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-if TYPE_CHECKING or __package__:
-    from . import telemetry_writer as writer
-    from .foundry_estimate import get_field
-else:
-    from foundry_estimate import get_field
-    import telemetry_writer as writer
+from . import telemetry_writer as writer
+from .foundry_estimate import get_field
 
 if TYPE_CHECKING:
     from .foundry_admission import Deployment, Reservation
@@ -21,8 +17,8 @@ if TYPE_CHECKING:
 
 
 def measure_worker(
-    work: Callable[[], "BodyMeasure"], now: Callable[[], float], queued: float
-) -> "BodyMeasure":
+    work: Callable[[], BodyMeasure], now: Callable[[], float], queued: float
+) -> BodyMeasure:
     start = now()
     measure = work()
     measure.worker_wait_ms = round((start - queued) * 1000, 3)
@@ -31,7 +27,7 @@ def measure_worker(
 
 
 class Trace:
-    def __init__(self, deployment: "Deployment", stream: bool) -> None:
+    def __init__(self, deployment: Deployment, stream: bool) -> None:
         self.clock = deployment.clock
         self.sampler = deployment.sampler
         self.start = self.clock.now()
@@ -57,7 +53,7 @@ class Trace:
     def emit(self, event: str, **extra: object) -> None:
         writer.emit(event, **self.fields, attempt=self.attempt, **extra)
 
-    def measured(self, measure: "BodyMeasure") -> None:
+    def measured(self, measure: BodyMeasure) -> None:
         self.counted = self.elapsed()
         self.fields.update(
             counting_ms=self.counted,
@@ -67,7 +63,7 @@ class Trace:
             tokenized=measure.text_tokens is not None,
         )
 
-    def estimated(self, estimate: "Estimate") -> None:
+    def estimated(self, estimate: Estimate) -> None:
         self.fields.update(
             estimation_ms=round(self.elapsed() - self.counted, 3),
             estimated_input=estimate.input_tokens,
@@ -88,7 +84,7 @@ class Trace:
             if self.attempt:
                 self.retry_wait_ms += delay
 
-    def dispatch(self, reservation: "Reservation") -> None:
+    def dispatch(self, reservation: Reservation) -> None:
         self.attempt += 1
         self.sent = self.elapsed()
         self.expires = reservation.admitted_at + reservation.deployment.budget.minute
@@ -96,7 +92,7 @@ class Trace:
         self.fields.update(dispatch_ms=self.sent, cost=reservation.charge.tokens)
         self.emit("request_dispatched", queue_ms=round(self.queue_ms, 3))
 
-    def observed(self, headers: "RateLimitHeaders", streaming: bool) -> None:
+    def observed(self, headers: RateLimitHeaders, streaming: bool) -> None:
         if streaming:
             self.fields["upstream_headers_ms"] = round(self.elapsed() - self.sent, 3)
         self.emit(
@@ -177,11 +173,11 @@ class Sampler:
     def busy_seconds(self, now: float) -> float:
         return self.busy + (now - self.since if self.previous[0] else 0.0)
 
-    def sample(self, deployment: "Deployment") -> None:
+    def sample(self, deployment: Deployment) -> None:
         with suppress(Exception):
             self._sample(deployment)
 
-    def _sample(self, d: "Deployment") -> None:
+    def _sample(self, d: Deployment) -> None:
         if self.timer:
             self.timer.cancel()
             self.timer = None

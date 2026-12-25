@@ -1,31 +1,20 @@
-#!/usr/bin/env python3
 """Select a Foundry account, deploy, manage keys, or inspect deployments and quotas."""
 
 import argparse
 import sys
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING or __package__:
-    from . import (
-        foundry_account,
-        foundry_deploy,
-        foundry_firewall,
-        foundry_keys,
-        foundry_quotas,
-        foundry_sync,
-        paths,
-    )
-    from .foundry_azure import FoundryError
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_account
-    from foundry_azure import FoundryError
-    import foundry_deploy
-    import foundry_firewall
-    import foundry_keys
-    import foundry_quotas
-    import foundry_sync
-    import paths
+from . import (
+    foundry_account,
+    foundry_deploy,
+    foundry_firewall,
+    foundry_keys,
+    foundry_login,
+    foundry_quotas,
+    foundry_setup,
+    foundry_sync,
+    paths,
+)
+from .foundry_azure import FoundryError
 
 
 def firewall(args: argparse.Namespace) -> None:
@@ -38,6 +27,7 @@ def firewall(args: argparse.Namespace) -> None:
         target.name,
         public_ip=args.public_ip,
         old_ip=args.old_ip,
+        keep_existing=args.keep_existing,
     )
     print(f"Confirmed firewall IP for {target}: {ip}")
 
@@ -57,8 +47,15 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
 
     # Creation order is the order in --help.
+    setup_parser = commands.add_parser(
+        "setup", help="configure the proxy on this machine, step by step or by flags"
+    )
+    login_parser = commands.add_parser("login", help="sign in to Azure")
+    logout_parser = commands.add_parser(
+        "logout", help="remove the Azure sign-in saved by login"
+    )
     deployment = commands.add_parser(
-        "deploy", help="create a resource group and deploy main.bicep"
+        "deploy", help="create a resource group and deploy the account template"
     )
     selection = commands.add_parser(
         "target", help="show or select the Foundry account to use"
@@ -78,8 +75,14 @@ def parser() -> argparse.ArgumentParser:
     firewall_parser.add_argument(
         "--public-ip", help="new public IPv4 (default: discover via ipify.org)"
     )
-    firewall_parser.add_argument(
+    previous = firewall_parser.add_mutually_exclusive_group()
+    previous.add_argument(
         "--old-ip", help="existing host rule to explicitly adopt if none is managed"
+    )
+    previous.add_argument(
+        "--keep-existing",
+        action="store_true",
+        help="add a rule for this machine next to those of other machines",
     )
     sync = commands.add_parser(
         "sync-deployments", help="read Azure deployment metadata for the local proxy"
@@ -91,6 +94,7 @@ def parser() -> argparse.ArgumentParser:
     # Every command that acts on one account takes the same flags. "quotas" only
     # needs a subscription.
     for command in (
+        setup_parser,
         deployment,
         selection,
         credentials_parser,
@@ -103,12 +107,16 @@ def parser() -> argparse.ArgumentParser:
 
     for command in commands.choices.values():
         paths.add_state_argument(command)
-    paths.add_runtime_argument(deployment)
 
+    foundry_setup.add_arguments(setup_parser)
+    _add_login_arguments(login_parser)
     _add_deploy_arguments(deployment)
     _add_key_arguments(credentials_parser, rotation)
     _add_quota_arguments(quota_parser)
 
+    setup_parser.set_defaults(handler=foundry_setup.setup)
+    login_parser.set_defaults(handler=foundry_login.login)
+    logout_parser.set_defaults(handler=foundry_login.logout)
     deployment.set_defaults(handler=foundry_deploy.deploy)
     selection.set_defaults(handler=foundry_keys.target_command)
     credentials_parser.set_defaults(handler=foundry_keys.credentials)
@@ -118,6 +126,25 @@ def parser() -> argparse.ArgumentParser:
     sync.set_defaults(handler=foundry_sync.sync_deployments)
     render.set_defaults(handler=foundry_sync.render_config)
     return root
+
+
+def _add_login_arguments(login_parser: argparse.ArgumentParser) -> None:
+    login_parser.add_argument(
+        "--method",
+        choices=foundry_login.METHODS,
+        default=foundry_login.METHODS[0],
+        help=(
+            "device-code: enter a code in a browser on any device (default); "
+            "browser: open one on this machine, also for security keys and "
+            "single sign-on; managed-identity: use this Azure machine's own"
+        ),
+    )
+    login_parser.add_argument(
+        "--tenant",
+        type=foundry_login.tenant_value,
+        default=foundry_login.DEFAULT_TENANT,
+        help="tenant ID or domain (default: your own organization's)",
+    )
 
 
 def _add_deploy_arguments(deployment: argparse.ArgumentParser) -> None:

@@ -6,20 +6,12 @@ from pathlib import Path
 import re
 import secrets
 import string
-from typing import TYPE_CHECKING, Any, override
+from typing import Any, override
 from uuid import UUID
 
-if TYPE_CHECKING or __package__:
-    from . import foundry_azure, paths
-    from .foundry_azure import FoundryError
-    from .upstream_credentials import SAVED_FILE, saved_credentials
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_azure
-    from foundry_azure import FoundryError
-    import paths
-    from upstream_credentials import SAVED_FILE, saved_credentials
-
+from . import foundry_azure, paths
+from .foundry_azure import FoundryError
+from .upstream_credentials import SAVED_FILE, saved_credentials
 
 DEFAULT_GROUP = "rg-litellm-foundry"
 GENERATED_NAME_PREFIX = "litellm-foundry-"
@@ -68,7 +60,7 @@ def read_json_credentials() -> dict[str, Any] | None:
     path = credentials_path()
     try:
         return saved_credentials(path.parent, [path.name])
-    except (OSError, ValueError):
+    except OSError, ValueError:
         raise FoundryError(
             "Cannot read local Foundry credentials; check that the private file "
             "holds a JSON object and is not a link."
@@ -150,17 +142,40 @@ def _resolve_subscription(requested: str | None, saved: Target | None) -> str:
             "Specify --subscription or select a Foundry account with 'foundry target'."
         )
 
+    return subscription_id(subscription)
+
+
+def subscription_id(value: str) -> str:
+    """Return a subscription's ID, asking Azure when given its name.
+
+    The ID is one stable identity for firewall ownership, whichever of the two
+    a command was given.
+    """
     try:
-        return str(UUID(subscription))
+        return str(UUID(value))
     except ValueError:
         pass  # Not an ID, so it is a name.
 
-    # One stable identity for firewall ownership when different CLI invocations
-    # use a name or ID.
-    result = foundry_azure.az(["account", "show", "--query", "id"], subscription)
+    subscriptions = foundry_azure.listing(
+        "/subscriptions",
+        foundry_azure.SUBSCRIPTIONS_API,
+        action="list the subscriptions",
+    )
+    matches = [
+        row.get("subscriptionId")
+        for row in subscriptions
+        if str(row.get("displayName")).casefold() == value.casefold()
+    ]
+
+    if len(matches) != 1:
+        found = "No" if not matches else "More than one"
+        raise FoundryError(
+            f"{found} subscription with that name is visible to this sign-in; "
+            "specify its ID."
+        )
     try:
-        return str(UUID(result))
-    except (TypeError, ValueError, AttributeError):
+        return str(UUID(matches[0]))
+    except TypeError, ValueError, AttributeError:
         raise FoundryError("Could not resolve the Azure subscription ID.") from None
 
 
@@ -191,21 +206,78 @@ def _generate_name() -> str:
     return GENERATED_NAME_PREFIX + suffix
 
 
-def account_az(
-    action: list[str], target: Target, *flags: str, output: str = "json"
-) -> Any:
-    """Run an ``az cognitiveservices account`` command against the target."""
-    command = [
-        "cognitiveservices",
-        "account",
-        *action,
-        "--name",
-        target.name,
-        "--resource-group",
-        target.resource_group,
-        *flags,
+def group_path(target: Target) -> str:
+    return (
+        f"/subscriptions/{target.subscription}/resourceGroups/{target.resource_group}"
+    )
+
+
+def account_path(target: Target) -> str:
+    """Return the account's Azure resource ID, which is also its address."""
+    return (
+        f"{group_path(target)}/providers/Microsoft.CognitiveServices"
+        f"/accounts/{target.name}"
+    )
+
+
+def deployment_path(target: Target, deployment_name: str) -> str:
+    """Return the address of an ARM deployment in the account's resource group."""
+    return (
+        f"{group_path(target)}/providers/Microsoft.Resources"
+        f"/deployments/{deployment_name}"
+    )
+
+
+def read_account(target: Target) -> Any:
+    """Return Azure's description of the account."""
+    return foundry_azure.request(
+        "GET",
+        account_path(target),
+        foundry_azure.COGNITIVE_SERVICES_API,
+        action="read the account",
+        sensitive=True,
+    )
+
+
+def list_accounts(subscription: str) -> list[Target]:
+    """Return the subscription's accounts that can hold model deployments."""
+    rows = foundry_azure.listing(
+        f"/subscriptions/{subscription}/providers/Microsoft.CognitiveServices/accounts",
+        foundry_azure.COGNITIVE_SERVICES_API,
+        action="list the Foundry accounts",
+    )
+
+    accounts = []
+    for row in rows:
+        group = re.search(r"/resourceGroups/([^/]+)/", str(row.get("id")), re.I)
+        if group and row.get("kind") in ("AIServices", "OpenAI"):
+            name = str(row.get("name")).lower()
+            accounts.append(Target(subscription, group[1], name))
+    return sorted(accounts, key=lambda account: (account.name, account.resource_group))
+
+
+def list_subscriptions() -> list[tuple[str, str]]:
+    """Return the (ID, name) of each enabled subscription this sign-in can use."""
+    rows = foundry_azure.listing(
+        "/subscriptions",
+        foundry_azure.SUBSCRIPTIONS_API,
+        action="list the subscriptions",
+    )
+    enabled = [
+        (str(row["subscriptionId"]), str(row.get("displayName")))
+        for row in rows
+        if row.get("subscriptionId") and row.get("state", "Enabled") == "Enabled"
     ]
-    return foundry_azure.az(command, target.subscription, output)
+    return sorted(enabled, key=lambda subscription: subscription[1].casefold())
+
+
+def read_deployments(target: Target) -> list[dict[str, Any]]:
+    """Return Azure's description of each model deployment in the account."""
+    return foundry_azure.listing(
+        f"{account_path(target)}/deployments",
+        foundry_azure.COGNITIVE_SERVICES_API,
+        action="list the model deployments",
+    )
 
 
 def account_details(
@@ -215,7 +287,7 @@ def account_details(
 
     Fails if Azure describes any account other than the one asked for.
     """
-    result = account_az(["show"], target)
+    result = read_account(target)
 
     try:
         match = re.fullmatch(
@@ -246,8 +318,7 @@ def account_details(
         argparse.ArgumentTypeError,
     ):
         raise FoundryError(
-            "Azure CLI did not return the expected account identity and custom "
-            "subdomain."
+            "Azure did not return the expected account identity and custom subdomain."
         ) from None
 
     if require_key_auth and properties.get("disableLocalAuth") is True:

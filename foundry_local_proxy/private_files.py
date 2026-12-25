@@ -21,9 +21,6 @@ def atomic_write(path: Path, text: str, *, replace: bool = True) -> None:
     The parent must not be controlled by an untrusted writer. Temporary contents
     are protected by a newly created private directory, not by the parent's ACL.
     """
-    if os.name == "nt" and sys.version_info < (3, 13):
-        raise OSError("Private Windows directories require Python 3.13 or newer.")
-
     path = Path(os.path.abspath(path))
     # Without replace, an existing file or link makes the publication itself fail.
     checked = path if replace else path.parent

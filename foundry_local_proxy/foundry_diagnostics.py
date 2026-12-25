@@ -1,8 +1,8 @@
 """Explain why a Foundry preflight or deployment failed, and what to do next.
 
-Azure CLI reports a failure as text, often with the real cause nested inside a
-wrapper such as ``DeploymentFailed``. ``foundry_azure.error_entries`` reads the
-stable service codes out of it; the small handlers here turn a code into one
+Azure often nests the real cause of a failure inside a wrapper such as
+``DeploymentFailed``. ``foundry_azure.error_entries`` reads the stable service
+codes out of its response; the small handlers here turn a code into one
 reason and one recovery step. Only fixed wording is ever shown, never Azure's
 own output, which can carry resource names and request details.
 
@@ -17,13 +17,9 @@ verified offline, so no link is generated. The advice gives navigation steps.
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, override
+from typing import override
 
-if TYPE_CHECKING or __package__:
-    from .foundry_azure import AzureError, ErrorEntry, FoundryError
-else:
-    # Run directly from the package directory, without the package.
-    from foundry_azure import AzureError, ErrorEntry, FoundryError
+from .foundry_azure import AzureError, ErrorEntry, FoundryError
 
 
 class Reason(Enum):
@@ -115,7 +111,7 @@ ADVICE = {
         "satisfy those limits."
     ),
     Reason.MISSING_DATA: (
-        "Check that Azure CLI is signed in with access to the subscription, that "
+        "Check that the Azure sign-in has access to the subscription, that "
         "the region name is right, and run the command again."
     ),
 }

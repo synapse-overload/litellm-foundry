@@ -1,19 +1,22 @@
 import contextlib
-import importlib.util
 import io
 import json
 import os
 from pathlib import Path
-import subprocess
+import re
 import tempfile
+import types
 from typing import Any, override
 import unittest
 from unittest import mock
+
+import yaml
 
 from foundry_local_proxy import (
     foundry,
     foundry_account,
     foundry_capacity,
+    foundry_deploy,
     foundry_deployments,
     foundry_keys,
     foundry_quotas,
@@ -39,11 +42,46 @@ def account(name="my-foundry", subscription=SUB, group="rg", subdomain=None):
 
 
 def meter(value, label=None, *, limit=0, used=0):
-    """One row of ``az cognitiveservices usage list``."""
+    """One quota meter, as Azure lists them for a region."""
     name = {"value": value}
     if label:
         name["localizedValue"] = label
     return {"name": name, "limit": limit, "currentValue": used}
+
+
+def page(*values):
+    """One page of an Azure collection."""
+    return {"value": list(values)}
+
+
+# Replies to the requests that a deploy makes.
+FOUND = None
+MISSING = transport.AzureError("missing", status=404)
+ACCEPTED = {"properties": {"provisioningState": "Accepted"}}
+SUCCEEDED = {"properties": {"provisioningState": "Succeeded"}}
+
+
+def sent(azure):
+    """The method and the end of the path of each request, in order."""
+    return [
+        (call.args[0], call.args[1].rpartition("/")[2]) for call in azure.call_args_list
+    ]
+
+
+def submitted(azure):
+    """The template deployment that was submitted."""
+    (properties,) = (
+        call.kwargs["body"]["properties"]
+        for call in azure.call_args_list
+        if call.args[0] == "PUT" and "/deployments/" in call.args[1]
+    )
+    return properties
+
+
+def parameters(azure):
+    return {
+        name: item["value"] for name, item in submitted(azure)["parameters"].items()
+    }
 
 
 class MaxQuotaAzure:
@@ -90,45 +128,39 @@ class MaxQuotaAzure:
         self.meters.append(
             meter(usage_name, "Tokens per minute (thousands)", limit=150, used=72)
         )
-        self._regional[f"modelName={model['name']}"] = identity, available
+        self._regional[model["name"]] = identity, available
 
-    def __call__(self, command, subscription, output="json"):
-        assert subscription == SUB
+    def __call__(self, method, path, api_version, *, query=None, body=None, **_):
+        assert path.startswith(f"/subscriptions/{SUB}/")
 
-        match command[:3]:
-            case ["cognitiveservices", "model", "list"]:
-                return self.catalog
-            case ["cognitiveservices", "usage", "list"]:
-                return self.meters
-            case ["rest", "--method", "get"]:
-                # The last two arguments are modelName=... and modelVersion=...
-                return self._capacity_page(command[-2])
-            case ["group", "exists", *_]:
-                return False
-            case ["group", "create", *_]:
+        match method, path.rpartition("/")[2]:
+            case "GET", "models":
+                return page(*self.catalog)
+            case "GET", "usages":
+                return page(*self.meters)
+            case "GET", "modelCapacities":
+                return self._capacity_page(query["modelName"])
+            case "HEAD", "rg":
+                raise MISSING
+            case "PUT", "rg":
                 return None
-            case ["deployment", "group", "create"]:
-                self._record_capacities(command)
+            case "PUT", name if name.startswith("foundry-"):
+                capacities = body["properties"]["parameters"]["modelCapacities"]
+                self.submitted_capacities = capacities["value"]
+                return ACCEPTED
+            case "GET", name if name.startswith("foundry-"):
+                return SUCCEEDED
             case _:
-                raise AssertionError(f"Unexpected Azure command: {command}")
+                raise AssertionError(f"Unexpected request: {method} {path}")
 
-    def _capacity_page(self, model_name_argument):
-        identity, available = self._regional[model_name_argument]
+    def _capacity_page(self, model_name):
+        identity, available = self._regional[model_name]
         properties = {
             "model": identity,
             "skuName": "GlobalStandard",
             "availableCapacity": available,
         }
-        return {"value": [{"location": "FRANCECENTRAL", "properties": properties}]}
-
-    def _record_capacities(self, command):
-        data = json.loads(parameter_file(command).read_bytes())
-        self.submitted_capacities = data["parameters"]["modelCapacities"]["value"]
-
-
-def parameter_file(command):
-    """The ARM parameter file passed to a deployment as @path."""
-    return Path(next(value[1:] for value in command if value.startswith("@")))
+        return page({"location": "FRANCECENTRAL", "properties": properties})
 
 
 class FoundryTests(unittest.TestCase):
@@ -143,6 +175,9 @@ class FoundryTests(unittest.TestCase):
         )
         self.path = foundry_account.credentials_path()
         self.path.parent.mkdir()
+        self.register = self.enterContext(
+            mock.patch.object(foundry_deploy, "register_providers")
+        )
 
     def cli(self, *args):
         output = io.StringIO()
@@ -173,7 +208,12 @@ class FoundryTests(unittest.TestCase):
 
     def test_deploy_targets_subscription_and_passes_template_parameters(self):
         with (
-            mock.patch.object(transport, "az", side_effect=[False, None, None]) as az,
+            mock.patch.object(
+                transport,
+                "request",
+                side_effect=[MISSING, None, ACCEPTED, ACCEPTED, SUCCEEDED],
+            ) as az,
+            mock.patch.object(transport.time, "sleep") as sleep,
             contextlib.redirect_stdout(io.StringIO()),
         ):
             result = foundry.main(
@@ -191,42 +231,121 @@ class FoundryTests(unittest.TestCase):
             )
 
         self.assertEqual(result, 0)
-        self.assertEqual(az.call_count, 3)
-        self.assertTrue(all(call.args[1] == SUB for call in az.call_args_list))
-        self.assertEqual(az.call_args_list[1].args[0][:2], ["group", "create"])
+        self.assertTrue(
+            all(
+                call.args[1].startswith(f"/subscriptions/{SUB}/resourceGroups/")
+                for call in az.call_args_list
+            )
+        )
+        self.assertEqual([method for method, _ in sent(az)][:3], ["HEAD", "PUT", "PUT"])
+        self.assertEqual(
+            az.call_args_list[1].kwargs["body"], {"location": "francecentral"}
+        )
+        self.assertEqual(
+            parameters(az),
+            {
+                "foundryName": "my-foundry",
+                "allowedPublicIp": "8.8.8.8",
+                "location": "francecentral",
+                "modelCapacity": 12,
+            },
+        )
 
-        deployment = az.call_args.args[0]
-
-        self.assertIn("foundryName=my-foundry", deployment)
-        self.assertIn("allowedPublicIp=8.8.8.8", deployment)
-        self.assertIn("modelCapacity=12", deployment)
-        self.assertNotIn("set", deployment)
+        # It waits for Azure to finish instead of reporting success at once.
+        sleep.assert_called_once_with(transport.POLL_SECONDS)
 
     def test_account_only_is_default_and_uses_incremental_mode(self):
-        with mock.patch.object(transport, "az", side_effect=[True, [], None]) as az:
+        with mock.patch.object(
+            transport, "request", side_effect=[FOUND, MISSING, ACCEPTED, SUCCEEDED]
+        ) as az:
             status, output = self.cli("deploy", *ACCOUNT, "--public-ip", "8.8.8.8")
 
         self.assertEqual(status, 0, output)
+        self.assertEqual(sent(az)[:2], [("HEAD", "rg"), ("GET", "my-foundry")])
+        self.assertEqual(parameters(az)["modelCapacity"], 0)
+        self.assertEqual(submitted(az)["mode"], "Incremental")
+        self.assertIn("resources", submitted(az)["template"])
+
+    def test_the_compiled_template_matches_its_sources(self):
+        """Catch an edit to the Bicep file or the models without a new build.
+
+        CI also compiles the template; this needs no compiler.
+        """
+        template = json.loads(paths.TEMPLATE.read_bytes())
+        source = paths.TEMPLATE.with_name("main.bicep").read_text(encoding="utf-8")
+
+        declared = re.findall(r"^param (\w+) ", source, re.M)
+        self.assertEqual(list(template["parameters"]), declared)
+
+        models = json.loads(paths.MODELS.read_bytes())
+        self.assertEqual(template["variables"][foundry_deploy.MODELS_VARIABLE], models)
+
+    def test_an_edited_model_list_is_deployed_without_compiling(self):
+        edited = self.root / "foundry-models.json"
+        edited.write_text('[{"alias": "mine"}]', encoding="utf-8")
+
+        with mock.patch.object(paths, "MODELS", edited):
+            template = foundry_deploy.deployment_template()
+
         self.assertEqual(
-            [call.args[0][:2] for call in az.call_args_list],
-            [["group", "exists"], ["resource", "list"], ["deployment", "group"]],
+            template["variables"][foundry_deploy.MODELS_VARIABLE], [{"alias": "mine"}]
         )
 
-        parameters = az.call_args.args[0]
+    def test_a_broken_model_list_stops_before_anything_is_recorded(self):
+        broken = self.root / "foundry-models.json"
+        broken.write_text("[{", encoding="utf-8")
 
-        self.assertIn("modelCapacity=0", parameters)
-        self.assertEqual(parameters[parameters.index("--mode") + 1], "Incremental")
+        with (
+            mock.patch.object(paths, "MODELS", broken),
+            mock.patch.object(transport, "request") as azure,
+        ):
+            status, output = self.cli("deploy", *ACCOUNT, "--public-ip", "8.8.8.8")
 
-        # The template ships with the package, next to the models it loads.
-        template = Path(parameters[parameters.index("--template-file") + 1])
-        self.assertTrue(template.is_file())
-        self.assertTrue(template.with_name("foundry-models.json").is_file())
+        self.assertEqual(status, 1)
+        self.assertIn("is not valid JSON", output)
+        azure.assert_not_called()
+        self.assertFalse((self.root / ".local" / "foundry-firewall").exists())
+
+    def test_a_subscription_name_must_match_exactly_one(self):
+        named = {"displayName": "Dev", "subscriptionId": SUB}
+
+        with mock.patch.object(transport, "request", return_value=page(named)):
+            self.assertEqual(foundry_account.subscription_id("dev"), SUB)
+
+        for found in ([], [named, named], [{"displayName": "dev"}]):
+            with (
+                self.subTest(found=len(found)),
+                mock.patch.object(transport, "request", return_value=page(*found)),
+                self.assertRaises(foundry.FoundryError),
+            ):
+                foundry_account.subscription_id("dev")
+
+    def test_an_operation_that_fails_after_acceptance_is_explained(self):
+        failed = {
+            "properties": {
+                "provisioningState": "Failed",
+                "error": {
+                    "code": "DeploymentFailed",
+                    "message": "wrapper",
+                    "details": [{"code": "InsufficientQuota", "message": "SECRET"}],
+                },
+            }
+        }
+
+        with mock.patch.object(
+            transport, "request", side_effect=[MISSING, None, ACCEPTED, failed]
+        ):
+            status, output = self.cli("deploy", *ACCOUNT, "--public-ip", "8.8.8.8")
+
+        self.assertEqual(status, 1)
+        self.assertIn("InsufficientQuota (quota exhausted)", output)
+        self.assertNotIn("SECRET", output)
 
     def test_max_quota_preflights_all_models_and_passes_individual_capacities(self):
         azure = MaxQuotaAzure(json.loads(paths.MODELS.read_bytes()))
         flags = (*ACCOUNT, "--public-ip", "8.8.8.8", "--max-quota")
 
-        with mock.patch.object(transport, "az", side_effect=azure) as az:
+        with mock.patch.object(transport, "request", side_effect=azure) as az:
             status, output = self.cli("deploy", *flags)
 
             self.assertEqual(status, 0, output)
@@ -234,7 +353,6 @@ class FoundryTests(unittest.TestCase):
                 azure.submitted_capacities,
                 {"luna": 70, "astra": 50, "sol": 60, "terra": 78},
             )
-            self.assertFalse(parameter_file(az.call_args.args[0]).exists())
 
             # Remove one model from the catalog and exhaust another's quota.
             azure.catalog.pop()
@@ -248,10 +366,7 @@ class FoundryTests(unittest.TestCase):
             self.assertIn("terra", output)
 
             # Preflight failed, so nothing was written to Azure.
-            writes = (["group", "create"], ["deployment", "group"])
-            self.assertFalse(
-                any(call.args[0][:2] in writes for call in az.call_args_list)
-            )
+            self.assertNotIn("PUT", [method for method, _ in sent(az)])
 
     def test_max_quota_does_not_resize_existing_aliases(self):
         with (
@@ -262,8 +377,8 @@ class FoundryTests(unittest.TestCase):
             ),
             mock.patch.object(
                 transport,
-                "az",
-                side_effect=[True, [account()["id"]], [{"name": "ASTRA"}]],
+                "request",
+                side_effect=[FOUND, account(), page({"name": "ASTRA"})],
             ) as az,
         ):
             status, output = self.cli(
@@ -279,11 +394,7 @@ class FoundryTests(unittest.TestCase):
         self.assertIn("will not resize", output)
         self.assertEqual(az.call_count, 3)
 
-    # The only Azure command that needs PyYAML, so plain Python 3.13 skips it.
-    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML is not installed")
     def test_render_config_exports_yaml_from_explicit_account_without_keys(self):
-        import yaml
-
         deployments = [
             {
                 "name": "new-route",
@@ -300,7 +411,7 @@ class FoundryTests(unittest.TestCase):
 
         with (
             mock.patch.object(
-                transport, "az", side_effect=[details, deployments]
+                transport, "request", side_effect=[details, page(*deployments)]
             ) as az,
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
@@ -342,14 +453,14 @@ class FoundryTests(unittest.TestCase):
         extra = {**deployment, "name": "extra"}
 
         with mock.patch.object(
-            transport, "az", side_effect=[details, [deployment, extra]]
+            transport, "request", side_effect=[details, page(deployment, extra)]
         ) as az:
             status, output = self.cli("sync-deployments")
 
         self.assertEqual(status, 0, output)
         self.assertEqual(
-            [call.args[0][2:4] for call in az.call_args_list],
-            [["show", "--name"], ["deployment", "list"]],
+            sent(az),
+            [("GET", "my-foundry"), ("GET", "deployments")],
         )
         self.assertIn("123,000 TPM", output)
         self.assertIn("RPM not reported", output)
@@ -368,11 +479,11 @@ class FoundryTests(unittest.TestCase):
         for failure in (
             foundry.FoundryError("permission denied"),
             {"unexpected": "shape"},
-            [deployment, deployment],
+            page(deployment, deployment),
         ):
             with (
                 self.subTest(failure=failure),
-                mock.patch.object(transport, "az", side_effect=[details, failure]),
+                mock.patch.object(transport, "request", side_effect=[details, failure]),
             ):
                 self.assertEqual(self.cli("sync-deployments")[0], 1)
                 self.assertEqual(path.read_bytes(), snapshot)
@@ -380,7 +491,9 @@ class FoundryTests(unittest.TestCase):
         # Pausing one deployment and deleting another is reported as drift.
         deployment["properties"]["deploymentState"] = "Paused"
 
-        with mock.patch.object(transport, "az", side_effect=[details, [deployment]]):
+        with mock.patch.object(
+            transport, "request", side_effect=[details, page(deployment)]
+        ):
             status, output = self.cli("sync-deployments")
 
         self.assertEqual(status, 0, output)
@@ -391,7 +504,9 @@ class FoundryTests(unittest.TestCase):
         # Resuming brings the route back.
         deployment["properties"]["deploymentState"] = "Running"
 
-        with mock.patch.object(transport, "az", side_effect=[details, [deployment]]):
+        with mock.patch.object(
+            transport, "request", side_effect=[details, page(deployment)]
+        ):
             status, output = self.cli("sync-deployments")
 
         self.assertEqual(status, 0, output)
@@ -400,7 +515,7 @@ class FoundryTests(unittest.TestCase):
 
     def test_an_address_azure_cannot_see_does_not_run_azure(self):
         with (
-            mock.patch.object(transport, "az") as az,
+            mock.patch.object(transport, "request") as az,
             contextlib.redirect_stderr(io.StringIO()),
         ):
             for address in ("::1", "10.0.0.5", "192.168.1.4", "100.64.0.1"):
@@ -428,7 +543,7 @@ class FoundryTests(unittest.TestCase):
         alternate_keys = {"key1": "other-test-key-one", "key2": "other-test-key-two"}
 
         with mock.patch.object(
-            transport, "az", side_effect=[details, alternate_keys]
+            transport, "request", side_effect=[details, alternate_keys]
         ) as az:
             status, output = self.cli("target", *flags)
 
@@ -445,23 +560,26 @@ class FoundryTests(unittest.TestCase):
                 "api_key": alternate_keys["key1"],
             },
         )
-        self.assertEqual(
-            [call.args[1] for call in az.call_args_list], [OTHER_SUB, OTHER_SUB]
+        self.assertTrue(
+            all(
+                call.args[1].startswith(f"/subscriptions/{OTHER_SUB}/")
+                for call in az.call_args_list
+            )
         )
         self.assertEqual(
             self.cli("target"), (0, f"{OTHER_SUB}/other-rg/second-account\n")
         )
 
         with mock.patch.object(
-            transport, "az", side_effect=[details, alternate_keys]
+            transport, "request", side_effect=[details, alternate_keys]
         ) as az:
             status, output = self.cli("credentials", "--slot", "key2")
 
         self.assertEqual(status, 0, output)
         self.assertEqual(self.saved()["api_key"], alternate_keys["key2"])
         self.assertEqual(
-            [call.args[0][2:4] for call in az.call_args_list],
-            [["show", "--name"], ["keys", "list"]],
+            sent(az),
+            [("GET", "second-account"), ("POST", "listKeys")],
         )
         self.assertNotIn(alternate_keys["key2"], output)
 
@@ -471,7 +589,7 @@ class FoundryTests(unittest.TestCase):
 
         with (
             mock.patch.object(
-                transport, "az", side_effect=[account("other-account"), KEYS]
+                transport, "request", side_effect=[account("other-account"), KEYS]
             ),
             mock.patch.object(
                 foundry_keys, "atomic_write", side_effect=OSError("test-private-error")
@@ -487,7 +605,7 @@ class FoundryTests(unittest.TestCase):
     def test_deploy_refuses_implicit_saved_target_or_cross_scope(self):
         self.seed()
 
-        with mock.patch.object(transport, "az") as az:
+        with mock.patch.object(transport, "request") as az:
             for flags in (
                 [],
                 ["--allow-existing-account"],
@@ -506,7 +624,7 @@ class FoundryTests(unittest.TestCase):
         flags = (*ACCOUNT, "--public-ip", "8.8.8.8")
 
         with mock.patch.object(
-            transport, "az", side_effect=[True, [account()["id"].upper()]]
+            transport, "request", side_effect=[FOUND, account()]
         ) as az:
             status, output = self.cli("deploy", *flags)
 
@@ -514,20 +632,17 @@ class FoundryTests(unittest.TestCase):
             self.assertIn("--allow-existing-account", output)
             self.assertIn("replaces its IP allow-list", output)
             self.assertEqual(
-                [call.args[0][:2] for call in az.call_args_list],
-                [["group", "exists"], ["resource", "list"]],
+                sent(az),
+                [("HEAD", "rg"), ("GET", "my-foundry")],
             )
 
         with mock.patch.object(
-            transport, "az", side_effect=[True, [account()["id"]], None]
+            transport, "request", side_effect=[FOUND, account(), ACCEPTED, SUCCEEDED]
         ) as az:
             status, output = self.cli("deploy", *flags, "--allow-existing-account")
 
             self.assertEqual(status, 0, output)
-            self.assertEqual(
-                az.call_args.args[0][:3], ["deployment", "group", "create"]
-            )
-            self.assertIn("foundryName=my-foundry", az.call_args.args[0])
+            self.assertEqual(parameters(az)["foundryName"], "my-foundry")
 
     def test_key_slot_matching_accepts_equivalent_https_endpoint(self):
         target = foundry_account.Target(SUB, "rg", "my-foundry")
@@ -549,20 +664,24 @@ class FoundryTests(unittest.TestCase):
                 self.seed(slot=active)
                 updated = dict(KEYS, key1="test-replacement")
 
-                def fake_az(arguments, subscription, output, updated=updated):
-                    if arguments[2] == "show":
+                def fake_azure(
+                    method, path, api_version, *, body=None, updated=updated, **_
+                ):
+                    if method == "GET":
                         return account()
 
-                    if arguments[3] == "regenerate":
-                        self.assertEqual(arguments[-2:], ["--key-name", "Key1"])
-                        self.assertEqual(output, "none")
+                    if path.endswith("/regenerateKey"):
+                        self.assertEqual(body, {"keyName": "Key1"})
                         self.assertEqual(self.saved()["api_key"], KEYS["key2"])
 
-                        return None
+                        # Azure answers with both keys; they must not be used.
+                        return {"key1": "unconfirmed", "key2": "unconfirmed"}
 
                     return updated if az.call_count == 4 else KEYS
 
-                with mock.patch.object(transport, "az", side_effect=fake_az) as az:
+                with mock.patch.object(
+                    transport, "request", side_effect=fake_azure
+                ) as az:
                     status, output = self.cli("rotate-key", "--slot", "key1", "--yes")
 
                 self.assertEqual(status, 0, output)
@@ -581,7 +700,9 @@ class FoundryTests(unittest.TestCase):
 
         for flags in ([], ["--yes"]):
             with (
-                mock.patch.object(transport, "az", side_effect=[account(), KEYS]) as az,
+                mock.patch.object(
+                    transport, "request", side_effect=[account(), KEYS]
+                ) as az,
                 mock.patch.object(
                     foundry_keys, "atomic_write", side_effect=OSError("private error")
                 ) as save,
@@ -608,7 +729,7 @@ class FoundryTests(unittest.TestCase):
 
         with (
             mock.patch.object(
-                transport, "az", side_effect=[account(), KEYS, None, updated]
+                transport, "request", side_effect=[account(), KEYS, None, updated]
             ),
             mock.patch.object(foundry_keys, "atomic_write", side_effect=fail_final),
         ):
@@ -619,7 +740,7 @@ class FoundryTests(unittest.TestCase):
         self.assertNotIn("test-secret-write-error", output)
         self.assertEqual(self.saved()["api_key"], updated["key2"])
 
-        with mock.patch.object(transport, "az", side_effect=[account(), updated]):
+        with mock.patch.object(transport, "request", side_effect=[account(), updated]):
             status, output = self.cli("credentials", "--slot", "key1")
 
         self.assertEqual(status, 0, output)
@@ -630,14 +751,14 @@ class FoundryTests(unittest.TestCase):
 
         with mock.patch.object(
             transport,
-            "az",
+            "request",
             side_effect=[account(), KEYS, foundry.FoundryError("test-private-error")],
         ) as az:
             status, output = self.cli("rotate-key", "--slot", "key2", "--yes")
 
         self.assertEqual(status, 1)
         self.assertEqual(az.call_count, 3)
-        self.assertEqual(az.call_args.args[0][-2:], ["--key-name", "Key2"])
+        self.assertEqual(az.call_args.kwargs["body"], {"keyName": "Key2"})
         self.assertIn("Azure may have changed it", output)
         self.assertNotIn("test-private-error", output)
         self.assertEqual(self.saved()["api_key"], KEYS["key1"])
@@ -645,7 +766,10 @@ class FoundryTests(unittest.TestCase):
     def test_concurrent_credential_command_cannot_enter_rotation(self):
         self.seed()
 
-        with foundry_keys.credential_update(), mock.patch.object(transport, "az") as az:
+        with (
+            foundry_keys.credential_update(),
+            mock.patch.object(transport, "request") as az,
+        ):
             status, output = self.cli("rotate-key", "--slot", "key1", "--yes")
 
         self.assertEqual(status, 1)
@@ -661,7 +785,7 @@ class FoundryTests(unittest.TestCase):
         )
 
         with mock.patch.object(
-            transport, "az", side_effect=[account("other-account"), KEYS]
+            transport, "request", side_effect=[account("other-account"), KEYS]
         ) as az:
             flags = [*ACCOUNT[:-1], "other-account"]
             status, output = self.cli("rotate-key", *flags, "--slot", "key1", "--yes")
@@ -671,57 +795,12 @@ class FoundryTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assertEqual(az.call_count, 2)
 
-        with mock.patch.object(transport, "az", side_effect=[account(), KEYS]):
+        with mock.patch.object(transport, "request", side_effect=[account(), KEYS]):
             status, output = self.cli("credentials", *ACCOUNT)
 
         self.assertEqual(status, 0, output)
         self.assertEqual(self.saved()["api_key"], KEYS["key2"])
         self.assertTrue(legacy.exists())
-
-    def test_azure_errors_never_echo_key_or_stderr(self):
-        result = subprocess.CompletedProcess([], 1, "secret-key", "secret-key")
-
-        with (
-            mock.patch.object(transport.shutil, "which", return_value="az"),
-            mock.patch.object(transport.subprocess, "run", return_value=result),
-        ):
-            for action in (["show"], ["keys", "list"], ["keys", "regenerate"]):
-                with (
-                    self.subTest(action=action),
-                    self.assertRaises(foundry.FoundryError) as error,
-                ):
-                    transport.az(["cognitiveservices", "account", *action], SUB)
-
-                self.assertNotIn("secret-key", str(error.exception))
-
-    def test_deploy_and_quota_errors_show_operation_and_stderr(self):
-        failure = subprocess.CompletedProcess([], 1, "", "quota unavailable")
-
-        with (
-            mock.patch.object(transport.shutil, "which", return_value="az"),
-            mock.patch.object(transport.subprocess, "run", return_value=failure),
-        ):
-            for command in (
-                ["group", "create", "--name", "rg"],
-                ["cognitiveservices", "usage", "list", "--location", "east"],
-            ):
-                with (
-                    self.subTest(command=command),
-                    self.assertRaises(foundry.FoundryError) as error,
-                ):
-                    transport.az(command, "sub")
-
-                self.assertIn("quota unavailable", str(error.exception))
-                self.assertIn(
-                    " ".join(
-                        command[
-                            : command.index("--name")
-                            if "--name" in command
-                            else command.index("--location")
-                        ]
-                    ),
-                    str(error.exception),
-                )
 
     def test_quota_filters_units_json_and_partial_failure(self):
         meters = [
@@ -740,18 +819,18 @@ class FoundryTests(unittest.TestCase):
             meter("OpenAI.GlobalStandard.model-a", "Tokens per minute"),
         ]
 
-        def fake_az(arguments, subscription, output="json"):
-            self.assertEqual(subscription, "sub")
+        def fake_azure(method, path, api_version, **_):
+            self.assertIn(f"/subscriptions/{SUB}/", path)
 
-            if arguments[-1] == "west":
+            if "/locations/west/" in path:
                 raise foundry.FoundryError("failure")
 
-            return meters
+            return page(*meters)
 
         stdout, stderr = io.StringIO(), io.StringIO()
 
         with (
-            mock.patch.object(transport, "az", side_effect=fake_az),
+            mock.patch.object(transport, "request", side_effect=fake_azure),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
@@ -759,7 +838,7 @@ class FoundryTests(unittest.TestCase):
                 [
                     "quotas",
                     "--subscription",
-                    "sub",
+                    SUB,
                     "--region",
                     "west",
                     "--region",
@@ -811,74 +890,20 @@ class FoundryTests(unittest.TestCase):
 
         with (
             mock.patch.object(
-                transport, "az", side_effect=[provider, locations, usage]
+                transport,
+                "request",
+                side_effect=[provider, page(*locations), page(*usage)],
             ),
             contextlib.redirect_stdout(stdout),
         ):
             status = foundry.main(
-                ["quotas", "--subscription", "sub", "--include-zero", "--json"]
+                ["quotas", "--subscription", SUB, "--include-zero", "--json"]
             )
 
         self.assertEqual(status, 0)
         self.assertEqual(
             [row["Model"] for row in json.loads(stdout.getvalue())], ["(shared)"]
         )
-
-    def test_azure_json_call_uses_explicit_subscription_and_never_logs_output(self):
-        response = subprocess.CompletedProcess([], 0, '"key-value"', "")
-
-        with (
-            mock.patch.object(transport.shutil, "which", return_value="az"),
-            mock.patch.object(
-                transport.subprocess, "run", return_value=response
-            ) as run,
-        ):
-            self.assertEqual(
-                transport.az(["keys", "list"], "subscription"), "key-value"
-            )
-
-        command = run.call_args.args[0]
-
-        self.assertEqual(command[1:3], ["keys", "list"])
-        self.assertEqual(command[command.index("--subscription") + 1], "subscription")
-        self.assertEqual(run.call_args.kwargs["stdout"], subprocess.PIPE)
-        self.assertEqual(run.call_args.kwargs["stderr"], subprocess.PIPE)
-
-    def test_windows_az_cmd_is_quoted_and_rejects_expansion(self):
-        response = subprocess.CompletedProcess([], 0, "[]", "")
-
-        with (
-            mock.patch.object(transport.os, "name", "nt"),
-            mock.patch.object(
-                transport.shutil, "which", return_value=r"C:\Azure CLI\az.cmd"
-            ),
-            mock.patch.object(
-                transport.subprocess, "run", return_value=response
-            ) as run,
-        ):
-            self.assertEqual(transport.az(["account", "list-locations"], "sub"), [])
-            self.assertIn('"C:\\Azure CLI\\az.cmd"', run.call_args.args[0])
-
-            with self.assertRaises(foundry.FoundryError):
-                transport.az(["account", "list-locations"], "%INJECTION%")
-
-            self.assertEqual(run.call_count, 1)
-
-    @unittest.skipUnless(os.name == "nt", "Windows cmd.exe test")
-    def test_windows_az_cmd_executes_with_spaced_arguments(self):
-        with tempfile.TemporaryDirectory(dir=self.root) as directory:
-            script = Path(directory) / "foundry test dummy.cmd"
-            script.write_text(
-                '@echo off\r\necho ["%~1","%~2","%~3"]\r\n', encoding="utf-8"
-            )
-
-            with mock.patch.object(transport.shutil, "which", return_value=str(script)):
-                self.assertEqual(
-                    transport.az(
-                        ["first & argument", "second argument", "third"], "sub"
-                    ),
-                    ["first & argument", "second argument", "third"],
-                )
 
     def test_private_writer_real_replace_and_exclusive_create(self):
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
@@ -953,117 +978,84 @@ class FoundryTests(unittest.TestCase):
                 )
 
 
-def azure_failure(stderr):
-    """The exception az raises when Azure CLI exits with an error and ``stderr``."""
-    failure = subprocess.CompletedProcess([], 1, "", stderr)
-
-    with (
-        mock.patch.object(transport.shutil, "which", return_value="az"),
-        mock.patch.object(transport.subprocess, "run", return_value=failure),
-    ):
-        try:
-            transport.az(["deployment", "group", "create", "--name", "x"], SUB, "none")
-        except transport.AzureError as error:
-            return error
-
-    raise AssertionError("az did not fail")
+def azure_failure(document):
+    """The exception that a refused deployment request raises."""
+    entries = transport.error_entries(document)
+    return transport.failure("deploy the template", entries, 400)
 
 
-def codes(stderr):
-    return [entry.code for entry in transport.error_entries(stderr)]
+def codes(document):
+    return [entry.code for entry in transport.error_entries(document)]
 
 
-NESTED_JSON = (
-    'ERROR: Deployment failed. Correlation ID: req-secret-123. {"status": "Failed", '
-    '"error": {"code": "ResourceDeploymentFailure", "message": "wrapper", '
-    '"details": [{"code": "InsufficientQuota", "message": "needs 50 units for '
-    'deployment of key=SECRET-KEY"}]}}'
-)
-NESTED_TEXT = (
-    "ERROR: (DeploymentFailed) At least one resource deployment operation failed.\n"
-    "Code: DeploymentFailed\n"
-    "Message: At least one resource deployment operation failed.\n"
-    "Exception Details:\t(InsufficientQuota) This operation requires 50 capacity "
-    "for SECRET-KEY.\n"
-    "\tCode: InsufficientQuota\n"
-    "\tMessage: This operation requires 50 capacity for SECRET-KEY.\n"
-)
+NESTED = {
+    "status": "Failed",
+    "error": {
+        "code": "ResourceDeploymentFailure",
+        "message": "wrapper",
+        "details": [
+            {
+                "code": "InsufficientQuota",
+                "message": "needs 50 units for deployment of key=SECRET-KEY",
+            }
+        ],
+    },
+}
 
 
 class ErrorEntryTests(unittest.TestCase):
-    def test_nested_json_yields_wrapper_then_cause(self):
+    def test_nested_error_yields_wrapper_then_cause(self):
         self.assertEqual(
-            codes(NESTED_JSON), ["ResourceDeploymentFailure", "InsufficientQuota"]
+            codes(NESTED), ["ResourceDeploymentFailure", "InsufficientQuota"]
         )
 
-    def test_az_text_form_yields_wrapper_then_cause_once_each(self):
-        self.assertEqual(codes(NESTED_TEXT), ["DeploymentFailed", "InsufficientQuota"])
+    def test_message_text_is_never_parsed_for_codes(self):
+        message = "quota\nCode: InsufficientQuota\n(QuotaExceeded) x"
 
-        entries = transport.error_entries(NESTED_TEXT)
-
-        self.assertIn("50 capacity", entries[1].message)
-
-    def test_a_bare_parenthesized_code_has_an_empty_message(self):
-        entries = transport.error_entries("ERROR: (InsufficientQuota)\n")
-
-        self.assertEqual(entries, (transport.ErrorEntry("InsufficientQuota", ""),))
-
-    def test_text_that_mentions_a_code_is_not_a_code(self):
-        for stderr in (
-            "The request hit (InsufficientQuota) in the middle of a sentence.",
-            "See Code: InsufficientQuota in the documentation for details",
-            "quota exceeded for this subscription",
-            "",
-        ):
-            with self.subTest(stderr=stderr):
-                self.assertEqual(codes(stderr), [])
-
-    def test_json_codes_win_over_text_lines(self):
-        stderr = '(InsufficientQuota) not trusted\n{"error": {"code": "BadRequest"}}'
-
-        self.assertEqual(codes(stderr), ["BadRequest"])
-
-    def test_json_message_text_is_never_parsed_for_codes(self):
-        stderr = json.dumps(
-            {
-                "error": {
-                    "code": "BadRequest",
-                    "message": "quota\nCode: InsufficientQuota\n(QuotaExceeded) x",
-                }
-            }
+        self.assertEqual(
+            codes({"error": {"code": "BadRequest", "message": message}}), ["BadRequest"]
         )
 
-        self.assertEqual(codes(stderr), ["BadRequest"])
+    def test_repeated_codes_keep_the_first_message(self):
+        document = {
+            "code": "Conflict",
+            "details": [{"code": "Conflict", "message": "why"}, {"code": "Conflict"}],
+        }
 
-    def test_nesting_depth_and_size_are_bounded(self):
+        self.assertEqual(
+            transport.error_entries(document),
+            (transport.ErrorEntry("Conflict", "why"),),
+        )
+
+    def test_nesting_depth_and_count_are_bounded(self):
         node: dict[str, Any] = {"code": "Innermost"}
         for level in range(200):
             node = {"code": f"Level{level}", "details": [node]}
 
-        found = codes(json.dumps({"error": node}))
+        found = codes({"error": node})
 
         self.assertLessEqual(len(found), transport.MAX_ERROR_DEPTH)
         self.assertNotIn("Innermost", found)
-        self.assertEqual(
-            codes('{"code": "Late"} ' + "x" * 70000 + '{"code": "Z"}'), ["Late"]
+
+        many = {"details": [{"code": f"Code{index}"} for index in range(100)]}
+        self.assertEqual(len(codes(many)), transport.MAX_ERROR_ENTRIES)
+
+    def test_malformed_errors_give_no_codes(self):
+        documents: tuple[Any, ...] = (
+            None,
+            "text",
+            [],
+            {"code": 7},
+            {"error": {"code": "bad code"}},
         )
-
-    def test_malformed_output_gives_no_codes(self):
-        for stderr in ('{"code": ', '{"code": 7}', "{{{", '{"code": "bad code"}'):
-            with self.subTest(stderr=stderr):
-                self.assertEqual(codes(stderr), [])
-
-    def test_the_original_message_and_exception_type_are_kept(self):
-        error = azure_failure(NESTED_JSON)
-
-        self.assertIsInstance(error, transport.FoundryError)
-        self.assertIn("az deployment group create failed", str(error))
-        self.assertIn("InsufficientQuota", str(error))
+        for document in documents:
+            with self.subTest(document=document):
+                self.assertEqual(codes(document), [])
 
 
 class DiagnosticsTests(unittest.TestCase):
-    def deploy(self, stderr, *extra):
-        """Run a deploy whose ARM submission fails with ``stderr``.
+    def deploy(self, document, *extra):
+        """Run a deploy whose ARM submission is refused with ``document``.
 
         Each run gets its own root, because a failed deployment leaves a
         journal that the next run on the same root would first try to settle.
@@ -1076,14 +1068,15 @@ class DiagnosticsTests(unittest.TestCase):
         )
         foundry_account.credentials_path().parent.mkdir()
 
-        failure = azure_failure(stderr)
+        failure = azure_failure(document)
         calls = []
+        self.enterContext(mock.patch.object(foundry_deploy, "register_providers"))
 
-        def azure(command, subscription, output="json"):
-            calls.append(command[:2])
-            if command[:2] == ["group", "exists"]:
-                return False
-            if command[:2] == ["group", "create"]:
+        def azure(method, path, api_version, **_):
+            calls.append((method, path))
+            if method == "HEAD":
+                raise MISSING
+            if path.endswith("/rg"):
                 return None
             raise failure
 
@@ -1091,13 +1084,13 @@ class DiagnosticsTests(unittest.TestCase):
         flags = ["deploy", *ACCOUNT, "--public-ip", "8.8.8.8", *extra]
 
         with (
-            mock.patch.object(transport, "az", side_effect=azure),
+            mock.patch.object(transport, "request", side_effect=azure),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(output),
         ):
             status = foundry.main(flags)
 
-        self.assertEqual(calls[-1], ["deployment", "group"])
+        self.assertIn("/deployments/foundry-", calls[-1][1])
         return status, output.getvalue()
 
     def assert_redacted(self, output):
@@ -1107,23 +1100,21 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("{", output)
 
     def test_nested_quota_failure_gets_quota_advice_without_raw_output(self):
-        for stderr in (NESTED_JSON, NESTED_TEXT):
-            with self.subTest(stderr=stderr[:20]):
-                status, output = self.deploy(stderr, "--location", "westeurope")
+        status, output = self.deploy(NESTED, "--location", "westeurope")
 
-                self.assertEqual(status, 1)
-                self.assertIn("Deployment failed", output)
-                self.assertIn("InsufficientQuota (quota exhausted)", output)
-                self.assertIn("Management center > Quota for westeurope", output)
-                self.assertIn("rerun the same deploy command", output)
-                self.assert_redacted(output)
+        self.assertEqual(status, 1)
+        self.assertIn("Deployment failed", output)
+        self.assertIn("InsufficientQuota (quota exhausted)", output)
+        self.assertIn("Management center > Quota for westeurope", output)
+        self.assertIn("rerun the same deploy command", output)
+        self.assert_redacted(output)
 
     def test_unavailable_model_or_sku_suggests_another_region_or_model(self):
         for code in ("SkuNotAvailable", "DeploymentModelNotSupported"):
             with self.subTest(code=code):
-                stderr = json.dumps({"error": {"code": code, "message": "secret"}})
+                document = {"error": {"code": code, "message": "secret"}}
 
-                status, output = self.deploy(stderr)
+                status, output = self.deploy(document)
 
                 self.assertEqual(status, 1)
                 self.assertIn(f"{code} (model or capacity not available here)", output)
@@ -1131,21 +1122,19 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertNotIn("secret", output)
 
     def test_capacity_constraint_failure_suggests_valid_sizing(self):
-        stderr = json.dumps(
-            {
-                "error": {
-                    "code": "InvalidTemplateDeployment",
-                    "details": [
-                        {
-                            "code": "InvalidResourceProperties",
-                            "message": "The specified Capacity '7' is not valid",
-                        }
-                    ],
-                }
+        document = {
+            "error": {
+                "code": "InvalidTemplateDeployment",
+                "details": [
+                    {
+                        "code": "InvalidResourceProperties",
+                        "message": "The specified Capacity '7' is not valid",
+                    }
+                ],
             }
-        )
+        }
 
-        status, output = self.deploy(stderr, "--capacity", "7")
+        status, output = self.deploy(document, "--capacity", "7")
 
         self.assertEqual(status, 1)
         self.assertIn("InvalidResourceProperties (capacity not allowed)", output)
@@ -1153,20 +1142,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("'7'", output)
 
     def test_every_distinct_cause_is_reported_once(self):
-        stderr = json.dumps(
-            {
-                "error": {
-                    "code": "DeploymentFailed",
-                    "details": [
-                        {"code": "InsufficientQuota"},
-                        {"code": "QuotaExceeded"},
-                        {"code": "SkuNotAvailable"},
-                    ],
-                }
+        document = {
+            "error": {
+                "code": "DeploymentFailed",
+                "details": [
+                    {"code": "InsufficientQuota"},
+                    {"code": "QuotaExceeded"},
+                    {"code": "SkuNotAvailable"},
+                ],
             }
-        )
+        }
 
-        status, output = self.deploy(stderr)
+        status, output = self.deploy(document)
 
         self.assertEqual(status, 1)
         self.assertIn("InsufficientQuota (quota exhausted)", output)
@@ -1177,49 +1164,97 @@ class DiagnosticsTests(unittest.TestCase):
 
     def test_misleading_text_without_a_matching_code_stays_unknown(self):
         cases = (
-            '{"error": {"code": "BadRequest", "message": "InsufficientQuota quota '
-            'exceeded, capacity must be a multiple of 10"}}',
-            '{"error": {"code": "InvalidResourceProperties", "message": "The '
-            'quota tag is not valid"}}',
-            "ERROR: The quota for this deployment is exceeded (InsufficientQuota).",
-            "ERROR: model not available in this region, capacity unavailable",
+            {
+                "code": "BadRequest",
+                "message": "InsufficientQuota quota exceeded, capacity must be a "
+                "multiple of 10",
+            },
+            {
+                "code": "InvalidResourceProperties",
+                "message": "The quota tag is not valid",
+            },
         )
 
-        for stderr in cases:
-            with self.subTest(stderr=stderr[:40]):
-                status, output = self.deploy(stderr)
+        for error in cases:
+            with self.subTest(code=error["code"]):
+                status, output = self.deploy({"error": error})
 
                 self.assertEqual(status, 1)
-                self.assertIn("Azure CLI operation az deployment group create", output)
+                self.assertIn("Azure could not deploy the template", output)
+                self.assertIn(error["message"], output)
                 self.assertNotIn("Deployment failed: Azure reported", output)
                 self.assertNotIn("Management center", output)
 
-    def test_unknown_failures_keep_the_existing_message(self):
+    def test_a_refusal_without_an_error_code_reports_the_status(self):
         status, output = self.deploy("something odd happened")
 
         self.assertEqual(status, 1)
         self.assertEqual(
-            output.strip(),
-            "Error: Azure CLI operation az deployment group create failed: "
-            "something odd happened",
+            output.strip(), "Error: Azure could not deploy the template: HTTP 400"
         )
 
     def test_a_code_wins_over_conflicting_text(self):
-        stderr = json.dumps(
-            {
-                "error": {
-                    "code": "InsufficientQuota",
-                    "message": "capacity must be a multiple of 10; model not "
-                    "available in this region",
-                }
+        document = {
+            "error": {
+                "code": "InsufficientQuota",
+                "message": "capacity must be a multiple of 10; model not "
+                "available in this region",
             }
-        )
+        }
 
-        _status, output = self.deploy(stderr)
+        _status, output = self.deploy(document)
 
         self.assertIn("InsufficientQuota (quota exhausted)", output)
         self.assertNotIn("capacity not allowed", output)
         self.assertNotIn("another region with --location", output)
+
+
+class ProviderRegistrationTests(unittest.TestCase):
+    REGISTERED = types.MappingProxyType({"registrationState": "Registered"})
+    MISSING = types.MappingProxyType({"registrationState": "NotRegistered"})
+
+    def register(self, *replies):
+        with (
+            mock.patch.object(transport, "request", side_effect=replies) as azure,
+            mock.patch.object(foundry_deploy.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            foundry_deploy.register_providers(SUB)
+        return sent(azure)
+
+    def test_only_a_missing_provider_is_registered(self):
+        done, missing = dict(self.REGISTERED), dict(self.MISSING)
+        network = "Microsoft.Network"
+
+        self.assertEqual(
+            self.register(done, missing, None, missing, done),
+            [
+                ("GET", "Microsoft.CognitiveServices"),
+                ("GET", network),
+                ("POST", "register"),
+                ("GET", network),
+                ("GET", network),
+            ],
+        )
+
+    def test_a_limited_account_may_still_try_to_deploy(self):
+        refused = transport.AzureError("no", status=403)
+
+        self.assertEqual(
+            [method for method, _ in self.register(refused, refused)], ["GET", "GET"]
+        )
+
+    def test_a_registration_that_fails_or_never_ends_is_an_error(self):
+        missing = dict(self.MISSING)
+
+        with self.assertRaises(foundry.FoundryError):
+            self.register(missing, transport.AzureError("no", status=403))
+
+        with (
+            mock.patch.object(foundry_deploy, "REGISTRATION_POLLS", 2),
+            self.assertRaisesRegex(foundry.FoundryError, "still registering"),
+        ):
+            self.register(missing, None, missing, missing)
 
 
 class PreflightDiagnosticsTests(unittest.TestCase):
@@ -1230,10 +1265,11 @@ class PreflightDiagnosticsTests(unittest.TestCase):
         self.azure = MaxQuotaAzure(json.loads(paths.MODELS.read_bytes()))
 
     def failure(self, azure=None):
-        with self.assertRaises(foundry_capacity.FoundryError) as error:
-            foundry_capacity.maximum_capacities(
-                azure or self.azure, SUB, "francecentral"
-            )
+        with (
+            mock.patch.object(transport, "request", side_effect=azure or self.azure),
+            self.assertRaises(foundry.FoundryError) as error,
+        ):
+            foundry_capacity.maximum_capacities(SUB, "francecentral")
         return str(error.exception)
 
     def test_exhausted_quota_names_the_models_and_suggests_a_quota_change(self):
@@ -1282,13 +1318,13 @@ class PreflightDiagnosticsTests(unittest.TestCase):
         message = self.failure()
 
         self.assertIn("is missing, ambiguous, or blocked", message)
-        self.assertIn("signed in with access to the subscription", message)
+        self.assertIn("has access to the subscription", message)
 
     def test_azure_failure_with_a_known_code_hides_raw_output(self):
-        def azure(command, subscription, output="json"):
-            if command[:3] == ["rest", "--method", "get"]:
-                raise azure_failure(NESTED_JSON)
-            return self.azure(command, subscription, output)
+        def azure(method, path, api_version, **options):
+            if path.endswith("/modelCapacities"):
+                raise azure_failure(NESTED)
+            return self.azure(method, path, api_version, **options)
 
         message = self.failure(azure)
 
@@ -1298,14 +1334,14 @@ class PreflightDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("req-secret-123", message)
 
     def test_azure_failure_without_a_known_code_keeps_the_existing_text(self):
-        def azure(command, subscription, output="json"):
-            if command[:3] == ["rest", "--method", "get"]:
-                raise azure_failure("plain failure")
-            return self.azure(command, subscription, output)
+        def azure(method, path, api_version, **options):
+            if path.endswith("/modelCapacities"):
+                raise azure_failure({"code": "Odd", "message": "plain failure"})
+            return self.azure(method, path, api_version, **options)
 
         message = self.failure(azure)
 
-        self.assertIn("az deployment group create failed: plain failure", message)
+        self.assertIn("(Odd) plain failure", message)
         self.assertNotIn("What to do", message)
 
 

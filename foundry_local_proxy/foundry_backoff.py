@@ -256,7 +256,7 @@ def load_o200k() -> TokenCounter | None:
     def count(text: str) -> int:
         try:
             return len(encoding.encode_ordinary(text))
-        except (Exception, KeyboardInterrupt, SystemExit):
+        except Exception, KeyboardInterrupt, SystemExit:
             raise
         except BaseException as error:
             raise TokenizerCrashed(type(error).__name__) from error
@@ -1014,7 +1014,7 @@ class FoundryBackoff(CustomLogger):
         self,
         request_data: dict[str, object],
         original_exception: Exception,
-        user_api_key_dict: "UserAPIKeyAuth",
+        user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,
     ) -> None:
         """Give the client retry hints when this request can no longer wait."""
@@ -1478,10 +1478,10 @@ def with_backoff(route: Route) -> Route:
 
     async def route_request(
         data: dict[str, object],
-        llm_router: "LitellmRouter | None",
+        llm_router: LitellmRouter | None,
         user_model: str | None,
-        route_type: "RouteType",
-        user_api_key_dict: "UserAPIKeyAuth | None" = None,
+        route_type: RouteType,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
     ) -> Awaitable[object]:
         async def dispatch() -> object:
             call = await route(

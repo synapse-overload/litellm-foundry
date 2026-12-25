@@ -294,7 +294,7 @@ def _add_schema(value: object, measure: BodyMeasure) -> None:
         _spend_structure(value, measure)  # Before encoding what may be huge.
     try:
         encoded = json.dumps(value, separators=(",", ":"))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return
     measure.schemas.append(encoded)
     measure.schema_bytes += len(encoded.encode("utf-8"))

@@ -19,48 +19,26 @@ import sys
 import sysconfig
 from tempfile import TemporaryDirectory
 import time
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import yaml
 
-if TYPE_CHECKING or __package__:
-    from . import paths, telemetry_replay, telemetry_report
-    from .foundry_deployments import effective_config
-    from .foundry_models import pinned_model
-    from .foundry_proxy_server import STATUS_PATH
-    from .private_files import _reject_links, atomic_write
-    from .proxy_codex import configure_codex
-    from .upstream_credentials import (
-        BASE_VAR,
-        KEY_VAR,
-        LEGACY_FILES,
-        SAVED_FILE,
-        read_credentials,
-        responses_endpoint,
-        saved_credentials,
-        valid_key,
-    )
-else:
-    # Run directly from the package directory, without the package.
-    from foundry_deployments import effective_config
-    from foundry_models import pinned_model
-    from foundry_proxy_server import STATUS_PATH
-    import paths
-    from private_files import _reject_links, atomic_write
-    from proxy_codex import configure_codex
-    import telemetry_replay
-    import telemetry_report
-    from upstream_credentials import (
-        BASE_VAR,
-        KEY_VAR,
-        LEGACY_FILES,
-        SAVED_FILE,
-        read_credentials,
-        responses_endpoint,
-        saved_credentials,
-        valid_key,
-    )
-
+from . import paths, settings, telemetry_replay, telemetry_report
+from .foundry_deployments import effective_config
+from .foundry_models import pinned_model
+from .foundry_proxy_server import STATUS_PATH
+from .private_files import _reject_links, atomic_write
+from .proxy_codex import configure_codex
+from .upstream_credentials import (
+    BASE_VAR,
+    KEY_VAR,
+    LEGACY_FILES,
+    SAVED_FILE,
+    read_credentials,
+    responses_endpoint,
+    saved_credentials,
+    valid_key,
+)
 
 HOST = "127.0.0.1"
 PROVIDER = "litellm"
@@ -684,7 +662,7 @@ def wait_for_proxy(
         try:
             check_models(port, token, expected, timeout=1)
             return
-        except (OSError, HTTPException):
+        except OSError, HTTPException:
             time.sleep(0.2)
 
     raise ValueError(
@@ -768,7 +746,12 @@ def _parser() -> argparse.ArgumentParser:
         )
     for command in (setup, serve, probe, report):
         command.add_argument(
-            "--port", type=int, default=4000, help="loopback port (default: 4000)"
+            "--port",
+            type=int,
+            help=(
+                "loopback port (default: the one saved by 'foundry setup', or "
+                f"{settings.DEFAULT_PORT})"
+            ),
         )
     for command in commands.choices.values():
         paths.add_state_argument(command)
@@ -791,7 +774,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         paths.apply_arguments(args)
-    except ValueError as error:
+        if getattr(args, "port", 0) is None:
+            args.port = settings.saved_port()
+    except (OSError, ValueError) as error:
         parser.error(str(error))
 
     lowest_port = 0 if args.command == "launch" else 1

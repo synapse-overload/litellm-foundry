@@ -3,19 +3,11 @@
 import argparse
 from collections.abc import Callable
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING or __package__:
-    from . import foundry_account, foundry_deployments, paths
-    from .foundry_azure import FoundryError
-    from .private_files import exclusive_lock
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_account
-    from foundry_azure import FoundryError
-    import foundry_deployments
-    import paths
-    from private_files import exclusive_lock
+from . import foundry_account, foundry_deployments, paths
+from .foundry_azure import FoundryError
+from .private_files import exclusive_lock
 
 
 def sync_deployments(
@@ -37,7 +29,7 @@ def sync_deployments(
             # A successful sync replaces an older or malformed snapshot.
             previous = None
 
-        response = foundry_account.account_az(["deployment", "list"], target)
+        response = foundry_account.read_deployments(target)
         try:
             deployments = foundry_deployments.normalize_deployments(response)
         except ValueError as error:

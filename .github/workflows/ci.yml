@@ -66,33 +66,28 @@ jobs:
           path: htmlcov/
           retention-days: 14
 
-  python313:
-    # The README promises that the Azure commands run on plain Python 3.13 with
-    # no packages installed. Parsing the syntax cannot catch a newer standard
-    # library call or a third-party import, so run their tests there.
-    name: Azure commands on Python 3.13
+  template:
+    # The package ships the compiled template, so that deploying needs no Bicep
+    # compiler. Check that it was rebuilt after the last change to its source.
+    name: Compiled Bicep template
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.14.0"
-          checksum: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
-          enable-cache: false
-      - run: uv python install 3.13
-      - name: Run the Azure command tests without the project's packages
+      - name: Compile the template and compare it
         env:
-          PYTHONPATH: tests
-        run: >-
-          uv run --no-project --isolated --managed-python --python 3.13
-          python -m unittest test_foundry test_foundry_firewall test_python_compatibility
-      - name: Start the command line
-        run: >-
-          uv run --no-project --isolated --managed-python --python 3.13
-          python -m foundry_local_proxy.foundry --help
+          VERSION: v0.50.24
+          SHA256: 34ed5bae619f0f3ed2a131ea8b297a4a7236ca848ff31118a36732b52885a01f
+        run: |
+          bicep="$RUNNER_TEMP/bicep"
+          curl --fail --silent --show-error --location --output "$bicep" \
+            "https://github.com/Azure/bicep/releases/download/$VERSION/bicep-linux-x64"
+          echo "$SHA256  $bicep" | sha256sum --check
+          chmod +x "$bicep"
+          cd foundry_local_proxy/data
+          "$bicep" build main.bicep --stdout | diff main.json -
 
   wheel:
     # In a checkout every file is present, which hides one that the wheel lacks.
@@ -125,7 +120,7 @@ jobs:
           installed/bin/python - <<'PYTHON'
           from foundry_local_proxy import paths
 
-          for path in (paths.BICEP, paths.MODELS, paths.POLICY):
+          for path in (paths.TEMPLATE, paths.MODELS, paths.POLICY):
               assert path.is_file(), f"missing from the wheel: {path.name}"
           assert paths.IMPORT_ROOT.name == "site-packages", paths.IMPORT_ROOT
           state = paths.state_root()
