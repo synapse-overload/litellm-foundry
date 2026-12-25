@@ -455,7 +455,11 @@ label is derived and what the evidence was.
   restart the proxy. An explicit credentials file or environment override is not rewritten.
 - The upstream key is sent only to the endpoint's own origin: the proxy removes
   `api-key`, `Authorization`, `x-api-key` and `Ocp-Apim-Subscription-Key` from a
-  request that an HTTP redirect would send to another scheme, host or port.
+  request that an HTTP redirect would send to another scheme, host or port. A
+  redirect of a WebSocket connection is not followed at all.
+- The proxy serves HTTP only and answers every WebSocket connection with 403,
+  because admission control does not cover WebSockets. The generated Copilot and
+  Codex profiles use HTTP; do not turn WebSockets on in them.
 - On first start the proxy generates a **separate local** `.secrets/proxy.key`.
   It reuses that key on restart. Copilot's provider configuration contains a
   command that reads only the local key, not the Azure key. Keep the checkout

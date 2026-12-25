@@ -121,11 +121,11 @@ def main() -> None:
     except ValueError as error:
         sys.exit(f"Error: {error}")
 
-    from litellm.proxy import common_request_processing
+    from litellm.proxy import common_request_processing, proxy_server
     from litellm.proxy.proxy_cli import run_server
     from litellm.responses import streaming_iterator
 
-    from foundry_local_proxy import foundry_redirects
+    from foundry_local_proxy import foundry_redirects, foundry_websockets
     from foundry_local_proxy.foundry_backoff import (
         handler,
         with_backoff,
@@ -139,9 +139,11 @@ def main() -> None:
 
     configure_logging()
     # Azure's api-key must never follow a redirect to another origin. This
-    # raises if httpx changed, so an upgrade cannot silently lose the guard.
+    # raises if httpx or websockets changed, so an upgrade cannot silently lose
+    # the guard. WebSocket clients are refused: admission covers HTTP only.
     try:
         foundry_redirects.install()
+        foundry_websockets.install(proxy_server.app)
     except RuntimeError as error:
         sys.exit(f"Error: {error}")
     # Load the tokenizer now rather than inside the first request.

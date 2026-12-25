@@ -119,6 +119,7 @@ async def probe(root, measure):
     from foundry_local_proxy import (
         foundry_proxy_server,
         foundry_redirects,
+        foundry_websockets,
         paths,
         proxy,
     )
@@ -164,6 +165,7 @@ async def probe(root, measure):
         )
         foundry_proxy_server.configure_logging()
         foundry_redirects.install()
+        foundry_websockets.install(server.app)
         backoff.handler.token_counter()
         foundry_proxy_server.install_status_route()
         common_request_processing.route_request = backoff.with_backoff(

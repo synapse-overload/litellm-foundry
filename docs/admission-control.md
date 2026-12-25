@@ -565,6 +565,8 @@ each is controlled, or that it is not
 | OpenAI client | `max_retries` | The router's own default is 0; the request key is removed |
 | Same-origin redirect (307) | The HTTP client follows redirects; there is no per-route switch | **Not controlled.** A redirect answers instead of processing the request, so the second send is its first accepted one, but it can cost an extra request against RPM |
 | Redirect to another origin | The same client would resend the request, and httpx drops only `Authorization`, so Azure's `api-key` would follow | **Credentials controlled, resend not.** `foundry_redirects` removes every credential header when the origin changes ([contract](litellm-contract.md#what-the-trace-disproved), finding 5); the redirect still costs a request on the target and is not admitted |
+| WebSocket client | LiteLLM serves `/v1/responses`, realtime and other routes over WebSocket, around the wrapper's admission | Refused with 403 for every path before LiteLLM sees it (`foundry_websockets`) |
+| WebSocket redirect | LiteLLM opens a WebSocket to Azure itself when an HTTP request starts a realtime or live session; the `websockets` library follows a redirect to any host with every header | Not followed (`foundry_websockets`); the connection fails with the redirect's status |
 | aiohttp "Session is closed" resend | Raised before any bytes are written | **Not controlled**, and not a duplicate |
 | Owned client's connection failure | A connect error, before the request is written, makes a fresh client | **Not controlled**, and not a duplicate |
 

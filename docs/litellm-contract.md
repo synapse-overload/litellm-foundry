@@ -357,6 +357,17 @@ and a client class that bypasses it). Check by reading `httpx/_client.py` that
 code path builds a redirect request. LiteLLM's `follow_redirects` default and
 the aiohttp transport's `allow_redirects=False` should be rechecked the same way.
 
+WebSockets have their own control,
+[`foundry_websockets`](../foundry_local_proxy/foundry_websockets.py). It refuses every
+WebSocket client, and stops the `websockets` library from following redirects on
+the connections LiteLLM opens itself for realtime and live sessions. Every
+LiteLLM or websockets upgrade must pass
+`uv run --offline --locked pytest tests/test_foundry_websockets.py`, which starts
+the real entry point. Also check that LiteLLM still opens these connections with
+`websockets.connect`, and that its Rust WebSocket client
+(`rust_bridge/responses/websocket.py`) is still used only by the refused
+Responses WebSocket route: the redirect control does not cover it.
+
 Run `uv run --offline --locked python -m tests.adapter_runtime` separately for
 both pins. Compare effective settings, callback names, fallback targets versus
 admissions, and task names at shutdown, not just exit codes. Authentication,
