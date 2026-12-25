@@ -244,7 +244,7 @@ def description(
         "version_schema": "none",
         "release": "1",
         "maintainer": "synapse-overload <noreply@github.com>",
-        "homepage": "https://github.com/synapse-overload/litellm-foundry",
+        "homepage": "https://github.com/synapse-overload/mintweir",
         "description": summary,
         "license": "GPL-3.0-only",
         "overrides": {
