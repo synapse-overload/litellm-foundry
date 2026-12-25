@@ -363,14 +363,11 @@ def _budget(samples: list[Sample], peak: float | None, missing: int) -> list[str
     lines.append(
         f"Protected backfill opportunity: {_fmt(opportunities)}s (not guaranteed)"
     )
-    comparable = [
-        s for s in queued if s.headroom is not None and s.smallest is not None
-    ]
-    fits = sum(
+    fits = [
         s.headroom >= s.smallest
-        for s in comparable
+        for s in queued
         if s.headroom is not None and s.smallest is not None
-    )
+    ]
     lines.extend(
         [
             f"Last actual (60s) / local (61s) / effective / configured: "
@@ -382,7 +379,7 @@ def _budget(samples: list[Sample], peak: float | None, missing: int) -> list[str
             f"Queued snapshots {len(queued)}/{len(samples)} | "
             f"blockers: {_counts([s.blocker for s in queued])}",
             f"Queued local headroom p50/p95/p99: {_percentiles(headrooms)} "
-            f"| smallest fits local tokens {fits}/{len(comparable)}",
+            f"| smallest fits local tokens {sum(fits)}/{len(fits)}",
         ]
     )
     for key in ("actual", "local"):
@@ -555,12 +552,9 @@ def _stats(args: argparse.Namespace) -> int:
 
 
 def _watch(args: argparse.Namespace) -> int:
-    try:
-        while True:
-            _stats(args)
-            time.sleep(args.interval)
-    except KeyboardInterrupt:
-        return 130
+    while True:
+        _stats(args)
+        time.sleep(args.interval)
 
 
 def _report(args: argparse.Namespace) -> int:

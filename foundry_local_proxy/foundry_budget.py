@@ -97,24 +97,10 @@ class ExternalUsage:
     """
 
     amount: float
-    observed_at: float
     until: float
 
     def at(self, time: float) -> float:
-        return self.amount if time < self.until and self.amount > 0 else 0.0
-
-
-@dataclass(frozen=True, slots=True)
-class Usage:
-    """Charged tokens and requests in every window at one instant.
-
-    ``requests`` follows the order of ``DeploymentBudget.widths``: the minute
-    window first, then each short window.
-    """
-
-    at: float
-    tokens: float
-    requests: tuple[int, ...]
+        return self.amount if time < self.until else 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +117,6 @@ class Observation:
     """What one set of headers changed, for logs and counters."""
 
     stale: bool = False
-    external_tokens: float | None = None
     reduction_started: bool = False
     reduction_cleared: bool = False
 
@@ -293,13 +278,6 @@ class DeploymentBudget:
     def requests_used(self, at: float, width: float) -> int:
         return sum(1 for charge in self._recent(at, width) if charge.request)
 
-    def flow_tokens(self, at: float) -> dict[str, float]:
-        """Tokens each fairness flow used in the current window."""
-        usage: dict[str, float] = {}
-        for charge in self._recent(at):
-            usage[charge.flow] = usage.get(charge.flow, 0.0) + charge.tokens
-        return usage
-
     def external_at(self, at: float) -> tuple[float, float]:
         """External (tokens, requests) still counted by Azure at ``at``."""
         tokens = self.external_tokens.at(at) if self.external_tokens else 0.0
@@ -307,14 +285,6 @@ class DeploymentBudget:
         return tokens, requests
 
     # --- Admission ------------------------------------------------------------
-
-    def usage(self, at: float) -> Usage:
-        """Tokens and request counts in every window at ``at``."""
-        return Usage(
-            at,
-            self.tokens_used(at),
-            tuple(self.requests_used(at, width) for width in self.widths),
-        )
 
     def forecast(self, now: float, likely_output: float = 0.0) -> "Forecast":
         """Prepare the windows at ``now`` for any number of questions."""
@@ -412,13 +382,7 @@ class DeploymentBudget:
                 gap = limit - seen_requests - headers.remaining_requests
                 self.external_requests = _external(gap, sent_at, headers.reset_requests)
 
-        return Observation(
-            external_tokens=self.external_tokens.amount
-            if self.external_tokens
-            else None,
-            reduction_started=started,
-            reduction_cleared=cleared,
-        )
+        return Observation(reduction_started=started, reduction_cleared=cleared)
 
     def _seen_by_azure(self, seq: int, sent_at: float) -> tuple[float, int]:
         """Tokens and requests of this proxy that Azure had counted at ``seq``.
@@ -768,9 +732,7 @@ def _effective(
 ) -> int | None:
     if reduction is None or at >= reduction.until:
         return configured
-    if configured is None:
-        return reduction.limit
-    return min(configured, reduction.limit)
+    return reduction.limit
 
 
 def _azure_limit(effective: int | None, reported: int | None) -> int | None:
@@ -790,4 +752,4 @@ def _azure_limit(effective: int | None, reported: int | None) -> int | None:
 def _external(gap: float, since: float, reset: float | None) -> ExternalUsage:
     """Usage outside this proxy, held until Azure's reset or for one window."""
     hold = WINDOW_SECONDS if reset is None else reset
-    return ExternalUsage(max(0.0, gap), since, since + hold)
+    return ExternalUsage(max(0.0, gap), since + hold)

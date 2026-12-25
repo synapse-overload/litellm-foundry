@@ -1,7 +1,7 @@
 """Numeric observations only. Never retain a body, stream, exception or client id."""
 
 import asyncio
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 import math
 from typing import TYPE_CHECKING
@@ -9,17 +9,15 @@ from uuid import uuid4
 
 if TYPE_CHECKING or __package__:
     from . import telemetry_writer as writer
+    from .foundry_estimate import get_field
 else:
+    from foundry_estimate import get_field
     import telemetry_writer as writer
 
 if TYPE_CHECKING:
     from .foundry_admission import Deployment, Reservation
     from .foundry_estimate import BodyMeasure, Estimate
     from .foundry_ratelimit import RateLimitHeaders
-
-
-def _value(item: object, key: str) -> object:
-    return item.get(key) if isinstance(item, Mapping) else getattr(item, key, None)
 
 
 def measure_worker(
@@ -120,7 +118,7 @@ class Trace:
     def cached(self, usage: object) -> None:
         with suppress(Exception):
             for key in ("input_tokens_details", "prompt_tokens_details"):
-                count = _value(_value(usage, key), "cached_tokens")
+                count = get_field(get_field(usage, key), "cached_tokens")
                 if type(count) is int and count >= 0:
                     self.fields["cached_input"] = count
                     return

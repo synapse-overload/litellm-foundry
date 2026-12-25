@@ -9,7 +9,6 @@ if TYPE_CHECKING or __package__:
     from . import foundry_account, foundry_deployments, paths
     from .foundry_azure import FoundryError
     from .private_files import exclusive_lock
-    from .upstream_credentials import responses_endpoint
 else:
     # Run directly from the package directory, without the package.
     import foundry_account
@@ -17,7 +16,6 @@ else:
     import foundry_deployments
     import paths
     from private_files import exclusive_lock
-    from upstream_credentials import responses_endpoint
 
 
 def sync_deployments(
@@ -25,12 +23,11 @@ def sync_deployments(
 ) -> str:
     """Save a key-free snapshot of the account's deployments.
 
-    Progress goes to ``report``. Returns the account's Responses endpoint.
+    Progress goes to ``report``. Returns the account's endpoint.
     """
     target, endpoint = foundry_account.account_details(
         foundry_account.resolve_target(args), require_key_auth=False
     )
-    endpoint = responses_endpoint(endpoint)
     path = foundry_deployments.snapshot_path(paths.state_root(), endpoint)
 
     with exclusive_lock(path.with_suffix(".lock")):
@@ -57,12 +54,7 @@ def sync_deployments(
     for _, row in sorted(deployments.items()):
         report(_describe_deployment(row))
 
-    healthy = [
-        row
-        for row in deployments.values()
-        if foundry_deployments.unavailability(row) is None
-    ]
-    if not healthy:
+    if all(foundry_deployments.unavailability(row) for row in deployments.values()):
         report(
             "No healthy Azure OpenAI Responses deployments found; "
             "the proxy will not start with this snapshot."

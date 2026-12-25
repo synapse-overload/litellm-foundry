@@ -2,8 +2,8 @@
 
 The controller in ``foundry_backoff`` is the only owner of inference retries.
 LiteLLM's own retry layers are switched off, so every failure that used to be
-replayed inside ``dispatch`` now ends here: either a typed handler below says it
-is safe to send again, or nothing does. What is deliberately *not* retried is
+replayed inside ``dispatch`` now ends here: either ``decide_failure`` says it is
+safe to send again, or nothing does. What is deliberately *not* retried is
 listed in docs/admission-control.md ("Intentional reductions").
 
 The second half only observes. It names the terminal state of a response
@@ -32,7 +32,6 @@ from litellm import (
     ServiceUnavailableError,
     Timeout,
     UnprocessableEntityError,
-    UnsupportedParamsError,
 )
 from litellm.constants import REDACTED_BY_LITELLM
 from litellm.exceptions import MidStreamFallbackError, RateLimitType
@@ -40,6 +39,7 @@ from litellm.litellm_core_utils.exception_mapping_utils import provider_origin_s
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.types.router import RouterRateLimitError
 
+from foundry_local_proxy.foundry_estimate import get_field as _get
 from foundry_local_proxy.foundry_outcomes import FailureClass, Outcome, Seen, Verdict
 
 # The most 503 answers one request may replay. They count inside the request's
@@ -47,36 +47,16 @@ from foundry_local_proxy.foundry_outcomes import FailureClass, Outcome, Seen, Ve
 MAXIMUM_UNAVAILABLE_RETRIES = 2
 
 
-class FailureKind(Enum):
-    FINAL = auto()
-    LOCAL_LIMIT = auto()
-    AZURE_THROTTLE = auto()
-    UNAVAILABLE = auto()  # Azure answered HTTP 503 before any stream existed.
-    UNHANDLED = auto()  # Not ours to decide: a 503 without positive evidence.
-
-
 class FailureAction(Enum):
     RERAISE = auto()
     RETRY_ROUTER = auto()
     RETRY_LOCAL = auto()
     RETRY_AZURE = auto()
-    RETRY_UNAVAILABLE = auto()
+    RETRY_UNAVAILABLE = auto()  # Azure answered HTTP 503 before any stream existed.
     PASS_THROUGH = auto()  # Settle like any other failure; never replay.
 
 
 type Failure = RateLimitError | RouterRateLimitError | ServiceUnavailableError
-type Handler = Callable[[Failure], FailureAction]
-_handlers: dict[FailureKind, Handler] = {}
-
-
-def on_failure(kind: FailureKind) -> Callable[[Handler], Handler]:
-    def register(handler: Handler) -> Handler:
-        if kind in _handlers:
-            raise ValueError(f"Duplicate failure handler for {kind.name}")
-        _handlers[kind] = handler
-        return handler
-
-    return register
 
 
 def rejected_before_stream(error: BaseException) -> bool:
@@ -111,14 +91,10 @@ def rejected_before_stream(error: BaseException) -> bool:
         return False
 
     answered_with_503 = False
-    seen: set[int] = set()
-    link: BaseException | None = error
-    while link is not None and id(link) not in seen:
+    for link in _chain(error):
         if isinstance(link, MidStreamFallbackError):
             return False
         answered_with_503 = answered_with_503 or _is_http_503(link)
-        seen.add(id(link))
-        link = link.__cause__ or link.__context__
     return answered_with_503
 
 
@@ -127,58 +103,28 @@ def _is_http_503(link: BaseException) -> bool:
     return isinstance(link, httpx.HTTPStatusError) and link.response.status_code == 503
 
 
-def _failure_kind(error: Failure) -> FailureKind:
+def decide_failure(error: Failure) -> FailureAction:
+    """What to do with a failure that ``dispatch`` raised."""
     if isinstance(error, ServiceUnavailableError):
         if rejected_before_stream(error):
-            return FailureKind.UNAVAILABLE
-        return FailureKind.UNHANDLED
+            return FailureAction.RETRY_UNAVAILABLE
+        return FailureAction.PASS_THROUGH  # It may have started to run.
 
     if isinstance(error, RateLimitError) and error.rate_limit_type in (
         RateLimitType.BUDGET,
         RateLimitType.MAX_ITERATIONS,
     ):
-        return FailureKind.FINAL
+        return FailureAction.RERAISE
 
     if isinstance(error, RouterRateLimitError):
-        return FailureKind.LOCAL_LIMIT
+        return FailureAction.RETRY_ROUTER
 
     # LiteLLM's minute limiter marks unsent requests with a pseudo method.
     request = getattr(error, "request", None)
     method = getattr(request, "method", "")
     if isinstance(method, str) and method.upper() == "MODEL_RATE_LIMIT_CHECK":
-        return FailureKind.LOCAL_LIMIT
-    return FailureKind.AZURE_THROTTLE
-
-
-@on_failure(FailureKind.FINAL)
-def _final(error: Failure) -> FailureAction:
-    return FailureAction.RERAISE
-
-
-@on_failure(FailureKind.LOCAL_LIMIT)
-def _local_limit(error: Failure) -> FailureAction:
-    if isinstance(error, RouterRateLimitError):
-        return FailureAction.RETRY_ROUTER
-    return FailureAction.RETRY_LOCAL
-
-
-@on_failure(FailureKind.AZURE_THROTTLE)
-def _azure_throttle(error: Failure) -> FailureAction:
+        return FailureAction.RETRY_LOCAL
     return FailureAction.RETRY_AZURE
-
-
-@on_failure(FailureKind.UNAVAILABLE)
-def _unavailable(error: Failure) -> FailureAction:
-    return FailureAction.RETRY_UNAVAILABLE
-
-
-@on_failure(FailureKind.UNHANDLED)
-def _unhandled(error: Failure) -> FailureAction:
-    return FailureAction.PASS_THROUGH
-
-
-def decide_failure(error: Failure) -> FailureAction:
-    return _handlers[_failure_kind(error)](error)
 
 
 # --- Observing what a response was ---------------------------------------------
@@ -186,13 +132,6 @@ def decide_failure(error: Failure) -> FailureAction:
 # Everything below reads fields, never text. A string is only asked whether it is
 # empty, and a body is never copied or kept. A reading that cannot be made yields
 # ``unknown``, which no report may treat as empty.
-
-
-def _get(item: object, name: str) -> object:
-    """A field of a mapping or an object, whichever LiteLLM handed over."""
-    if isinstance(item, Mapping):
-        return item.get(name)
-    return getattr(item, name, None)
 
 
 def _label(value: object) -> str | None:
@@ -654,7 +593,7 @@ def _evidence_of_fields(
     param = param or _get(error, "param")
 
     codes = frozenset(
-        text.lower()
+        text
         for value in values
         if isinstance(value, (str, int))
         and not isinstance(value, bool)
@@ -775,7 +714,7 @@ def _unsupported_tools(evidence: Evidence) -> bool:
 @on_class(FailureClass.VALIDATION)
 def _validation(evidence: Evidence) -> bool:
     return (
-        _is(evidence, BadRequestError, UnprocessableEntityError, UnsupportedParamsError)
+        _is(evidence, BadRequestError, UnprocessableEntityError)
         or _status_in(evidence, 400, 422)
         or bool(
             evidence.codes
@@ -883,7 +822,6 @@ def _adapter(evidence: Evidence) -> bool:
         InternalServerError,
         ServiceUnavailableError,
         BadGatewayError,
-        MidStreamFallbackError,
     ) or (evidence.status is not None and evidence.status >= 500)
 
 

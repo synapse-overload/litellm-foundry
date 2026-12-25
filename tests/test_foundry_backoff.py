@@ -880,6 +880,12 @@ class UnavailableTests(BackoffTestCase):
         self.assertGreaterEqual(getattr(first, backoff._LOCAL_DELAY), 5000)
         self.assertEqual(self.controller.reservations, {})
 
+        # The client is still told when to come back.
+        await self.handler.async_post_call_failure_hook(
+            {"model": "astra"}, first, UserAPIKeyAuth()
+        )
+        self.assertEqual(getattr(first, "headers", {}).get("retry-after"), "5")
+
     async def test_a_zero_wait_or_zero_retries_never_replays_a_503(self):
         for settings in ({"max_wait_seconds": 0}, {"max_retries": 0}):
             with self.subTest(settings):
@@ -2543,6 +2549,7 @@ def chat_chunk(delta, finish=None):
 
 
 def results(deployment):
+    """The deployment's result counters, which hold only bounded labels."""
     return {
         key: count
         for key, count in deployment.counters.items()

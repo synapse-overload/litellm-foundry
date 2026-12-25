@@ -81,9 +81,6 @@ def selected_target(data: dict[str, Any] | None) -> Target | None:
         return None
 
     target = data["target"]
-    if not isinstance(target, dict):
-        raise FoundryError("Invalid saved Foundry target.")
-
     try:
         subscription, group, name = (
             target[field] for field in ("subscription", "resource_group", "name")

@@ -14,7 +14,7 @@ built from the saved selection (subscription, group, account) in a way that is
 verified offline, so no link is generated. The advice gives navigation steps.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, override
@@ -70,45 +70,12 @@ class Handler:
 
     reason: Reason
     codes: frozenset[str]
-    advice: Callable[[str | None], str]
     message_contains: str = ""
 
     def matches(self, entry: ErrorEntry) -> bool:
         if entry.code not in self.codes:
             return False
         return self.message_contains.casefold() in entry.message.casefold()
-
-
-def _quota_advice(region: str | None) -> str:
-    where = f" for {region}" if region else ""
-    return (
-        "Free quota by lowering the capacity of other deployments, or request an "
-        "increase in the Azure AI Foundry portal under Management center > Quota"
-        f"{where}. 'foundry quotas --deployment-type GlobalStandard' "
-        "shows the unallocated quota."
-    )
-
-
-def _capacity_advice(region: str | None) -> str:
-    return (
-        "Deploy in another region with --location, or choose another model or "
-        "version in foundry-models.json; availability differs by region."
-    )
-
-
-def _sizing_advice(region: str | None) -> str:
-    return (
-        "Use a capacity inside the model's allowed minimum, maximum and step. "
-        "--max-quota picks the largest valid capacity; with --capacity N, N must "
-        "satisfy those limits."
-    )
-
-
-def _data_advice(region: str | None) -> str:
-    return (
-        "Check that Azure CLI is signed in with access to the subscription, that "
-        "the region name is right, and run the command again."
-    )
 
 
 # The codes this code path can see, with the reason each one means. A code
@@ -118,26 +85,39 @@ def _data_advice(region: str | None) -> str:
 #   DeploymentModelNotSupported        model or version is not offered here
 #   InvalidResourceProperties          only when its message names a capacity
 HANDLERS = (
-    Handler(
-        Reason.EXHAUSTED_QUOTA,
-        frozenset({"InsufficientQuota", "QuotaExceeded"}),
-        _quota_advice,
-    ),
+    Handler(Reason.EXHAUSTED_QUOTA, frozenset({"InsufficientQuota", "QuotaExceeded"})),
     Handler(
         Reason.NO_CAPACITY,
         frozenset({"SkuNotAvailable", "DeploymentModelNotSupported"}),
-        _capacity_advice,
     ),
     Handler(
         Reason.INVALID_SIZING,
         frozenset({"InvalidResourceProperties"}),
-        _sizing_advice,
         message_contains="capacity",
     ),
 )
+
+# What to do about each reason. ``{where}`` names the region, if it is known.
 ADVICE = {
-    **{handler.reason: handler.advice for handler in HANDLERS},
-    Reason.MISSING_DATA: _data_advice,
+    Reason.EXHAUSTED_QUOTA: (
+        "Free quota by lowering the capacity of other deployments, or request an "
+        "increase in the Azure AI Foundry portal under Management center > Quota"
+        "{where}. 'foundry quotas --deployment-type GlobalStandard' "
+        "shows the unallocated quota."
+    ),
+    Reason.NO_CAPACITY: (
+        "Deploy in another region with --location, or choose another model or "
+        "version in foundry-models.json; availability differs by region."
+    ),
+    Reason.INVALID_SIZING: (
+        "Use a capacity inside the model's allowed minimum, maximum and step. "
+        "--max-quota picks the largest valid capacity; with --capacity N, N must "
+        "satisfy those limits."
+    ),
+    Reason.MISSING_DATA: (
+        "Check that Azure CLI is signed in with access to the subscription, that "
+        "the region name is right, and run the command again."
+    ),
 }
 
 
@@ -160,8 +140,9 @@ def findings(error: BaseException) -> list[Finding]:
 
 def recovery_steps(found: Iterable[Finding], region: str | None) -> list[str]:
     """One line of advice per distinct reason, in the order first seen."""
+    where = f" for {region}" if region else ""
     reasons = dict.fromkeys(finding.reason for finding in found)
-    return [ADVICE[reason](region) for reason in reasons]
+    return [ADVICE[reason].format(where=where) for reason in reasons]
 
 
 def describe(error: BaseException) -> str | None:

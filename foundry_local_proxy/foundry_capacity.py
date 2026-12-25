@@ -100,9 +100,9 @@ def _preflight_failure(region: str, errors: list[str], found: list[Finding]) -> 
     return message
 
 
-def field(data: Any, key: str, default: Any = None) -> Any:
-    """Read ``key`` if ``data`` is a dictionary, else return the default."""
-    return data.get(key, default) if isinstance(data, dict) else default
+def field(data: Any, key: str) -> Any:
+    """Read ``key`` if ``data`` is a dictionary, else return None."""
+    return data.get(key) if isinstance(data, dict) else None
 
 
 def text(value: Any) -> str:

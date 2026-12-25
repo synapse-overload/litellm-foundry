@@ -181,7 +181,6 @@ class AdmissionSimulationTests(SimulationTestCase):
         # then none, at 96% of the capacity the other client leaves.
         self.assertLessEqual(azure.throttled, 3, counters)
         self.assertGreater(ours, 0.9, counters)
-        self.measured_shared = (azure.throttled, ours)
 
     async def saturated_sessions(self) -> None:
         clock = FakeClock(start=1000.0, wall=1_800_000_037.0)
@@ -229,13 +228,12 @@ class AdmissionSimulationTests(SimulationTestCase):
     def test_the_previous_wrapper_meets_429s(self):
         """A faithful model of the previous behaviour, for comparison.
 
-        The previous wrapper (``main:foundry_local_proxy/foundry_backoff.py``) kept one
-        cooldown per deployment, shared by all its requests. LiteLLM's local
-        limiter compared a counter keyed by the UTC minute with the TPM before
-        each attempt, and charged it only after a response succeeded. A local
-        refusal waited for the next UTC minute; an Azure 429 waited for the
-        longer retry hint, at least one second. Both added up to one second of
-        random jitter, seeded here.
+        The previous wrapper kept one cooldown per deployment, shared by all its
+        requests. LiteLLM's local limiter compared a counter keyed by the UTC
+        minute with the TPM before each attempt, and charged it only after a
+        response succeeded. A local refusal waited for the next UTC minute; an
+        Azure 429 waited for the longer retry hint, at least one second. Both
+        added up to one second of random jitter, seeded here.
         """
         throttled, utilization = asyncio.run(self.previous_wrapper())
 

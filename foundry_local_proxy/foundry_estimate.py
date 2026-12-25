@@ -124,7 +124,6 @@ class BodyMeasure:
     """
 
     text_bytes: int = 0
-    instruction_bytes: int = 0
     schema_bytes: int = 0
     uncertain_bytes: int = 0
     items: int = 0
@@ -337,7 +336,6 @@ def _add_string(value: str, measure: BodyMeasure, target: Target) -> None:
     measure.text_bytes += size
     if target == "instructions":
         measure.instructions.append(value)
-        measure.instruction_bytes += size
 
 
 def _walk_item(
@@ -345,6 +343,10 @@ def _walk_item(
 ) -> None:
     """Measure one message, content part, tool call or reasoning item."""
     kind = item.get("type")
+    if not (kind is None or isinstance(kind, str)):
+        # Not an item: in a JSON schema, such as an MCP tool's, "type" may be a
+        # list of types, or a property of that name.
+        kind = ""
     if "role" in item or kind in ("message", "function_call", "function_call_output"):
         measure.items += 1
 
@@ -400,7 +402,8 @@ def _strings(value: object) -> Iterator[str]:
 class Estimate:
     """The expected cost of one request and how it was derived."""
 
-    # input_tokens = prior_context_tokens + text + media_tokens + guessed_tokens
+    # input_tokens = prior_context_tokens + text + media_tokens, plus a guess for
+    # a continuation whose context the proxy cannot see.
     input_tokens: int  # best estimate of reported input_tokens
     input_reserved: int  # input_tokens plus the safety margin
     output_reserved: int
@@ -410,11 +413,9 @@ class Estimate:
     continuation: Continuation
     confidence: Confidence
     effort: str
-    images: int
     # truncation "auto": Azure drops old items instead of refusing the request.
     server_truncation: bool = False
     media_tokens: int = 0  # images and inline files, as reserved
-    guessed_tokens: int = 0  # assumed for a continuation the proxy cannot see
     certain_text_tokens: int = 0  # counted text the model certainly reads
     instruction_tokens: int = 0  # the part of input_tokens not carried over
     ratio: float = 1.0  # the calibration ratio the estimate used
@@ -485,10 +486,6 @@ class EstimatorSettings:
     image_tokens: int = 1536
 
 
-def _same_id(response_id: str) -> str:
-    return response_id
-
-
 class TokenEstimator:
     """Estimate request costs and calibrate them per deployment.
 
@@ -501,7 +498,7 @@ class TokenEstimator:
         self,
         *,
         response_memory: int = RESPONSE_MEMORY,
-        canonical_id: Callable[[str], str] = _same_id,
+        canonical_id: Callable[[str], str] = str,
         counter: TokenCounter | None = None,
     ) -> None:
         self._calibrations: dict[str, Calibration] = {}
@@ -538,12 +535,10 @@ class TokenEstimator:
         if measure.references and continuation == "none":
             continuation = "unknown"  # It names content this body does not hold.
         input_tokens = prior + text_tokens + media
-        guessed = 0
         if continuation == "unknown" and calibration.recent_inputs:
             # The stored context is invisible; assume a typical request.
             typical = int(statistics.median(calibration.recent_inputs))
-            guessed = max(0, typical - input_tokens)
-            input_tokens += guessed
+            input_tokens = max(input_tokens, typical)
 
         confidence: Confidence = "calibrated" if calibration.samples >= 3 else "default"
         if continuation == "unknown":
@@ -563,10 +558,8 @@ class TokenEstimator:
             continuation=continuation,
             confidence=confidence,
             effort=effort,
-            images=measure.images,
             server_truncation=body.get("truncation") == "auto",
             media_tokens=media,
-            guessed_tokens=guessed,
             certain_text_tokens=measure.certain_tokens or 0,
             instruction_tokens=math.ceil((measure.instruction_tokens or 0) * ratio),
             ratio=ratio,
@@ -738,19 +731,17 @@ def _max_output_tokens(body: Mapping[str, object]) -> int | None:
     return None
 
 
+def get_field(item: object, name: str) -> object:
+    """A field of a mapping or an object, whichever LiteLLM handed over."""
+    if isinstance(item, Mapping):
+        return item.get(name)
+    return getattr(item, name, None)
+
+
 def reasoning_tokens(usage: object) -> int:
     """Reasoning tokens inside the reported output tokens; 0 when not reported."""
     for name in ("output_tokens_details", "completion_tokens_details"):
-        details = (
-            usage.get(name)
-            if isinstance(usage, Mapping)
-            else getattr(usage, name, None)
-        )
-        value = (
-            details.get("reasoning_tokens")
-            if isinstance(details, Mapping)
-            else getattr(details, "reasoning_tokens", None)
-        )
+        value = get_field(get_field(usage, name), "reasoning_tokens")
         if type(value) is int and value > 0:
             return value
     return 0
@@ -758,16 +749,10 @@ def reasoning_tokens(usage: object) -> int:
 
 def usage_tokens(usage: object) -> tuple[int, int] | None:
     """(input, output) tokens from a Responses or Chat Completions usage."""
-    if usage is None:
-        return None
 
     def read(*names: str) -> int | None:
         for name in names:
-            value = (
-                usage.get(name)
-                if isinstance(usage, Mapping)
-                else getattr(usage, name, None)
-            )
+            value = get_field(usage, name)
             if type(value) is int and 0 <= value <= MAXIMUM_USAGE_TOKENS:
                 return value
         return None

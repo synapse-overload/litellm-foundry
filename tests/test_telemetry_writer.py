@@ -5,6 +5,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import subprocess
+import sys
 from threading import Event
 import time
 from typing import override
@@ -127,6 +130,38 @@ class TelemetryTests(unittest.TestCase):
             [r["event"] for r in self.records()],
             ["proxy_started", "first", "proxy_stopped"],
         )
+
+    def test_sigterm_writes_the_last_records_and_still_ends_the_process(self):
+        # A second signal comes at the worst moment: while the writer stops.
+        code = """\
+import signal
+from foundry_local_proxy import foundry_proxy_server, telemetry_writer
+
+stop = telemetry_writer.stop
+
+def interrupted_stop():
+    with telemetry_writer._lock:
+        signal.raise_signal(signal.SIGTERM)
+    stop()
+
+telemetry_writer.start()
+telemetry_writer.stop = interrupted_stop
+signal.signal(signal.SIGTERM, foundry_proxy_server.flush_telemetry)
+telemetry_writer.emit("request")
+signal.raise_signal(signal.SIGTERM)
+"""
+        environment = {**os.environ, paths.STATE_VARIABLE: str(self.root)}
+
+        result = subprocess.run(
+            [sys.executable, "-c", code], env=environment, check=False, timeout=60
+        )
+
+        self.assertEqual(
+            [record["event"] for record in self.records()],
+            ["proxy_started", "request", "proxy_stopped"],
+        )
+        if os.name != "nt":
+            self.assertEqual(result.returncode, -signal.SIGTERM)
 
     def test_storage_failure_does_not_prevent_restart(self):
         self.directory.parent.touch()

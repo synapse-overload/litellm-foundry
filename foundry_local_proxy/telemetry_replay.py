@@ -17,6 +17,16 @@ else:
     from telemetry_report import Event, _load, _number, _percentiles
 
 
+# What a record says about its tokens, in the order of the last fields of Request.
+_TOKEN_FIELDS = (
+    "cost",
+    "estimated_input",
+    "reserved_output",
+    "actual_input",
+    "actual_output",
+)
+
+
 class Request(NamedTuple):
     arrival: float
     duration: float
@@ -41,30 +51,11 @@ def _requests(events: list[Event]) -> list[Request]:
         dispatch = _number(row, "dispatch_ms")
         if total is None or dispatch is None or dispatch > total:
             continue
-        values = [
-            _number(row, k)
-            for k in (
-                "cost",
-                "estimated_input",
-                "reserved_output",
-                "actual_input",
-                "actual_output",
-            )
-        ]
-        if any(v is None for v in values):
+        tokens = [n for k in _TOKEN_FIELDS if (n := _number(row, k)) is not None]
+        if len(tokens) < len(_TOKEN_FIELDS):
             continue
-        cost, estimate, reserved, inputs, outputs = (v for v in values if v is not None)
-        requests.append(
-            Request(
-                e.at - total / 1000,
-                (total - dispatch) / 1000,
-                cost,
-                estimate,
-                reserved,
-                inputs,
-                outputs,
-            )
-        )
+        duration = (total - dispatch) / 1000
+        requests.append(Request(e.at - total / 1000, duration, *tokens))
     return sorted(requests)
 
 
@@ -76,9 +67,7 @@ def simulate(
     output_scale: float = 1,
 ) -> tuple[list[float], float, int]:
     """Use the real rolling windows but a single first-in, first-out queue."""
-    budget = DeploymentBudget(
-        tpm=tpm, rpm=rpm, rpm_intervals=(1.0, 10.0), reduction_hold=120
-    )
+    budget = DeploymentBudget(tpm=tpm, rpm=rpm)
     pending: list[tuple[float, int, Charge, Request]] = []
     waits = []
     now = requests[0].arrival

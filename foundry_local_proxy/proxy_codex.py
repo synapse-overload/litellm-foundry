@@ -1,6 +1,5 @@
 """Generate an opt-in Codex profile without editing the user's base config."""
 
-from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -37,7 +36,7 @@ def _bundled_models() -> dict[str, dict[str, Any]]:
             timeout=30,
         )
         models = json.loads(result.stdout)["models"]
-        if not isinstance(models, list) or not models:
+        if not models:
             raise ValueError
         return {model["slug"].casefold(): model for model in models}
     except (
@@ -189,34 +188,33 @@ def _codex_home() -> Path:
     return home.expanduser().resolve()
 
 
-@dataclass
-class CodexConfigurator:
-    default_model: str | None = None
+def configure_codex(
+    url: str,
+    key: list[str],
+    models_by_alias: dict[str, str],
+    default_model: str | None,
+) -> None:
+    if default_model is not None and default_model not in models_by_alias:
+        raise ValueError(
+            f"Unknown deployment {default_model!r}. "
+            f"Choose one of: {', '.join(models_by_alias)}."
+        )
+    home = _codex_home()
+    profile = home / "foundry.config.toml"
+    catalog = home / "foundry.models.json"
+    with exclusive_lock(home / ".foundry-config.lock"):
+        old_profile, old_catalog = _read(profile), _read(catalog)
+        document = _load_profile(old_profile, old_catalog, home)
+        model = default_model or document.get("model")
+        if not isinstance(model, str) or model not in models_by_alias:
+            model = next(iter(models_by_alias))
 
-    def configure(
-        self, url: str, key: list[str], models_by_alias: dict[str, str]
-    ) -> None:
-        if self.default_model is not None and self.default_model not in models_by_alias:
-            raise ValueError(
-                f"Unknown deployment {self.default_model!r}. "
-                f"Choose one of: {', '.join(models_by_alias)}."
-            )
-        home = _codex_home()
-        profile = home / "foundry.config.toml"
-        catalog = home / "foundry.models.json"
-        with exclusive_lock(home / ".foundry-config.lock"):
-            old_profile, old_catalog = _read(profile), _read(catalog)
-            document = _load_profile(old_profile, old_catalog, home)
-            model = self.default_model or document.get("model")
-            if not isinstance(model, str) or model not in models_by_alias:
-                model = next(iter(models_by_alias))
+        models = _model_catalog(models_by_alias)
+        _update_profile(document, url, key, model, catalog)
+        text = _header(document, models) + document.as_string()
+        changed = (text, models) != (old_profile, old_catalog)
+        if changed:
+            _publish(profile, text, old_profile, catalog, models, old_catalog)
 
-            models = _model_catalog(models_by_alias)
-            _update_profile(document, url, key, model, catalog)
-            text = _header(document, models) + document.as_string()
-            changed = (text, models) != (old_profile, old_catalog)
-            if changed:
-                _publish(profile, text, old_profile, catalog, models, old_catalog)
-
-        print(f"{'Configured' if changed else 'Already configured'}: {profile}")
-        print(f"Run codex --profile foundry (default model: {model}).")
+    print(f"{'Configured' if changed else 'Already configured'}: {profile}")
+    print(f"Run codex --profile foundry (default model: {model}).")

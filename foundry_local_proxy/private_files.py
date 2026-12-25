@@ -11,9 +11,7 @@ import tempfile
 def _reject_links(path: Path) -> None:
     """Refuse a path that passes through a symbolic link or Windows junction."""
     for component in reversed((path, *path.parents)):
-        is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(component)
-
-        if component.is_symlink() or is_junction:
+        if component.is_symlink() or os.path.isjunction(component):
             raise OSError(f"Refusing symbolic link or junction: {component}")
 
 
@@ -27,23 +25,21 @@ def atomic_write(path: Path, text: str, *, replace: bool = True) -> None:
         raise OSError("Private Windows directories require Python 3.13 or newer.")
 
     path = Path(os.path.abspath(path))
+    # Without replace, an existing file or link makes the publication itself fail.
+    checked = path if replace else path.parent
 
     # Check before and after creating the parent, in case it appeared as a link.
     _reject_links(path.parent)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _reject_links(path.parent)
-
-    if replace:
-        _reject_links(path)
+    _reject_links(checked)
 
     with tempfile.TemporaryDirectory(prefix=".private-", dir=path.parent) as directory:
         source = Path(directory) / "content"
         _write_new_file(source, text)
 
         # Check once more immediately before publishing.
-        _reject_links(path.parent)
+        _reject_links(checked)
         if replace:
-            _reject_links(path)
             os.replace(source, path)
         else:
             os.link(source, path)

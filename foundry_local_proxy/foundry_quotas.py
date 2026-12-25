@@ -22,15 +22,6 @@ QUOTA_UNITS = (
     ("throughput unit", "PTU"),
     ("deployments", "Deployments"),
 )
-QUOTA_COLUMNS = (
-    "Region",
-    "Model",
-    "DeploymentType",
-    "Unit",
-    "Limit",
-    "Allocated",
-    "Free",
-)
 
 
 def quotas(args: argparse.Namespace) -> None:
@@ -203,12 +194,13 @@ def _quota_scale(label: str) -> int:
 
 
 def _print_quota_table(rows: list[dict[str, Any]]) -> None:
+    """Print the rows under their field names, which are the same in each."""
     widths = {
         column: max(len(column), *(len(str(row[column])) for row in rows))
-        for column in QUOTA_COLUMNS
+        for column in rows[0]
     }
 
-    print("  ".join(column.ljust(widths[column]) for column in QUOTA_COLUMNS))
+    print("  ".join(column.ljust(width) for column, width in widths.items()))
     for row in rows:
-        cells = (str(row[column]).ljust(widths[column]) for column in QUOTA_COLUMNS)
+        cells = (str(row[column]).ljust(width) for column, width in widths.items())
         print("  ".join(cells))

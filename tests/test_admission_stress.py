@@ -122,7 +122,6 @@ class StressTests(unittest.TestCase):
                     assert hint is not None and 1_000 <= hint <= 300_000, hint
                     return
 
-                reservation.state = "dispatched"
                 if rng.random() < 0.3:
                     d.observe(headers(), reservation)
                 try:

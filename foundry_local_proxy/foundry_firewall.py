@@ -18,14 +18,16 @@ import ipaddress
 import json
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 if TYPE_CHECKING or __package__:
     from . import foundry_azure as foundry
     from . import private_files
+    from .foundry_account import Target, account_az
 else:
     # Run directly from the package directory, without the package.
+    from foundry_account import Target, account_az
     import foundry_azure as foundry
     import private_files
 
@@ -35,14 +37,6 @@ STATE_VERSIONS = (1, 2, 3)
 
 State = dict[str, Any]
 Rules = list[tuple[str, ipaddress.IPv4Network]]
-
-
-class Account(NamedTuple):
-    """The Azure account a firewall operation applies to."""
-
-    subscription: str
-    resource_group: str
-    name: str
 
 
 # --- Public operations --------------------------------------------------------
@@ -57,8 +51,8 @@ def deployment(
     Yields a function that records the request and returns the ARM deployment
     name to use. A deployment counts as successful if the block exits normally.
     """
-    account = Account(subscription, resource_group, name)
-    target = _target(*account)
+    account = Target(subscription, resource_group, name)
+    target = _target(subscription, resource_group, name)
     address = foundry.ipv4(ip)
     path = _state_path(root, target)
 
@@ -100,8 +94,8 @@ def update(
     adoption with other IP rules, provide old_ip explicitly. A pending change
     must be retried with the same new IP; concurrent updates are rejected.
     """
-    account = Account(subscription, resource_group, name)
-    target = _target(*account)
+    account = Target(subscription, resource_group, name)
+    target = _target(subscription, resource_group, name)
     if old_ip is not None:
         old_ip = foundry.ipv4(old_ip)
     new = foundry.egress_ip(public_ip)
@@ -122,7 +116,7 @@ def _target(subscription: str, resource_group: str, name: str) -> list[str]:
 def _state_path(root: Path, target: list[str]) -> Path:
     key = json.dumps(target, ensure_ascii=True, separators=(",", ":"))
     digest = hashlib.sha256(key.encode("ascii")).hexdigest()
-    return Path(root) / ".local" / "foundry-firewall" / (digest + ".json")
+    return root / ".local" / "foundry-firewall" / (digest + ".json")
 
 
 def _locked(path: Path) -> AbstractContextManager[None]:
@@ -140,13 +134,10 @@ def _load(path: Path, target: list[str]) -> State | None:
     """Read the account's state, or None if there is none yet."""
     private_files._reject_links(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        _check_state(data, target)
     except FileNotFoundError:
         return None
-
-    try:
-        data = json.loads(text)
-        _check_state(data, target)
     except (ValueError, TypeError, KeyError, foundry.FoundryError):
         raise foundry.FoundryError(
             "Invalid firewall state; refusing to guess managed IP."
@@ -214,20 +205,9 @@ def _check_address(value: Any, *, public: bool = False) -> None:
 # --- Azure account network settings -------------------------------------------
 
 
-def _rules(account: Account, *, require_public_access: bool = False) -> Rules:
+def _rules(account: Target, *, require_public_access: bool = False) -> Rules:
     """Return the account's IP rules as (value as Azure wrote it, network)."""
-    response = foundry.az(
-        [
-            "cognitiveservices",
-            "account",
-            "show",
-            "--name",
-            account.name,
-            "--resource-group",
-            account.resource_group,
-        ],
-        account.subscription,
-    )
+    response = account_az(["show"], account)
 
     try:
         properties = response["properties"]
@@ -283,23 +263,10 @@ def _matches(rules: Rules, address: str) -> list[str]:
     ]
 
 
-def _change(action: str, account: Account, address: str) -> None:
+def _change(action: str, account: Target, address: str) -> None:
     """Add or remove one IP rule."""
-    foundry.az(
-        [
-            "cognitiveservices",
-            "account",
-            "network-rule",
-            action,
-            "--name",
-            account.name,
-            "--resource-group",
-            account.resource_group,
-            "--ip-address",
-            address,
-        ],
-        account.subscription,
-        "none",
+    account_az(
+        ["network-rule", action], account, "--ip-address", address, output="none"
     )
 
 
@@ -309,7 +276,7 @@ def _change(action: str, account: Account, address: str) -> None:
 def _recover_deployment(
     path: Path,
     target: list[str],
-    account: Account,
+    account: Target,
     *,
     old_ip: str | None = None,
     redeploy_ip: str | None = None,
@@ -363,7 +330,7 @@ def _recover_deployment(
     return dict(state, managed=managed, pending=None)
 
 
-def _finished_status(account: Account, deployment_name: str) -> str | None:
+def _finished_status(account: Target, deployment_name: str) -> str | None:
     """Return the terminal state of an ARM deployment, or None if ARM has none.
 
     Raises if the deployment may still be running.
@@ -393,7 +360,7 @@ def _finished_status(account: Account, deployment_name: str) -> str | None:
             )
 
 
-def _account_write_succeeded(account: Account, deployment_name: str) -> bool:
+def _account_write_succeeded(account: Target, deployment_name: str) -> bool:
     """Whether a failed deployment still got as far as writing the account."""
     resource_id = (
         f"/subscriptions/{account.subscription}"
@@ -439,7 +406,7 @@ def _account_write_succeeded(account: Account, deployment_name: str) -> bool:
 def _update_locked(
     path: Path,
     target: list[str],
-    account: Account,
+    account: Target,
     new: str,
     old_ip: str | None,
 ) -> str:
@@ -529,7 +496,7 @@ def _plan_change(
     return {"old": old, "new": new, "manage_new": old == new or not new_rules}
 
 
-def _apply_change(account: Account, old: str | None, new: str, *, add: bool) -> None:
+def _apply_change(account: Target, old: str | None, new: str, *, add: bool) -> None:
     """Allow the new IP and, once that is confirmed, remove the old one."""
     if add:
         _change("add", account, new)

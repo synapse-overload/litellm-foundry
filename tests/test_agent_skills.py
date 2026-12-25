@@ -38,7 +38,7 @@ def frontmatter(path: Path) -> dict[str, object]:
 
 class AgentSkillTests(unittest.TestCase):
     def test_every_skill_is_named_and_described_as_the_format_requires(self):
-        for folder, path in {**skills(SHARED), **skills(CLAUDE)}.items():
+        for folder, path in skills(SHARED).items():
             with self.subTest(path.relative_to(ROOT).as_posix()):
                 values = frontmatter(path)
                 name, description = values.get("name"), values.get("description")

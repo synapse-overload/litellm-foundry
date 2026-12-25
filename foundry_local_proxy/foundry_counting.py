@@ -16,14 +16,9 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING or __package__:
-    from .foundry_admission import Deployment, Preparation
-    from .foundry_estimate import BodyMeasure
-else:
-    from foundry_admission import Deployment, Preparation
-    from foundry_estimate import BodyMeasure
+from foundry_local_proxy.foundry_admission import Deployment, Preparation
+from foundry_local_proxy.foundry_estimate import BodyMeasure
 
 # Counting a typical agent turn takes tens of milliseconds, so a few workers
 # keep up with many sessions; more would mostly compete for the interpreter.
