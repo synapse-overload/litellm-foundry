@@ -11,43 +11,74 @@ with the same proxy and deployments. Plain `codex` keeps its usual provider.
 
 This page is all you need to use the proxy:
 
-- **No Azure account yet, or no models in it:** [bootstrap a fresh subscription](#bootstrap-a-fresh-subscription).
-- **Deployments already exist:** [use them in Copilot CLI](#use-an-existing-deployment-with-your-regular-copilot-home)
-  or [in Codex CLI](#use-a-foundry-profile-in-codex-cli).
+1. [Install](#install) the packages.
+2. **No Azure account yet, or no models in it:** [bootstrap a fresh subscription](#bootstrap-a-fresh-subscription).
+3. [Set up the machine](#set-up-a-machine).
+4. Use the models [in Copilot CLI](#use-the-models-in-copilot-cli) or
+   [in Codex CLI](#use-a-foundry-profile-in-codex-cli).
+
+Later:
+
 - **Requests wait or fail with 429:** [rate limits](#rate-limits).
 - **Manage the Azure account:** [keys, firewall, quota and deployments](#optional-azure-operations).
 - **What LiteLLM does underneath:** [just enough LiteLLM](docs/litellm-primer.md).
 
 To change the code instead, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Install
+
+Packages exist for Debian 13, Ubuntu 24.04 and 26.04, Fedora 45 and openSUSE Leap 16.1, on x86-64
+and arm64 (such as a Raspberry Pi with a 64-bit system). They contain everything, including Python.
+On Windows, macOS and other systems, [run the proxy from its source code](docs/run-from-source.md).
+
+Download two files from the [latest release](https://github.com/synapse-overload/litellm-foundry/releases/latest)
+into an empty directory, `foundry-local-proxy` and `foundry-local-proxy-runtime`, both for your system:
+
+| System | x86-64 | arm64 |
+| --- | --- | --- |
+| Debian, Ubuntu | `…_amd64.deb` | `…_arm64.deb` |
+| Fedora, openSUSE | `….x86_64.rpm` | `….aarch64.rpm` |
+
+Then install both from that directory:
+
+```sh
+sudo apt install ./foundry-local-proxy*.deb                              # Debian, Ubuntu
+sudo dnf install ./foundry-local-proxy*.rpm                              # Fedora
+sudo zypper install --allow-unsigned-rpm ./foundry-local-proxy*.rpm      # openSUSE
+```
+
+The packages are not signed. To check a download, run `sha256sum --check --ignore-missing SHA256SUMS`
+with the `SHA256SUMS` file of the same release.
+
+This adds the `foundry-local-proxy` command and a system service, which starts with the machine once
+it is [set up](#set-up-a-machine).
+
+- **Upgrade:** install the files of a newer release the same way. Settings and keys stay, and a
+  running service restarts. If the release still needs the runtime you have, only the small
+  `foundry-local-proxy` file is needed.
+- **Remove:** remove both packages with `apt`, `dnf` or `zypper`. The keys and settings stay in
+  `/var/lib/foundry-local-proxy` until you delete that directory; `apt purge` deletes it for you.
+
 ## Bootstrap a fresh subscription
 
-Clone this repository and work from its root. Install [uv](https://docs.astral.sh/uv/)
-(0.13.15+), and GitHub Copilot CLI or Codex CLI. Azure CLI is not needed.
+Skip this if you have a Foundry account with models.
 
-Replace the placeholders below. The second command [signs in](#sign-in-to-azure). The first
+Replace the placeholders below. The first command [signs in](#sign-in-to-azure). The first
 deployment in a subscription also registers two resource providers, `Microsoft.CognitiveServices`
 and `Microsoft.Network`. That takes subscription-level permission; without it, ask a subscription
 owner to register them under **Resource providers** in the Azure portal.
 
 ```sh
-uv sync --locked
-uv run foundry login
-uv run foundry deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral
+sudo foundry-local-proxy login
+sudo foundry-local-proxy deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral
 ```
 
 The default deploys **no models**. It creates an `AIServices` account whose public
 endpoint only allows one public IPv4 (`--public-ip IP`, or detected via ipify). The
 separate VNet/NSG does not protect that endpoint. The account name must be globally
-unique. The equivalent using Azure CLI directly:
+unique.
 
-```sh
-az group create --subscription SUB --name RG --location francecentral
-az bicep build --file foundry_local_proxy/data/main.bicep --stdout
-az deployment group create --subscription SUB --resource-group RG --mode Incremental --template-file foundry_local_proxy/data/main.bicep --parameters foundryName=ACCOUNT allowedPublicIp=IP location=francecentral
-```
-
-To include models, add one of these to `uv run foundry deploy`:
+To include models, add one of these to `deploy`:
 
 - `--max-quota` deploys the four pinned `GlobalStandard` model versions in
   [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json) at their largest
@@ -57,54 +88,85 @@ To include models, add one of these to `uv run foundry deploy`:
 - `--capacity N` uses a fixed capacity.
 
 Azure can still reject a deployment if availability changes after the check, and ARM
-deployments are not atomic. With direct Bicep, set `modelCapacity=N`, or the per-alias
-`modelCapacities` object in a parameters file. An account-only deployment in incremental
-mode leaves existing models in place.
+deployments are not atomic. An account-only deployment leaves existing models in place.
 
-Once the account has a healthy Azure OpenAI deployment with Responses API support, select
-it, sync its catalog and launch Copilot. For Codex, replace the last command with
-[configuring the profile](#use-a-foundry-profile-in-codex-cli).
+Once the account has a healthy Azure OpenAI deployment with Responses API support,
+[set up the machine](#set-up-a-machine).
 
-```sh
-uv run foundry target --subscription SUB --resource-group RG --name ACCOUNT
-uv run foundry sync-deployments
-uv run proxy launch
-```
-
-`proxy launch` uses a separate Copilot home, `.copilot-local` (or `--home PATH`), which may
-prompt for GitHub sign-in, and a temporary provider file, proxy key and loopback port. It
-checks the model list without inference before starting Copilot. When Copilot exits, it
-stops only its own proxy and removes its temporary files. On Windows it supports native
-Copilot CLI and standard npm installations. Pass Copilot options after `--`:
-`uv run proxy launch -- --model litellm/astra`.
-
-To export a standalone **key-free** LiteLLM YAML file, which the launcher does not need,
-use `render-config` (create `.local` first if needed). It also syncs the snapshot; warnings
-and progress go to stderr. The file references `FOUNDRY_BASE_URL`, `AZURE_API_KEY` and
-`LITELLM_MASTER_KEY` instead of containing their values.
+## Set up a machine
 
 ```sh
-uv run foundry render-config --subscription SUB --resource-group RG --name ACCOUNT > .local/litellm.yaml
+sudo foundry-local-proxy setup
 ```
 
-## Use an existing deployment with your regular Copilot home
+It asks for what it cannot find out itself, usually only the port:
 
-Install [uv](https://docs.astral.sh/uv/) (0.13.15 or newer) and GitHub Copilot CLI with
-saved-provider support (tested with 1.0.125). On Windows or Linux, run these commands from
-the checkout root in your usual signed-in terminal, without old `COPILOT_HOME`,
-`COPILOT_OFFLINE` or provider environment overrides. Use separate checkouts on Windows and
-Linux/WSL: a `.venv` is not portable between operating systems.
+1. how to [sign in to Azure](#sign-in-to-azure), if you are not signed in;
+2. the subscription and the account, if there is more than one;
+3. the port on which the proxy listens;
+4. whether to admit this machine in the account's firewall, if it is not admitted yet.
 
-```text
-uv sync --locked
-uv run foundry setup
-uv run proxy configure
-uv run proxy
+It shows a summary before it changes anything. Then it saves the account's key, its deployments
+and limits, the port and a new local proxy key in the [state directory](#where-files-are-kept), and
+starts the service. You can run it again at any time; an existing local proxy key is kept.
+
+**Then admit each person who uses the proxy**, including yourself, and have them sign in again:
+
+```sh
+sudo usermod -aG foundry-proxy-users "$USER"
 ```
 
-[`foundry setup`](#set-up-a-machine) signs in to Azure, selects the account and saves what the
-proxy needs. After that, configuration and startup work offline. When a deployment changes, run
-[`foundry sync-deployments`](#sync-deployments-from-azure).
+Members of this group can use the proxy, but cannot read the Azure key or change the configuration.
+Check the model list, which runs no billable inference:
+
+```sh
+foundry-local-proxy check
+```
+
+The service is an ordinary systemd service: `sudo systemctl restart foundry-local-proxy` restarts
+it, and `sudo journalctl -u foundry-local-proxy` shows its log.
+
+### Without questions
+
+For scripts, containers and images, after `login` or with a
+[service principal](#sign-in-to-azure). Every flag is required, and all missing ones are listed at
+once:
+
+```sh
+sudo foundry-local-proxy setup --non-interactive --subscription SUB --resource-group RG --name ACCOUNT --port 4000 --firewall update
+```
+
+`--firewall update` adds this machine's public address and leaves other rules alone; with
+`--old-ip IP` it replaces that address. `--firewall keep` changes nothing in Azure.
+
+**Without an Azure sign-in on that machine**, copy the snapshot from the `foundry-deployments`
+directory of a machine that has synced the account, `/var/lib/foundry-local-proxy/.local/foundry-deployments`:
+
+```sh
+sudo foundry-local-proxy setup --endpoint https://ACCOUNT.openai.azure.com --key-file FILE --snapshot SNAPSHOT.json --port 4000
+```
+
+`--key-file -` reads the Azure key from standard input. There is no flag for the key itself,
+because other users of the machine could see it. The account's firewall must already admit the
+machine.
+
+**In a container without systemd**, run the proxy in the foreground with `foundry-local-proxy start`
+after the setup. It only listens on `127.0.0.1`, so the clients must run in the same container.
+
+## Use the models in Copilot CLI
+
+Install GitHub Copilot CLI with saved-provider support (tested with 1.0.125). Run these commands in
+your usual signed-in terminal, without `sudo`, and without old `COPILOT_HOME`, `COPILOT_OFFLINE` or
+provider environment overrides:
+
+```sh
+foundry-local-proxy configure
+copilot
+```
+
+In `/model`, pick a Foundry model or any GitHub model your plan offers. Only Foundry models
+need the proxy. To start one session on a specific deployment, use
+`copilot --model litellm/terra`.
 
 `configure` adds the available proxy models to your normal `~/.copilot/providers.json`,
 without any keys. It does not sign in, deploy, change defaults or rewrite an active session.
@@ -113,23 +175,10 @@ entries. It never prunes or replaces one either: if a sync retires a model or ch
 underlying model ID, remove just that `litellm` model entry and rerun `configure`. Don't
 edit the provider list concurrently.
 
-`uv run proxy` is short for `uv run proxy start` and stays in the foreground; stop it with
-Ctrl+C. In a **second terminal**, optionally check the model list (no billable inference),
-then launch Copilot:
+When a deployment changes in Azure, [sync the deployments](#sync-deployments-from-azure).
 
-```text
-uv run proxy check
-copilot
-```
-
-In `/model`, pick a Foundry model or any GitHub model your plan offers. Only Foundry models
-need the proxy. To start one session on a specific deployment, use
-`copilot --model litellm/terra`.
-
-**Running alongside another proxy:** use `--port 4001` (or another free port)
-on every `proxy` subcommand that talks to it or points a client at it:
-`configure`, `start`, `check` and `status`. The default is the port saved by `foundry setup`,
-or else `127.0.0.1:4000`.
+**Another port:** the commands use the port saved by `setup`, or else `4000`. To talk to another
+proxy, add `--port` to `configure`, `check` and `status`.
 
 **Reusing an existing local key:** `--existing-proxy-key FILE` makes `start` serve with the
 key that an already-open session's provider reads, without creating or replacing it.
@@ -138,32 +187,20 @@ key that an already-open session's provider reads, without creating or replacing
 
 ## Use a Foundry profile in Codex CLI
 
-Install Codex CLI (tested with 0.179.0) on `PATH`. With a
-[selected account](#optional-azure-operations) and a synced deployment
-snapshot, run from the checkout root:
+Install Codex CLI (tested with 0.179.0) on `PATH`. Then, without `sudo`:
 
 ```sh
-uv run proxy configure --client codex
-uv run proxy start
-```
-
-In a second terminal, run `codex --profile foundry`. Codex may report that profiles use
-embedded mode rather than its shared background server; this does not affect the proxy.
-
-If the proxy is already running, skip `start`. For a non-default port, use
-the same `--port` on `configure`, `start` and `check`. For example, to use
-an existing proxy on `127.0.0.1:55555` and start on the `astra` deployment:
-
-```sh
-uv run proxy configure --client codex --port 55555 --default-model astra
-uv run proxy check --port 55555
+foundry-local-proxy configure --client codex
 codex --profile foundry
 ```
 
-Use `/model` to switch deployments, or `codex --profile foundry --model terra`
-to pick one for a session. Use the deployment alias, not `litellm/terra`.
-Without `--default-model`, configuration keeps the previous profile default
-if still available, otherwise it picks the first alias alphabetically.
+Codex may report that profiles use embedded mode rather than its shared background server; this
+does not affect the proxy.
+
+To start on a certain deployment, add `--default-model astra` to `configure`. Use `/model` to switch
+deployments, or `codex --profile foundry --model terra` to pick one for a session. Use the
+deployment alias, not `litellm/terra`. Without `--default-model`, configuration keeps the previous
+profile default if still available, otherwise it picks the first alias alphabetically.
 
 `configure` writes `foundry.config.toml` and `foundry.models.json` under `CODEX_HOME`
 (default `~/.codex`) and leaves `config.toml` and sign-in alone:
@@ -171,7 +208,7 @@ if still available, otherwise it picks the first alias alphabetically.
 - **Separate profile:** Codex loads a custom model catalog **instead of** its built-in
   list, so the change is opt-in.
 - **Key:** the [provider's auth command](https://developers.openai.com/codex/config-advanced/#custom-model-providers)
-  reads the local `.secrets/proxy.key` created by `start`, or the file passed to
+  reads the [local proxy key](#credentials-and-configuration), or the file passed to
   `configure --existing-proxy-key`. Neither key is copied into the profile.
 - **Links:** `CODEX_HOME` may be a symbolic link, but the two generated files may not.
 - **Model metadata:** works offline, from `codex debug models --bundled` for matching base
@@ -179,11 +216,10 @@ if still available, otherwise it picks the first alias alphabetically.
 - **Web search:** a new profile turns it off (`web_search = "disabled"`). You can change that
   line in `foundry.config.toml`.
 
-After a deployment sync, restart the proxy, rerun `configure --client codex` with your port,
-and reopen Codex; this also removes retired aliases. Rerun it after moving the checkout or
-updating Codex, too. A refresh preserves your saved model choices and other settings. If the
-generated provider or catalog was edited, or one file is missing, move both files aside
-first. `proxy launch` is Copilot-only.
+After a deployment sync, rerun `configure --client codex` and reopen Codex; this also removes
+retired aliases. Rerun it after updating Codex, too. A refresh preserves your saved model choices
+and other settings. If the generated provider or catalog was edited, or one file is missing, move
+both files aside first.
 
 ## Rate limits
 
@@ -201,10 +237,13 @@ is not enough, the client sees one of these:
 | The text alone exceeds the deployment's whole TPM | HTTP 413 `request_exceeds_tpm_budget` | Shorten the conversation, or use a deployment with more capacity |
 | The text alone exceeds the model's context window | HTTP 400 `context_length_exceeded` | Shorten the conversation; the proxy never does that itself |
 
-While the proxy runs, `uv run proxy status` shows each deployment's limits, usage,
+While the proxy runs, `foundry-local-proxy status` shows each deployment's limits, usage,
 queue and counters. The wait limit, retries, queue size and more can be set in
 [`litellm.policy.yaml`](foundry_local_proxy/data/litellm.policy.yaml), which lists
-the defaults. [Rate limiting, diagnostics and telemetry](docs/rate-limiting.md)
+the defaults. The packages install it in
+`/usr/lib/foundry-local-proxy/lib/python3.15/site-packages/foundry_local_proxy/data`; restart the
+service after a change, and keep a copy, because an upgrade replaces the file.
+[Rate limiting, diagnostics and telemetry](docs/rate-limiting.md)
 explains the behavior, the counters, and how to record local performance data. If 429s start
 right after a key change, check the key first: LiteLLM
 [briefly blocks a deployment](docs/litellm-primer.md#4-router-choosing-a-deployment) that
@@ -220,23 +259,22 @@ rejected it.
   2. `AZURE_OPENAI_BASE_URL` and `AZURE_OPENAI_API_KEY`, **as a pair** if either is set;
   3. `foundry.json`, `foundry.env.ps1`, then `foundry.env.sh` in `.secrets`. The two old
      script files are read as data, never executed.
-- The [Foundry CLI](#optional-azure-operations) saves the selected account, endpoint and key
-  together in a private `foundry.json`; it never rewrites an explicit file or environment
+- [`setup` and the Azure commands](#optional-azure-operations) save the selected account, endpoint and key
+  together in a private `foundry.json`; they never rewrite an explicit file or environment
   override. Older JSON files with just `endpoint` and `api_key` still work. Restart the proxy
   after switching accounts or refreshing a key.
-- A symbolic link is followed only when named with `--credentials`; the proxy and `foundry`
-  refuse one in place of a saved credentials file.
+- A symbolic link is followed only when named with `--credentials`; the proxy and the Azure
+  commands refuse one in place of a saved credentials file.
 - The key is sent only to the endpoint's own origin: when an HTTP redirect leads to another
   scheme, host or port, the proxy removes `api-key`, `Authorization`, `x-api-key` and
   `Ocp-Apim-Subscription-Key`. It does not follow a redirect of a WebSocket connection at all.
 
 **Local proxy key**
 
-- The first start generates a **separate local** `.secrets/proxy.key`, reused on restart.
+- `setup`, or the first start, generates a **separate local** `.secrets/proxy.key`, reused on restart.
   Copilot's provider configuration contains a command that reads only this key, not the
   Azure key.
-- Keep the checkout somewhere only trusted users can write. If you move it, remove the old
-  `litellm` provider entries and rerun `configure` so the key path is correct.
+- Only members of `foundry-proxy-users` can read it.
 
 **Behavior**
 
@@ -264,94 +302,61 @@ enabling this setup.
 
 ## Optional Azure operations
 
-`uv run foundry` manages the Azure account used by this checkout. It does not change VS Code,
-Azure CLI's default subscription, or the proxy's local key. To select an existing account,
+`foundry-local-proxy` also manages the Azure account behind the proxy. It does not change VS Code,
+Azure CLI's default subscription, or the proxy's local key. To switch to another existing account,
 [sign in](#sign-in-to-azure) and run the first command below. This **reads** the account's keys; it
 does not deploy, rename or regenerate anything.
 
 ```sh
-uv run foundry target --subscription SUBSCRIPTION_ID --resource-group GROUP --name RESOURCE
-uv run foundry target
+sudo foundry-local-proxy target --subscription SUBSCRIPTION_ID --resource-group GROUP --name RESOURCE
+sudo foundry-local-proxy target
 ```
 
 The second command shows the saved subscription, group and account without contacting Azure
 or revealing a key. To switch accounts in the same group, `--name NEW_RESOURCE` is enough;
-otherwise pass the full target. Then restart the proxy. With the same model aliases, clients
-need no reconfiguration.
+otherwise pass the full target. Then [sync the deployments](#sync-deployments-from-azure) and restart
+the service. With the same model aliases, clients need no reconfiguration.
 
-### Set up a machine
-
-`uv run foundry setup` asks for what it cannot find out itself, usually only the port:
-
-1. how to [sign in to Azure](#sign-in-to-azure), if you are not signed in;
-2. the subscription and the account, if there is more than one;
-3. the port on which the proxy listens;
-4. whether to admit this machine in the account's firewall, if it is not admitted yet.
-
-Messages name the command `foundry-local-proxy`, which offers every subcommand of `foundry` and
-`proxy`; in a checkout, all three work.
-
-It shows a summary before it changes anything. Then it saves the account's key, its deployments
-and limits, the port and a new local proxy key in the [state directory](#where-files-are-kept).
-You can run it again at any time; an existing local proxy key is kept.
-
-**Without questions**, for scripts, containers and images, after `foundry login` or with a service
-principal. Every flag is required, and all missing ones are listed at once:
-
-```sh
-uv run foundry setup --non-interactive --subscription SUB --resource-group RG --name ACCOUNT --port 4000 --firewall update
-```
-
-`--firewall update` adds this machine's public address and leaves other rules alone; with
-`--old-ip IP` it replaces that address. `--firewall keep` changes nothing in Azure.
-
-**Without an Azure sign-in on that machine**, copy the snapshot from the
-`.local/foundry-deployments` directory of a machine that has synced the account:
-
-```sh
-uv run foundry setup --endpoint https://ACCOUNT.openai.azure.com --key-file FILE --snapshot SNAPSHOT.json --port 4000
-```
-
-`--key-file -` reads the Azure key from standard input. There is no flag for the key itself,
-because other users of the machine could see it. The account's firewall must already admit the
-machine.
+These commands change the configuration of the whole machine, so they need `sudo`.
 
 ### Sign in to Azure
 
-The `foundry` commands that contact Azure need a sign-in; the proxy itself does not, because it
-only uses the saved model key.
+The commands that contact Azure need a sign-in, and `setup` offers one. The proxy itself does not,
+because it only uses the saved model key.
 
 | Situation | Command |
 | --- | --- |
-| Any machine, also over SSH: enter a code in a browser on another device | `uv run foundry login` |
-| This machine has a browser; also for security keys and single sign-on | `uv run foundry login --method browser` |
-| An Azure virtual machine with a managed identity | `uv run foundry login --method managed-identity` |
+| Any machine, also over SSH: enter a code in a browser on another device | `sudo foundry-local-proxy login` |
+| This machine has a browser; also for security keys and single sign-on | `sudo foundry-local-proxy login --method browser` |
+| An Azure virtual machine with a managed identity | `sudo foundry-local-proxy login --method managed-identity` |
 | A guest account, or an account in several organizations | add `--tenant TENANT_ID` |
-| Sign out | `uv run foundry logout` |
+| Sign out | `sudo foundry-local-proxy logout` |
 
 Your organization may block device codes; use the browser then. The sign-in is saved in the
 private `.secrets/azure-login.json`. It can manage everything that your Azure account can, so
 sign out on a machine that you do not keep.
 
-Two others work without `foundry login`: a service principal in `AZURE_CLIENT_ID`,
+Two others work without `login`: a service principal in `AZURE_CLIENT_ID`,
 `AZURE_TENANT_ID` and `AZURE_CLIENT_SECRET` (or `AZURE_CLIENT_CERTIFICATE_PATH`), which takes
-precedence, and an existing `az login`, which is used when nothing was saved.
+precedence, and an existing `az login`, which is used when nothing was saved. `sudo` passes on
+neither: name the variables in `sudo --preserve-env=AZURE_CLIENT_ID,AZURE_TENANT_ID,AZURE_CLIENT_SECRET`,
+and run `az login` as root.
 
 ### Operations
 
 | Operation on the selected account | Command |
 | --- | --- |
-| Refresh the local upstream key **without rotating** | `uv run foundry credentials` |
-| Switch the local credential to an existing slot | `uv run foundry credentials --slot key2` |
-| **Regenerate** one Azure key and refresh the local copy | `uv run foundry rotate-key --slot key1 --yes` |
-| Update the firewall to this machine's current public IPv4 | `uv run foundry firewall` |
-| Adopt an existing firewall rule on first use | `uv run foundry firewall --old-ip PREVIOUS_PUBLIC_IPV4` |
-| Allow this machine too, next to the rules of others | `uv run foundry firewall --keep-existing` |
-| Read deployment models, versions, and rate limits into the local proxy snapshot | `uv run foundry sync-deployments` |
-| Report unallocated quota (not remaining TPM this minute) | `uv run foundry quotas --region francecentral --deployment-type GlobalStandard --json` |
-| **Deploy an account without models** | `uv run foundry deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral` |
-| **Deploy an account and four models at their largest preflighted capacity** | `uv run foundry deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral --max-quota` |
-| Export key-free LiteLLM YAML from the current Azure deployments | `uv run foundry render-config` |
+| Refresh the local upstream key **without rotating** | `sudo foundry-local-proxy credentials` |
+| Switch the local credential to an existing slot | `sudo foundry-local-proxy credentials --slot key2` |
+| **Regenerate** one Azure key and refresh the local copy | `sudo foundry-local-proxy rotate-key --slot key1 --yes` |
+| Update the firewall to this machine's current public IPv4 | `sudo foundry-local-proxy firewall` |
+| Adopt an existing firewall rule on first use | `sudo foundry-local-proxy firewall --old-ip PREVIOUS_PUBLIC_IPV4` |
+| Allow this machine too, next to the rules of others | `sudo foundry-local-proxy firewall --keep-existing` |
+| Read deployment models, versions, and rate limits into the local proxy snapshot | `sudo foundry-local-proxy sync-deployments` |
+| Report unallocated quota (not remaining TPM this minute) | `sudo foundry-local-proxy quotas --region francecentral --deployment-type GlobalStandard --json` |
+| **Deploy an account without models** | `sudo foundry-local-proxy deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral` |
+| **Deploy an account and four models at their largest preflighted capacity** | `sudo foundry-local-proxy deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral --max-quota` |
+| Export key-free LiteLLM YAML from the current Azure deployments | `sudo foundry-local-proxy render-config` |
 
 **Quotas:** omit `--region` for discovery, or repeat `--region` or `--model` to filter. Without
 a selected account, pass `--subscription`.
@@ -362,7 +367,7 @@ a selected account, pass `--subscription`.
 2. Run `rotate-key --slot key1 --yes`. It leaves `key2` valid and saves the new `key1` privately.
 3. Restart the proxy when ready to use it.
 
-After an interrupted or ambiguous rotation, run `uv run foundry credentials --slot key1` to
+After an interrupted or ambiguous rotation, run `sudo foundry-local-proxy credentials --slot key1` to
 refresh from Azure; do **not** regenerate again just to recover. Without `--slot`,
 `credentials` keeps a matching local key, otherwise it uses `key1`.
 
@@ -408,7 +413,7 @@ failures print a general message.
 
 | Reason | Codes | What to do |
 | --- | --- | --- |
-| Quota exhausted | `InsufficientQuota`, `QuotaExceeded` | Free quota by lowering other deployments, or request an increase in the Azure AI Foundry portal under **Management center > Quota** for the subscription and region. `uv run foundry quotas --deployment-type GlobalStandard` shows what is unallocated. |
+| Quota exhausted | `InsufficientQuota`, `QuotaExceeded` | Free quota by lowering other deployments, or request an increase in the Azure AI Foundry portal under **Management center > Quota** for the subscription and region. `sudo foundry-local-proxy quotas --deployment-type GlobalStandard` shows what is unallocated. |
 | Model or capacity not available here | `SkuNotAvailable`, `DeploymentModelNotSupported`; preflight: version not listed, or no regional capacity | Deploy in another region with `--location`, or choose another model or version in [`foundry-models.json`](foundry_local_proxy/data/foundry-models.json). |
 | Capacity not allowed | `InvalidResourceProperties` when its message names a capacity; preflight: no valid size fits | Use a capacity within the model's minimum, maximum and step. `--max-quota` picks the largest valid one; with `--capacity N`, N must satisfy those limits. |
 | Azure data missing or inconsistent | preflight only | Check that the [Azure sign-in](#sign-in-to-azure) has access to the subscription and that the region name is right, then rerun. |
@@ -420,16 +425,16 @@ Azure's raw messages or request details, and nothing about the failure is saved.
 ### Sync deployments from Azure
 
 ```sh
-uv run foundry sync-deployments
-uv run proxy
+sudo foundry-local-proxy sync-deployments
+sudo systemctl restart foundry-local-proxy
 ```
 
 The sync reads the selected account and changes neither Azure resources nor
 local credentials. It reports what Azure returned and which routes changed since the previous
 sync. With a legacy credentials file, pass `--subscription`, `--resource-group` and `--name`;
 there is no need to switch credentials first. The key-free snapshot is saved under
-`.local/foundry-deployments` and applied when the proxy restarts. Then rerun `proxy configure`
-to add new routes to Copilot CLI, or `proxy configure --client codex` to refresh the Foundry
+`.local/foundry-deployments` and applied when the proxy restarts. Then rerun `configure`
+to add new routes to Copilot CLI, or `configure --client codex` to refresh the Foundry
 profile.
 
 - **Snapshot:** startup never contacts Azure's management plane, but needs a snapshot for the
@@ -456,19 +461,18 @@ profile.
 | What | Flag | Environment variable | Default |
 | --- | --- | --- | --- |
 | **State:** keys, the Azure sign-in, the selected account, the port, snapshots, firewall journals, telemetry | `--state-dir DIR` on every command | `FOUNDRY_PROXY_STATE_DIR` | see below |
-| **Runtime:** the generated LiteLLM configuration, deleted on exit | `--runtime-dir DIR` on `proxy start` | `FOUNDRY_PROXY_RUNTIME_DIR` | the system's temporary directory |
-| **Copilot's provider list** | `proxy configure --providers-file FILE` | `COPILOT_PROVIDERS_CONFIG`, `COPILOT_HOME` | `~/.copilot` |
+| **Runtime:** the generated LiteLLM configuration, deleted on exit | `--runtime-dir DIR` on `start` | `FOUNDRY_PROXY_RUNTIME_DIR` | the system's temporary directory |
+| **Copilot's provider list** | `configure --providers-file FILE` | `COPILOT_PROVIDERS_CONFIG`, `COPILOT_HOME` | `~/.copilot` |
 | **Codex profile and catalog** | | `CODEX_HOME` | `~/.codex` |
-| **`proxy launch` session** | `--home DIR` | | `.copilot-local` in the state directory |
 
 A flag wins over its variable. The two `FOUNDRY_PROXY_` variables must hold absolute paths. Every
-command, including `proxy configure`, must use the same state directory, which the variable makes
+command, including `configure`, must use the same state directory, which the variable makes
 easy. Keep it on storage that survives a restart. The runtime directory can be a `tmpfs`.
 
-By default, a checkout keeps its state in its own directories: keys are in
-`.secrets`, and snapshots, firewall journals and telemetry are in `.local`. A copy
-installed from the wheel never writes next to its code, which an upgrade replaces.
-It keeps the same two directories under:
+The packages keep the state in `/var/lib/foundry-local-proxy`, shared by the service and everyone who
+uses it: keys are in `.secrets`, and snapshots, firewall journals and telemetry are in `.local`.
+[Running from the source code](docs/run-from-source.md) uses the same two directories in the
+checkout. A copy installed from the Python wheel keeps them under:
 
 - Linux and macOS: `$XDG_STATE_HOME/foundry-local-proxy`, by default
   `~/.local/state/foundry-local-proxy`.

@@ -33,7 +33,7 @@ own budget, queue and counters, so one full queue never holds up another.
   claim the same capacity, and replaced by Azure's reported usage when the response
   completes. The whole reservation is kept for a response without usage, a client
   that disconnects mid-stream, a timeout or a server error, because Azure may have
-  used it. It still stops counting after 61 seconds, although `proxy status` lists it
+  used it. It still stops counting after 61 seconds, although `foundry-local-proxy status` lists it
   as active until the request ends, or for 30 minutes if nothing reports its end.
 - **Azure's headers.** The `x-ratelimit-*` headers of a response adjust the budget
   before any capacity it frees goes to a waiting request; an older response never
@@ -128,7 +128,7 @@ headers, as external traffic.
 
 ## Diagnostics
 
-`uv run proxy status` prints each deployment's configured and effective limits, local
+`foundry-local-proxy status` prints each deployment's configured and effective limits, local
 and Azure-reported remaining capacity, queue depth and wait times, active reservations,
 estimator accuracy, and counters such as 429 kinds, cancellations and continuations. It
 takes the same `--port` and `--existing-proxy-key` options as `check`. Local usage
@@ -147,52 +147,36 @@ covers `window_seconds` (61).
 A refusal by LiteLLM's own [limit on parallel Chat calls](litellm-primer.md#6-rate-limits) can
 also appear as an upstream 429.
 
-`proxy start` logs refusals and 429s as JSON on stderr. Set
+The proxy logs refusals and 429s as JSON on stderr. Set
 `FOUNDRY_ADMISSION_LOG_LEVEL` before starting it to log more: `INFO` adds requests that
 had to queue and their admission, `DEBUG` also those admitted at once and every
 settlement. Logs and diagnostics contain counts and codes only, never prompts or keys.
 
-### A proxy started by `proxy launch`
-
-`launch` discards its proxy's output, so there is no log at any level. To read one, use
-`proxy start` with your
-[regular Copilot home](../README.md#use-an-existing-deployment-with-your-regular-copilot-home).
-`proxy status` works from another terminal while Copilot is running. It needs the port
-that `launch` prints as `LiteLLM ready at 127.0.0.1:PORT`, and the session's temporary
-key, in the `foundry-session-ID` directory of its home (`.copilot-local`, or the
-`--home` directory):
-
-```text
-uv run proxy status --port PORT --existing-proxy-key .copilot-local/foundry-session-ID/proxy.key
-```
+For the service, set it with `sudo systemctl edit foundry-local-proxy`, as shown for telemetry below,
+and read the log with `sudo journalctl -u foundry-local-proxy`.
 
 ## Local performance telemetry
 
-Telemetry is off by default. To record a run, set the variable in the shell that starts
-the proxy, with `proxy start` or `proxy launch`. On Linux or macOS:
+Telemetry is off by default. To record the service, run `sudo systemctl edit foundry-local-proxy`,
+add these lines, and restart it with `sudo systemctl restart foundry-local-proxy`:
 
-```sh
-export FOUNDRY_TELEMETRY=1
-uv run proxy start
+```ini
+[Service]
+Environment=FOUNDRY_TELEMETRY=1
 ```
 
-In PowerShell:
+To stop recording, remove the lines the same way and restart it.
 
-```powershell
-$env:FOUNDRY_TELEMETRY = '1'
-uv run proxy start
-```
+When you [run from the source code](run-from-source.md), set the variable in the shell that starts the
+proxy instead: `export FOUNDRY_TELEMETRY=1`, or `$env:FOUNDRY_TELEMETRY = '1'` in PowerShell.
 
-To stop recording, remove it before starting the next proxy: `unset FOUNDRY_TELEMETRY`,
-or `Remove-Item Env:FOUNDRY_TELEMETRY` in PowerShell.
-
-Read the data from another terminal, without credentials or Azure calls:
+Read the data without credentials or Azure calls. Only the service and root can read the recordings:
 
 ```text
-uv run proxy watch --by-deployment --last 15m
-uv run proxy stats --last 24h --by-deployment --compare-runs
-uv run proxy report --last 7d --by-deployment --compare-runs
-uv run proxy replay --margin 0.10 --output-scale 0.5
+sudo foundry-local-proxy watch --by-deployment --last 15m
+sudo foundry-local-proxy stats --last 24h --by-deployment --compare-runs
+sudo foundry-local-proxy report --last 7d --by-deployment --compare-runs
+sudo foundry-local-proxy replay --margin 0.10 --output-scale 0.5
 ```
 
 `watch` refreshes every five seconds until interrupted. `report` writes a standalone
@@ -209,7 +193,7 @@ direct Azure calls.
   segments older than 14 days (`FOUNDRY_TELEMETRY_DAYS` accepts 1–365) are deleted at
   startup and daily. Exported reports are not.
 - **Losses:** a full queue or disk error drops events rather than blocking requests;
-  `proxy status` counts them in `telemetry.dropped`. A forced shutdown may lose pending
+  `status` counts them in `telemetry.dropped`. A forced shutdown may lose pending
   events.
 
 Start with **queued utilization**, the blocking reason and reservation pressure. Low
@@ -220,7 +204,7 @@ changing policy.
 ## Response outcomes
 
 The proxy also names what each response was. This is observation only: it never changes
-what a client receives, a retry or a charge. The counters are always in `proxy status`;
+what a client receives, a retry or a charge. The counters are always in `foundry-local-proxy status`;
 with telemetry on, each completed request also gets `result`, `failure` and
 `partial_output` fields, and `proxy stats` and `proxy report` add a `Results` line.
 Records from earlier versions have no result and are left out of it.
