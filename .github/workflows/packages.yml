@@ -92,5 +92,13 @@ jobs:
           cd dist
           # The tag has to name the version in pyproject.toml, which was built.
           test -f "mintweir_${TAG#v}-1_amd64.deb"
+          # Names without a version, so that the README's links to the latest
+          # release always work. The packages know their own versions.
+          for file in *; do
+            mv -- "$file" "$(sed -E \
+              -e 's/^(mintweir(-runtime)?)_[^_]+_/\1_/' \
+              -e 's/^(mintweir(-runtime)?)-[0-9][^-]*-[0-9]+\./\1./' <<< "$file")"
+          done
+          test "$(ls | wc -l)" = 8
           sha256sum -- * > SHA256SUMS
           gh release create "$TAG" --draft --verify-tag --generate-notes --title "$TAG" ./*
