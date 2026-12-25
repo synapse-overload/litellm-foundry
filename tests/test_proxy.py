@@ -470,7 +470,7 @@ class ProxyTests(unittest.TestCase):
             with self.subTest(path=path):
                 original = path.read_bytes()
                 changed = (
-                    original.replace(b":4000/v1", b":4010/v1")
+                    original.replace(b":55555/v1", b":4010/v1")
                     if path == profile
                     else original + b"\n"
                 )
@@ -667,7 +667,7 @@ class ProxyTests(unittest.TestCase):
         with patch.object(proxy, "start", return_value=17) as start:
             self.assertEqual(proxy.main([]), 17)
 
-        start.assert_called_once_with(4000, None, None)
+        start.assert_called_once_with(55555, None, None)
 
     def test_managed_launch_uses_isolated_state_checks_proxy_and_cleans_up(self):
         credentials = self.seed_catalog(deployment("astra"))

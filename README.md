@@ -136,7 +136,7 @@ For scripts, containers and images, after `login` or with a
 once:
 
 ```sh
-sudo mintweir setup --non-interactive --subscription SUB --resource-group RG --name ACCOUNT --port 4000 --firewall update
+sudo mintweir setup --non-interactive --subscription SUB --resource-group RG --name ACCOUNT --port 55555 --firewall update
 ```
 
 `--firewall update` adds this machine's public address and leaves other rules alone; with
@@ -146,7 +146,7 @@ sudo mintweir setup --non-interactive --subscription SUB --resource-group RG --n
 directory of a machine that has synced the account, `/var/lib/mintweir/.local/foundry-deployments`:
 
 ```sh
-sudo mintweir setup --endpoint https://ACCOUNT.openai.azure.com --key-file FILE --snapshot SNAPSHOT.json --port 4000
+sudo mintweir setup --endpoint https://ACCOUNT.openai.azure.com --key-file FILE --snapshot SNAPSHOT.json --port 55555
 ```
 
 `--key-file -` reads the Azure key from standard input. There is no flag for the key itself,
@@ -180,7 +180,7 @@ edit the provider list concurrently.
 
 When a deployment changes in Azure, [sync the deployments](#sync-deployments-from-azure).
 
-**Another port:** the commands use the port saved by `setup`, or else `4000`. To talk to another
+**Another port:** the commands use the port saved by `setup`, or else `55555`. To talk to another
 proxy, add `--port` to `configure`, `check` and `status`.
 
 **Reusing an existing local key:** `--existing-proxy-key FILE` makes `start` serve with the
