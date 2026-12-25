@@ -13,6 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
+foundry-local-proxy = "foundry_local_proxy.cli:main"
 proxy = "foundry_local_proxy.proxy:main"
 foundry = "foundry_local_proxy.foundry:main"
 

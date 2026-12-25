@@ -1,7 +1,12 @@
-"""The few choices that setup saves for the commands and the service."""
+"""The few choices, none of them secret, that the commands share.
+
+Users of a system-wide proxy cannot read the credentials, so the endpoint is
+repeated here: it tells them which deployment snapshot belongs to the proxy.
+"""
 
 import json
 from pathlib import Path
+from typing import Any
 
 from . import paths
 from .private_files import _reject_links, atomic_write
@@ -13,8 +18,8 @@ def settings_path() -> Path:
     return paths.state_root() / ".local" / "settings.json"
 
 
-def saved_port() -> int:
-    """Return the port that setup saved, or the default.
+def _read() -> dict[str, Any]:
+    """Return the saved settings, or none if nothing was saved.
 
     A damaged file is an error: silently serving on another port would leave
     the configured clients without a proxy.
@@ -22,16 +27,43 @@ def saved_port() -> int:
     path = settings_path()
     try:
         _reject_links(path)
-        port = json.loads(path.read_text(encoding="utf-8"))["port"]
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return DEFAULT_PORT
-    except KeyError, TypeError, ValueError:
-        port = None
+        return {}
+    except ValueError:
+        data = None
 
+    if not isinstance(data, dict):
+        raise _invalid()
+    return data
+
+
+def _invalid() -> ValueError:
+    return ValueError(
+        f"Invalid settings in {settings_path()}; run 'foundry-local-proxy setup' again."
+    )
+
+
+def saved_port() -> int:
+    """Return the port that setup saved, or the default."""
+    port = _read().get("port", DEFAULT_PORT)
     if type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError(f"Invalid settings in {path}; run 'foundry setup' again.")
+        raise _invalid()
     return port
 
 
-def save_port(port: int) -> None:
-    atomic_write(settings_path(), json.dumps({"port": port}) + "\n")
+def saved_endpoint() -> str:
+    """Return the endpoint of the account that the proxy uses."""
+    endpoint = _read().get("endpoint")
+    if not isinstance(endpoint, str):
+        raise _invalid()
+    return endpoint
+
+
+def save(**changes: int | str) -> None:
+    """Change some settings and keep the others, replacing a damaged file."""
+    try:
+        current = _read()
+    except ValueError:
+        current = {}
+    atomic_write(settings_path(), json.dumps(current | changes) + "\n")

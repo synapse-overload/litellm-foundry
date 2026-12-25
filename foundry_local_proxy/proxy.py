@@ -23,7 +23,7 @@ from typing import Any
 
 import yaml
 
-from . import paths, settings, telemetry_replay, telemetry_report
+from . import paths, settings, system_state, telemetry_replay, telemetry_report
 from .foundry_deployments import effective_config
 from .foundry_models import pinned_model
 from .foundry_proxy_server import STATUS_PATH
@@ -140,7 +140,12 @@ def models_for(config: dict[str, Any]) -> dict[str, str]:
 
 def catalog(credentials: Path | None = None) -> dict[str, str]:
     """Return the routes the proxy would serve for these credentials."""
-    endpoint, _ = azure_credentials(credentials)
+    try:
+        endpoint, _ = azure_credentials(credentials)
+    except PermissionError:
+        # A user of the system-wide proxy, who may not read the Azure key.
+        endpoint = settings.saved_endpoint()
+
     config, _ = effective_config(paths.POLICY, paths.state_root(), endpoint)
     return models_for(config)
 
@@ -363,6 +368,8 @@ def write_config(directory: str | Path, config: dict[str, Any]) -> Path:
 def _set_proxy_runtime(environment: dict[str, str], key: str) -> None:
     environment.update(LITELLM_MASTER_KEY=key, LITELLM_RUST_FIRST="false")
     environment.pop("_LITELLM_GATEWAY_SUPERVISED", None)
+    # Only this process may report to systemd.
+    environment.pop("NOTIFY_SOCKET", None)
 
 
 @contextmanager
@@ -399,6 +406,33 @@ def _server_arguments(config_path: Path, port: int) -> list[str]:
     ]
 
 
+def _report_readiness(process: subprocess.Popen[bytes], port: int) -> None:
+    """Tell systemd when the proxy accepts connections, if systemd asked.
+
+    A unit of the type "notify" is started only then, so that what depends on
+    it, and the person who started it, do not meet a closed port.
+    """
+    if sys.platform != "win32":
+        address = os.environ.get("NOTIFY_SOCKET")
+        if not address:
+            return
+
+        while process.poll() is None:
+            try:
+                with socket.create_connection((HOST, port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            return
+
+        # A leading "@" stands for the null byte of an abstract socket.
+        if address.startswith("@"):
+            address = "\0" + address[1:]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notification:
+            notification.sendto(b"READY=1", address)
+
+
 def start(port: int, credentials: Path | None, existing_key: Path | None = None) -> int:
     """Run LiteLLM in the foreground and return its exit status."""
     config, environment = prepare_proxy(credentials)
@@ -418,6 +452,7 @@ def start(port: int, credentials: Path | None, existing_key: Path | None = None)
         ]
         process = subprocess.Popen(command, env=environment, cwd=paths.IMPORT_ROOT)
         try:
+            _report_readiness(process, port)
             return process.wait()
         finally:
             stop_proxy(process)
@@ -687,9 +722,14 @@ def stop_proxy(process: subprocess.Popen[bytes]) -> None:
 # --- Command line -------------------------------------------------------------
 
 
-def _parser() -> argparse.ArgumentParser:
+def command_help(program: str) -> dict[str, str]:
+    """Return each command with its one-line description."""
+    return paths.command_help(_parser(program))
+
+
+def _parser(program: str = "proxy") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="proxy",
+        prog=program,
         description=__doc__,
         epilog="With no arguments, start the proxy on the default port.",
     )
@@ -749,8 +789,8 @@ def _parser() -> argparse.ArgumentParser:
             "--port",
             type=int,
             help=(
-                "loopback port (default: the one saved by 'foundry setup', or "
-                f"{settings.DEFAULT_PORT})"
+                "loopback port (default: the one saved by "
+                f"'foundry-local-proxy setup', or {settings.DEFAULT_PORT})"
             ),
         )
     for command in commands.choices.values():
@@ -760,7 +800,14 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def _explain(error: Exception, command: str) -> str:
+    """Describe an error, with the way to get access that a user lacks."""
+    if isinstance(error, PermissionError) and system_state.in_use():
+        return system_state.use_advice(command)
+    return str(error)
+
+
+def main(argv: list[str] | None = None, *, program: str = "proxy") -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
     # Everything after "launch ... --" belongs to Copilot, not to this parser.
@@ -769,7 +816,7 @@ def main(argv: list[str] | None = None) -> int:
         split = argv.index("--")
         argv, copilot_args = argv[:split], argv[split + 1 :]
 
-    parser = _parser()
+    parser = _parser(program)
     args = parser.parse_args(argv or ["start"])
 
     try:
@@ -777,7 +824,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "port", 0) is None:
             args.port = settings.saved_port()
     except (OSError, ValueError) as error:
-        parser.error(str(error))
+        parser.error(_explain(error, args.command))
 
     lowest_port = 0 if args.command == "launch" else 1
     if hasattr(args, "port") and not lowest_port <= args.port <= 65535:
@@ -806,7 +853,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             check(args.port, args.existing_proxy_key, args.credentials)
     except (OSError, ValueError, HTTPException, yaml.YAMLError) as error:
-        print(f"Error: {error}", file=sys.stderr)
+        print(f"Error: {_explain(error, args.command)}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

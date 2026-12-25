@@ -7,6 +7,8 @@ from pathlib import Path
 import sys
 import tempfile
 
+from . import system_state
+
 
 def _reject_links(path: Path) -> None:
     """Refuse a path that passes through a symbolic link or Windows junction."""
@@ -33,6 +35,8 @@ def atomic_write(path: Path, text: str, *, replace: bool = True) -> None:
     with tempfile.TemporaryDirectory(prefix=".private-", dir=path.parent) as directory:
         source = Path(directory) / "content"
         _write_new_file(source, text)
+
+        system_state.share(source, path)
 
         # Check once more immediately before publishing.
         _reject_links(checked)

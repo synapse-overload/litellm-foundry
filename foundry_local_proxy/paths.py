@@ -121,6 +121,16 @@ def _directory(value: str) -> Path:
     return Path(value).expanduser().absolute()
 
 
+def command_help(parser: argparse.ArgumentParser) -> dict[str, str]:
+    """Return a parser's subcommands with their one-line descriptions."""
+    (commands,) = (
+        action
+        for action in parser._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    return {choice.dest: choice.help or "" for choice in commands._choices_actions}
+
+
 def add_state_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--state-dir",

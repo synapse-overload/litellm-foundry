@@ -13,6 +13,7 @@ from . import (
     foundry_setup,
     foundry_sync,
     paths,
+    system_state,
 )
 from .foundry_azure import FoundryError
 
@@ -41,9 +42,14 @@ def add_target_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def parser() -> argparse.ArgumentParser:
-    """Build the ``foundry`` command line."""
-    root = argparse.ArgumentParser(prog="foundry", description=__doc__)
+def command_help(program: str) -> dict[str, str]:
+    """Return each command with its one-line description."""
+    return paths.command_help(parser(program))
+
+
+def parser(program: str = "foundry") -> argparse.ArgumentParser:
+    """Build the command line for the account commands."""
+    root = argparse.ArgumentParser(prog=program, description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
 
     # Creation order is the order in --help.
@@ -220,8 +226,8 @@ def _add_quota_arguments(quota_parser: argparse.ArgumentParser) -> None:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    command_line = parser()
+def main(argv: list[str] | None = None, *, program: str = "foundry") -> int:
+    command_line = parser(program)
     args = command_line.parse_args(argv)
 
     try:
@@ -232,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args.handler(args)
     except (FoundryError, OSError) as error:
+        if isinstance(error, PermissionError) and system_state.in_use():
+            error = PermissionError(system_state.NEEDS_ROOT)
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0

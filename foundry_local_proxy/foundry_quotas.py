@@ -26,7 +26,7 @@ def quotas(args: argparse.Namespace) -> None:
         if target is None:
             raise FoundryError(
                 "Specify --subscription or select a Foundry account with "
-                "'foundry target'."
+                "'foundry-local-proxy target'."
             )
         args.subscription = target.subscription
 

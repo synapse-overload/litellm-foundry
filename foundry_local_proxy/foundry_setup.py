@@ -19,6 +19,7 @@ from . import (
     paths,
     proxy,
     settings,
+    system_state,
 )
 from .foundry_account import Target
 from .foundry_azure import FoundryError
@@ -53,6 +54,8 @@ class OfflinePlan:
 
 def setup(args: argparse.Namespace) -> None:
     """Collect the choices, then configure this machine."""
+    system_state.require_root()
+
     if args.non_interactive or _is_offline(args):
         plan = plan_from_flags(args)
     else:
@@ -179,7 +182,8 @@ def apply(plan: Plan) -> None:
         except (FoundryError, OSError) as error:
             raise FoundryError(
                 "Everything except the Azure firewall is configured. Fix this "
-                f"problem, then run 'foundry firewall --keep-existing': {error}"
+                "problem, then run 'foundry-local-proxy firewall --keep-existing': "
+                f"{error}"
             ) from None
         print(f"The Azure firewall admits this machine's address, {address}.")
 
@@ -227,7 +231,7 @@ def read_key(source: str) -> str:
 
 
 def _save_local(port: int) -> None:
-    settings.save_port(port)
+    settings.save(port=port)
     try:
         proxy.proxy_key(proxy.default_key_path(), create=True)
     except ValueError as error:
@@ -235,12 +239,29 @@ def _save_local(port: int) -> None:
 
 
 def _report(port: int) -> None:
+    program = "foundry-local-proxy"
+    if system_state.in_use():
+        print("\nStarting the service; this can take a minute...", flush=True)
+        started = system_state.restart_service()
+        print(
+            f"Setup is complete. The proxy {'listens' if started else 'will listen'} "
+            f"on {proxy.base_url(port)}."
+        )
+        if not started:
+            print(f"systemd is not running here; start it with '{program} start'.")
+        print(
+            "Everyone who should use it needs to join the group "
+            f"{system_state.CLIENT_GROUP} and sign in again, and then runs "
+            f"'{program} configure' to add the models to Copilot CLI."
+        )
+        return
+
     print(
         f"\nSetup is complete. The proxy will listen on {proxy.base_url(port)}.\n"
         f"Its files are in {paths.state_root()}; clients authenticate with the "
         "key in .secrets/proxy.key there.\n"
-        "Start it with 'proxy start', then add the models to Copilot CLI with "
-        "'proxy configure'."
+        "Start it with 'foundry-local-proxy start', then add the models to "
+        "Copilot CLI with 'foundry-local-proxy configure'."
     )
 
 

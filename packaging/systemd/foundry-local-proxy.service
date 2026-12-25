@@ -1,0 +1,55 @@
+[Unit]
+Description=Foundry local proxy
+Documentation=https://github.com/synapse-overload/litellm-foundry
+Wants=network-online.target
+After=network-online.target
+# Before "foundry-local-proxy setup" there is nothing to serve.
+ConditionPathExists=/var/lib/foundry-local-proxy/.secrets/foundry.json
+
+[Service]
+# The proxy reports when it accepts requests. LiteLLM can take over a minute to
+# load on a small computer.
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=5min
+TimeoutStopSec=20
+KillMode=mixed
+Restart=on-failure
+RestartSec=10
+
+ExecStart=/usr/bin/foundry-local-proxy start
+Environment=FOUNDRY_PROXY_STATE_DIR=/var/lib/foundry-local-proxy
+Environment=FOUNDRY_PROXY_RUNTIME_DIR=/run/foundry-local-proxy
+Environment=HOME=/run/foundry-local-proxy
+RuntimeDirectory=foundry-local-proxy
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# The account can read the model key, but not the Azure sign-in, and can change
+# none of its configuration. Only telemetry, if enabled, is written.
+User=foundry-local-proxy
+Group=foundry-local-proxy
+SupplementaryGroups=foundry-proxy-users
+ReadWritePaths=-/var/lib/foundry-local-proxy/.local/telemetry
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

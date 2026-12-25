@@ -5,7 +5,7 @@ from contextlib import AbstractContextManager
 import json
 from typing import Any
 
-from . import foundry_account, foundry_azure
+from . import foundry_account, foundry_azure, settings
 from .foundry_azure import FoundryError
 from .private_files import atomic_write, exclusive_lock
 from .upstream_credentials import (
@@ -95,6 +95,7 @@ def publish_credentials(
         }
     try:
         atomic_write(foundry_account.credentials_path(), json.dumps(data) + "\n")
+        settings.save(endpoint=endpoint)
     except OSError:
         raise FoundryError("Could not publish local Foundry credentials.") from None
 
@@ -109,7 +110,8 @@ def target_command(args: argparse.Namespace) -> None:
     target = foundry_account.selected_target(foundry_account.read_json_credentials())
     if target is None:
         raise FoundryError(
-            "No Foundry account selected; supply the account flags to 'foundry target'."
+            "No Foundry account selected; supply the account flags to "
+            "'foundry-local-proxy target'."
         )
     print(target)
 
@@ -154,7 +156,7 @@ def rotate_key(args: argparse.Namespace) -> None:
         if active is None:
             raise FoundryError(
                 "Cannot match the local upstream key to this account. "
-                "Run 'foundry credentials' for the account before rotating."
+                "Run 'foundry-local-proxy credentials' for the account before rotating."
             )
 
         slot = args.slot
@@ -194,7 +196,7 @@ def rotate_key(args: argparse.Namespace) -> None:
         except FoundryError:
             raise FoundryError(
                 f"Could not complete rotation of {slot}; Azure may have changed it. "
-                "Run 'foundry credentials' for the same account "
+                "Run 'foundry-local-proxy credentials' for the same account "
                 f"(optionally with --slot {slot}) to refresh without regenerating "
                 "again."
             ) from None

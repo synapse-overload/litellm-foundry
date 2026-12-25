@@ -93,7 +93,9 @@ def deploy(args: argparse.Namespace) -> None:
         )
 
     print(f"Deployed Foundry target: {target}\nPermitted public IP: {public_ip}")
-    print("Use 'foundry target' with the deployed account flags to select it.")
+    print(
+        "Use 'foundry-local-proxy target' with the deployed account flags to select it."
+    )
 
 
 def register_providers(subscription: str) -> None:

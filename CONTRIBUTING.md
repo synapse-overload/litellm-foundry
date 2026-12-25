@@ -17,6 +17,30 @@ The README and [docs/rate-limiting.md](docs/rate-limiting.md) are for users. Upd
 same change that alters what a user sees or types; put reasons, evidence and internals in the
 documents above.
 
+## The system-wide installation
+
+The deb and RPM packages will install the files in `packaging/systemd`. They run the proxy as a
+system service, from `/var/lib/foundry-local-proxy`, under its own account.
+
+| File in the state directory | Who can read it, besides root |
+| --- | --- |
+| `.secrets/foundry.json`, the Azure key | the service |
+| `.secrets/proxy.key`, the port and endpoint, the deployment snapshot | the service and members of `foundry-proxy-users` |
+| `.secrets/azure-login.json`, the Azure sign-in, and everything else | nobody |
+
+- **Root owns the configuration.** The service can write only its telemetry, so a fault in the
+  proxy cannot change its own settings or reach the Azure sign-in. Only root runs `setup`.
+- **`private_files.atomic_write` sets the access** before a file appears, using the list in
+  `system_state.py`. A new shared file must be added there; anything else stays private to root.
+- **The service never changes the firewall.** That needs the Azure sign-in, which it cannot read.
+- **`Type=notify`:** the proxy tells systemd when its port accepts connections. LiteLLM can take
+  over half a minute to load on a small computer.
+- **Containers** without systemd run the same `setup`, then `foundry-local-proxy start` in the
+  foreground.
+
+`systemd-analyze security --offline=true packaging/systemd/foundry-local-proxy.service` rates the
+unit's sandbox.
+
 ## Source control and local checks
 
 Commit the Bicep template, Python package, LiteLLM configuration, and `uv.lock`.
