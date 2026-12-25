@@ -5,7 +5,7 @@ Guidance for AI (artificial intelligence) coding agents and human contributors.
 
 ## What this is
 
-A local, authenticated LiteLLM proxy that makes Azure AI Foundry model
+MintWeir: a local, authenticated LiteLLM proxy that makes Azure AI Foundry model
 deployments selectable in GitHub Copilot CLI and Codex CLI, plus
 commands that manage the Azure account behind it. See [README.md](README.md).
 
@@ -13,39 +13,39 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 
 | Path | Contents |
 | --- | --- |
-| `foundry_local_proxy/proxy.py` | `proxy` command: configure clients, run and check the proxy, launch Copilot |
-| `foundry_local_proxy/proxy_codex.py` | opt-in Codex profile and deployment catalog |
-| `foundry_local_proxy/foundry.py` | `foundry` command line: argument parsing and dispatch |
-| `foundry_local_proxy/foundry_account.py` | selected account and Azure identity, shared by the commands |
-| `foundry_local_proxy/foundry_{deploy,keys,quotas,sync}.py` | one command group each |
-| `foundry_local_proxy/foundry_firewall.py` | IP rule replacement and the deployment journal |
-| `foundry_local_proxy/foundry_setup.py`, `foundry_local_proxy/foundry_setup_screens.py` | the `setup` command: flags and what it configures; its terminal questions |
-| `foundry_local_proxy/cli.py` | `foundry-local-proxy`, the one command that the packages install: every subcommand of `foundry` and `proxy` |
-| `foundry_local_proxy/settings.py` | the port and endpoint that setup saves, readable by users of a system-wide proxy |
-| `foundry_local_proxy/system_state.py` | who may read each file of a system-wide installation, and restarting its service |
+| `mintweir/proxy.py` | `proxy` command: configure clients, run and check the proxy, launch Copilot |
+| `mintweir/proxy_codex.py` | opt-in Codex profile and deployment catalog |
+| `mintweir/foundry.py` | `foundry` command line: argument parsing and dispatch |
+| `mintweir/foundry_account.py` | selected account and Azure identity, shared by the commands |
+| `mintweir/foundry_{deploy,keys,quotas,sync}.py` | one command group each |
+| `mintweir/foundry_firewall.py` | IP rule replacement and the deployment journal |
+| `mintweir/foundry_setup.py`, `mintweir/foundry_setup_screens.py` | the `setup` command: flags and what it configures; its terminal questions |
+| `mintweir/cli.py` | `mintweir`, the one command that the packages install: every subcommand of `foundry` and `proxy` |
+| `mintweir/settings.py` | the port and endpoint that setup saves, readable by users of a system-wide proxy |
+| `mintweir/system_state.py` | who may read each file of a system-wide installation, and restarting its service |
 | `packaging/systemd/` | the service, its account and its directories, for the deb and RPM packages |
 | `packaging/build.py`, `packaging/scripts/` | builds the runtime and application packages; what they run when installed and removed |
 | `packaging/test-install.sh` | installs, uses and removes the packages; for disposable systems only |
-| `foundry_local_proxy/foundry_azure.py` | the only place that sends Azure management requests: retries, paging, errors |
-| `foundry_local_proxy/foundry_login.py` | Azure sign-in: saved, service principal or Azure CLI; the `login` and `logout` commands |
-| `foundry_local_proxy/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |
-| `foundry_local_proxy/foundry_deployments.py`, `foundry_local_proxy/foundry_capacity.py` | deployment snapshot and capacity preflight |
-| `foundry_local_proxy/foundry_models.py` | reads the pinned models and what each can do |
-| `foundry_local_proxy/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
-| `foundry_local_proxy/foundry_redirects.py` | keeps Azure credentials from following a redirect to another origin (wraps httpx; fails at startup if httpx changed) |
-| `foundry_local_proxy/foundry_websockets.py` | refuses WebSocket clients, and WebSocket redirects on LiteLLM's own connections to Azure (fails at startup if websockets changed) |
-| `foundry_local_proxy/foundry_backoff.py` | LiteLLM integration of admission: dispatch, retries, callbacks |
-| `foundry_local_proxy/foundry_response.py` | typed decisions: retry actions, response outcomes and failure classes; what may be resent (429, a proven pre-stream 503) and what never is |
-| `foundry_local_proxy/foundry_outcomes.py` | bounded outcome and failure labels, the once-per-request observation; no LiteLLM imports |
-| `foundry_local_proxy/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |
-| `foundry_local_proxy/foundry_counting.py` | bounded worker threads that count large request bodies |
-| `foundry_local_proxy/foundry_budget.py`, `foundry_local_proxy/foundry_estimate.py`, `foundry_local_proxy/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
-| `foundry_local_proxy/upstream_credentials.py` | which files hold the upstream credentials and what makes them usable, for the proxy and the commands |
-| `foundry_local_proxy/private_files.py` | atomic private writes, link checks and file locks, for keys and other state |
-| `foundry_local_proxy/telemetry.py`, `foundry_local_proxy/telemetry_writer.py` | opt-in observations of requests, and the background writer of their private files |
-| `foundry_local_proxy/telemetry_report.py`, `foundry_local_proxy/telemetry_replay.py` | the `stats`, `watch`, `report` and `replay` commands |
-| `foundry_local_proxy/paths.py` | where the bundled files are and where state is kept; no other module builds these paths |
-| `foundry_local_proxy/data/` | files shipped in the wheel: `main.bicep` with its compiled `main.json`, the pinned `foundry-models.json`, and the LiteLLM policy |
+| `mintweir/foundry_azure.py` | the only place that sends Azure management requests: retries, paging, errors |
+| `mintweir/foundry_login.py` | Azure sign-in: saved, service principal or Azure CLI; the `login` and `logout` commands |
+| `mintweir/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |
+| `mintweir/foundry_deployments.py`, `mintweir/foundry_capacity.py` | deployment snapshot and capacity preflight |
+| `mintweir/foundry_models.py` | reads the pinned models and what each can do |
+| `mintweir/foundry_proxy_server.py` | proxy entry point: one worker, status route, request wrapper |
+| `mintweir/foundry_redirects.py` | keeps Azure credentials from following a redirect to another origin (wraps httpx; fails at startup if httpx changed) |
+| `mintweir/foundry_websockets.py` | refuses WebSocket clients, and WebSocket redirects on LiteLLM's own connections to Azure (fails at startup if websockets changed) |
+| `mintweir/foundry_backoff.py` | LiteLLM integration of admission: dispatch, retries, callbacks |
+| `mintweir/foundry_response.py` | typed decisions: retry actions, response outcomes and failure classes; what may be resent (429, a proven pre-stream 503) and what never is |
+| `mintweir/foundry_outcomes.py` | bounded outcome and failure labels, the once-per-request observation; no LiteLLM imports |
+| `mintweir/foundry_admission.py` | per-deployment queue, reservations, settings and diagnostics |
+| `mintweir/foundry_counting.py` | bounded worker threads that count large request bodies |
+| `mintweir/foundry_budget.py`, `mintweir/foundry_estimate.py`, `mintweir/foundry_ratelimit.py` | window accounting, token estimates, rate-limit headers; no LiteLLM imports |
+| `mintweir/upstream_credentials.py` | which files hold the upstream credentials and what makes them usable, for the proxy and the commands |
+| `mintweir/private_files.py` | atomic private writes, link checks and file locks, for keys and other state |
+| `mintweir/telemetry.py`, `mintweir/telemetry_writer.py` | opt-in observations of requests, and the background writer of their private files |
+| `mintweir/telemetry_report.py`, `mintweir/telemetry_replay.py` | the `stats`, `watch`, `report` and `replay` commands |
+| `mintweir/paths.py` | where the bundled files are and where state is kept; no other module builds these paths |
+| `mintweir/data/` | files shipped in the wheel: `main.bicep` with its compiled `main.json`, the pinned `foundry-models.json`, and the LiteLLM policy |
 | `README.md`, `docs/rate-limiting.md` | for users: setup and daily use; limits, counters, settings and telemetry |
 | `docs/run-from-source.md` | for users without a package: running from a checkout with `uv` |
 | `docs/litellm-primer.md` | for both: the LiteLLM concepts used here, and what the proxy overrides |
@@ -89,8 +89,8 @@ The earliest commits predate this rule.
 
 - Prefer readable over compact: blank lines between steps, named intermediate
   values, small functions, and docstrings that say why.
-- Tests never call Azure. Patch `foundry_local_proxy.foundry_azure.request`, and patch
-  `foundry_local_proxy.paths.state_root` to redirect files to a temporary directory.
+- Tests never call Azure. Patch `mintweir.foundry_azure.request`, and patch
+  `mintweir.paths.state_root` to redirect files to a temporary directory.
 - Never print or log keys or tokens. Pass `sensitive=True` for an Azure request whose
   response holds keys or account details.
 

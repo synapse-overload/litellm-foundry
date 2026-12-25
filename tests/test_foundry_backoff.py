@@ -31,9 +31,9 @@ with patch.dict("os.environ", {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     )
     from litellm.types.router import RouterRateLimitError
 
-    from foundry_local_proxy import foundry_backoff as backoff
-    from foundry_local_proxy import foundry_budget, foundry_proxy_server
-    from foundry_local_proxy.foundry_admission import AdmissionSettings
+    from mintweir import foundry_backoff as backoff
+    from mintweir import foundry_budget, foundry_proxy_server
+    from mintweir.foundry_admission import AdmissionSettings
 
 from tests.fakes import FakeClock, settle
 

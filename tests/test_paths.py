@@ -12,7 +12,7 @@ from typing import override
 import unittest
 from unittest.mock import patch
 
-from foundry_local_proxy import foundry, paths, proxy
+from mintweir import foundry, paths, proxy
 
 
 class BundledFileTests(unittest.TestCase):
@@ -67,7 +67,7 @@ class StateRootTests(unittest.TestCase):
         }
 
         with patch.dict(os.environ, environment):
-            expected = self.root / "state" / "foundry-local-proxy"
+            expected = self.root / "state" / "mintweir"
             self.assertEqual(paths.state_root(packages), expected)
 
             # Another project's file must not make site-packages a checkout.
@@ -76,23 +76,19 @@ class StateRootTests(unittest.TestCase):
             self.assertEqual(paths.state_root(packages), expected)
 
     def test_defaults_follow_the_platform(self):
-        self.assertEqual(
-            self.state(), self.home / ".local" / "state" / "foundry-local-proxy"
-        )
+        self.assertEqual(self.state(), self.home / ".local" / "state" / "mintweir")
         self.assertEqual(
             self.state(windows=True),
-            self.home / "AppData" / "Local" / "foundry-local-proxy",
+            self.home / "AppData" / "Local" / "mintweir",
         )
 
     def test_environment_overrides_need_an_absolute_path(self):
         chosen = self.root / "chosen"
 
-        self.assertEqual(
-            self.state(XDG_STATE_HOME=str(chosen)), chosen / "foundry-local-proxy"
-        )
+        self.assertEqual(self.state(XDG_STATE_HOME=str(chosen)), chosen / "mintweir")
         self.assertEqual(
             self.state(windows=True, LOCALAPPDATA=str(chosen)),
-            chosen / "foundry-local-proxy",
+            chosen / "mintweir",
         )
         self.assertEqual(self.state(XDG_STATE_HOME="relative"), self.state())
 
@@ -104,9 +100,7 @@ class StateRootTests(unittest.TestCase):
         link = self.root / "link"
         link.symlink_to(real, target_is_directory=True)
 
-        self.assertEqual(
-            self.state(XDG_STATE_HOME=str(link)), real / "foundry-local-proxy"
-        )
+        self.assertEqual(self.state(XDG_STATE_HOME=str(link)), real / "mintweir")
 
 
 class SettingsTests(unittest.TestCase):

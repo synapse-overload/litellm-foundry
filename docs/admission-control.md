@@ -804,7 +804,7 @@ client). A mid-stream failure arrives wrapped in LiteLLM's
 classified, so a mid-stream 429 is `throttled` and a dropped connection is
 `connection`. The message is never read, because its wording changes and may hold the
 prompt. The order of the rules is their registration order in
-`foundry_local_proxy/foundry_response.py`:
+`mintweir/foundry_response.py`:
 
 | Class | Fields |
 | --- | --- |

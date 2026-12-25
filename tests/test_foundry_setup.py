@@ -16,7 +16,7 @@ from prompt_toolkit.application import Application, create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
-from foundry_local_proxy import (
+from mintweir import (
     foundry,
     foundry_account,
     foundry_azure,
@@ -226,7 +226,7 @@ class FlagTests(SetupTestCase):
             status, output = self.cli(*self.flags("update"))
 
         self.assertEqual(status, 1)
-        self.assertIn("foundry-local-proxy firewall --keep-existing", output)
+        self.assertIn("mintweir firewall --keep-existing", output)
         self.assertIn("refused", output)
         self.assert_configured()
 
@@ -275,7 +275,7 @@ class FlagTests(SetupTestCase):
                     self.assertRaises(SystemExit),
                 ):
                     proxy.main([])
-                self.assertIn("foundry-local-proxy setup", errors.getvalue())
+                self.assertIn("mintweir setup", errors.getvalue())
 
         # Setup itself repairs the file.
         self.assertEqual(self.cli(*self.flags())[0], 0)
@@ -481,12 +481,12 @@ class ScreenTests(SetupTestCase):
         self.azure.accounts = []
         status, output = self.press([PICK])
         self.assertEqual(status, 1)
-        self.assertIn("foundry-local-proxy deploy", output)
+        self.assertIn("mintweir deploy", output)
 
         self.azure.subscriptions = []
         status, output = self.press([])
         self.assertEqual(status, 1)
-        self.assertIn("foundry-local-proxy login --tenant", output)
+        self.assertIn("mintweir login --tenant", output)
 
     def test_an_unknown_public_address_skips_the_firewall(self):
         refused = foundry.FoundryError("offline")

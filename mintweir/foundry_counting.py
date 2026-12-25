@@ -17,8 +17,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
 
-from foundry_local_proxy.foundry_admission import Deployment, Preparation
-from foundry_local_proxy.foundry_estimate import BodyMeasure
+from mintweir.foundry_admission import Deployment, Preparation
+from mintweir.foundry_estimate import BodyMeasure
 
 # Counting a typical agent turn takes tens of milliseconds, so a few workers
 # keep up with many sessions; more would mostly compete for the interpreter.

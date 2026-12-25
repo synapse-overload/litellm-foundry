@@ -182,7 +182,7 @@ def apply(plan: Plan) -> None:
         except (FoundryError, OSError) as error:
             raise FoundryError(
                 "Everything except the Azure firewall is configured. Fix this "
-                "problem, then run 'foundry-local-proxy firewall --keep-existing': "
+                "problem, then run 'mintweir firewall --keep-existing': "
                 f"{error}"
             ) from None
         print(f"The Azure firewall admits this machine's address, {address}.")
@@ -239,7 +239,7 @@ def _save_local(port: int) -> None:
 
 
 def _report(port: int) -> None:
-    program = "foundry-local-proxy"
+    program = "mintweir"
     if system_state.in_use():
         print("\nStarting the service; this can take a minute...", flush=True)
         started = system_state.restart_service()
@@ -260,8 +260,8 @@ def _report(port: int) -> None:
         f"\nSetup is complete. The proxy will listen on {proxy.base_url(port)}.\n"
         f"Its files are in {paths.state_root()}; clients authenticate with the "
         "key in .secrets/proxy.key there.\n"
-        "Start it with 'foundry-local-proxy start', then add the models to "
-        "Copilot CLI with 'foundry-local-proxy configure'."
+        "Start it with 'mintweir start', then add the models to "
+        "Copilot CLI with 'mintweir configure'."
     )
 
 

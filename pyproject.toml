@@ -1,6 +1,6 @@
 [project]
-name = "foundry-local-proxy"
-version = "0.2.0"
+name = "mintweir"
+version = "0.3.0"
 requires-python = ">=3.15.2,<3.16"
 dependencies = [
     "azure-core>=1.41,<2",
@@ -13,9 +13,9 @@ dependencies = [
 ]
 
 [project.scripts]
-foundry-local-proxy = "foundry_local_proxy.cli:main"
-proxy = "foundry_local_proxy.proxy:main"
-foundry = "foundry_local_proxy.foundry:main"
+mintweir = "mintweir.cli:main"
+proxy = "mintweir.proxy:main"
+foundry = "mintweir.foundry:main"
 
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15"]
@@ -78,7 +78,7 @@ addopts = ["--import-mode=importlib"]
 
 [tool.coverage.run]
 branch = true
-source = ["foundry_local_proxy"]
+source = ["mintweir"]
 # Follow child Python processes, such as the LiteLLM runtime probe.
 patch = ["subprocess"]
 
@@ -90,7 +90,7 @@ skip_covered = true
 exclude_also = ['if __name__ == "__main__":']
 
 [tool.mypy]
-files = ["foundry_local_proxy", "tests"]
+files = ["mintweir", "tests"]
 # Name modules from the project root, so that the "tests.*" override matches.
 explicit_package_bases = true
 python_version = "3.15"

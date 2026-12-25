@@ -20,7 +20,7 @@ import websockets
 from websockets.asyncio import client as websocket_client
 from websockets.exceptions import InvalidStatus
 
-from foundry_local_proxy import foundry_websockets
+from mintweir import foundry_websockets
 
 ROOT = Path(__file__).resolve().parents[1]
 PROXY_KEY = "sk-synthetic-local-only"
@@ -205,7 +205,7 @@ class ServerTests(OriginCase):
         self.log = self.enterContext(Path(folder, "log").open("w+", encoding="utf-8"))
         server = subprocess.Popen(
             [
-                *(sys.executable, "-m", "foundry_local_proxy.foundry_proxy_server"),
+                *(sys.executable, "-m", "mintweir.foundry_proxy_server"),
                 *("--config", str(config), "--host", "127.0.0.1", "--port", str(port)),
             ],
             cwd=folder,

@@ -442,12 +442,12 @@ def start(port: int, credentials: Path | None, existing_key: Path | None = None)
 
     with (
         _clean_exit_on_sigterm(),
-        paths.runtime_directory("foundry-proxy-") as directory,
+        paths.runtime_directory("mintweir-") as directory,
     ):
         command = [
             sys.executable,
             "-m",
-            "foundry_local_proxy.foundry_proxy_server",
+            "mintweir.foundry_proxy_server",
             *_server_arguments(write_config(directory, config), port),
         ]
         process = subprocess.Popen(command, env=environment, cwd=paths.IMPORT_ROOT)
@@ -651,7 +651,7 @@ def _spawn_proxy(
     config_path: Path, port: int, environment: dict[str, str]
 ) -> subprocess.Popen[bytes]:
     """Start a silent LiteLLM process in its own process group."""
-    command = [sys.executable, "-m", "foundry_local_proxy.foundry_proxy_server"]
+    command = [sys.executable, "-m", "mintweir.foundry_proxy_server"]
     new_group = 0
 
     if sys.platform == "win32":
@@ -660,7 +660,7 @@ def _spawn_proxy(
         # files (e.g. pywin32).
         bootstrap = (
             "import site, sys; site.addsitedir(sys.argv.pop(1)); "
-            "from foundry_local_proxy.foundry_proxy_server import main; main()"
+            "from mintweir.foundry_proxy_server import main; main()"
         )
         command = [
             sys._base_executable,  # type: ignore[attr-defined]
@@ -790,7 +790,7 @@ def _parser(program: str = "proxy") -> argparse.ArgumentParser:
             type=int,
             help=(
                 "loopback port (default: the one saved by "
-                f"'foundry-local-proxy setup', or {settings.DEFAULT_PORT})"
+                f"'mintweir setup', or {settings.DEFAULT_PORT})"
             ),
         )
     for command in commands.choices.values():

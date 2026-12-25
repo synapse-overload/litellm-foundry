@@ -39,8 +39,8 @@ from litellm.litellm_core_utils.exception_mapping_utils import provider_origin_s
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.types.router import RouterRateLimitError
 
-from foundry_local_proxy.foundry_estimate import get_field as _get
-from foundry_local_proxy.foundry_outcomes import FailureClass, Outcome, Seen, Verdict
+from mintweir.foundry_estimate import get_field as _get
+from mintweir.foundry_outcomes import FailureClass, Outcome, Seen, Verdict
 
 # The most 503 answers one request may replay. They count inside the request's
 # ``max_retries`` as well, and mixed 429/503 sequences never reset either count.

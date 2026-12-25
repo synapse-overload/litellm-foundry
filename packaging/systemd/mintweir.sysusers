@@ -1,0 +1,3 @@
+# The account that runs the proxy, and the group whose members may use it.
+u mintweir - "MintWeir" /var/lib/mintweir
+g mintweir-users -

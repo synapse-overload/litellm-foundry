@@ -1,7 +1,0 @@
-# Root owns the configuration. The 0711 directories can be entered but not
-# listed; each file in them says who may read it (see system_state.py).
-d /var/lib/foundry-local-proxy                            0755 root                root
-d /var/lib/foundry-local-proxy/.secrets                   0711 root                root
-d /var/lib/foundry-local-proxy/.local                     0711 root                root
-d /var/lib/foundry-local-proxy/.local/foundry-deployments 0750 root                foundry-proxy-users
-d /var/lib/foundry-local-proxy/.local/telemetry           0750 foundry-local-proxy foundry-local-proxy

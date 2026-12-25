@@ -12,13 +12,13 @@ import random
 from typing import override
 import unittest
 
-from foundry_local_proxy.foundry_admission import (
+from mintweir.foundry_admission import (
     AdmissionController,
     AdmissionRejected,
     AdmissionSettings,
     Deployment,
 )
-from foundry_local_proxy.foundry_ratelimit import RateLimitHeaders
+from mintweir.foundry_ratelimit import RateLimitHeaders
 from tests.fakes import FakeClock, settle
 from tests.test_foundry_admission import estimate
 

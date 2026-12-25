@@ -86,7 +86,7 @@ jobs:
             "https://github.com/Azure/bicep/releases/download/$VERSION/bicep-linux-x64"
           echo "$SHA256  $bicep" | sha256sum --check
           chmod +x "$bicep"
-          cd foundry_local_proxy/data
+          cd mintweir/data
           "$bicep" build main.bicep --stdout | diff main.json -
 
   wheel:
@@ -118,7 +118,7 @@ jobs:
           installed/bin/foundry --help
           installed/bin/proxy --help
           installed/bin/python - <<'PYTHON'
-          from foundry_local_proxy import paths
+          from mintweir import paths
 
           for path in (paths.TEMPLATE, paths.MODELS, paths.POLICY):
               assert path.is_file(), f"missing from the wheel: {path.name}"

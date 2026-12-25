@@ -9,9 +9,9 @@ operating systems.
 
 ```text
 uv sync --locked
-uv run foundry-local-proxy setup
-uv run foundry-local-proxy configure
-uv run foundry-local-proxy start
+uv run mintweir setup
+uv run mintweir configure
+uv run mintweir start
 ```
 
 What differs from an installed package:
@@ -23,36 +23,36 @@ What differs from an installed package:
 - **State:** keys are in `.secrets` in the checkout; snapshots, firewall journals and telemetry are
   in `.local`. Keep the checkout somewhere only trusted users can write. If you move it, remove the
   old `litellm` provider entries and rerun `configure`, so that the path of the key is correct.
-- **Settings:** edit `foundry_local_proxy/data/litellm.policy.yaml` and `foundry-models.json`
+- **Settings:** edit `mintweir/data/litellm.policy.yaml` and `foundry-models.json`
   in the checkout.
 
 ## Start Copilot with a temporary proxy
 
 ```sh
-uv run foundry-local-proxy launch
+uv run mintweir launch
 ```
 
 `launch` uses a separate Copilot home, `.copilot-local` (or `--home PATH`), which may prompt for
 GitHub sign-in, and a temporary provider file, proxy key and port. It checks the model list without
 inference before starting Copilot. When Copilot exits, it stops only its own proxy and removes its
 temporary files. On Windows it supports native Copilot CLI and standard npm installations. Pass
-Copilot options after `--`: `uv run foundry-local-proxy launch -- --model litellm/astra`.
+Copilot options after `--`: `uv run mintweir launch -- --model litellm/astra`.
 
 It discards its proxy's output, so there is no log. `status` works from another terminal while
 Copilot is running. It needs the port that `launch` prints as `LiteLLM ready at 127.0.0.1:PORT`,
 and the session's temporary key, in the `foundry-session-ID` directory of its home:
 
 ```text
-uv run foundry-local-proxy status --port PORT --existing-proxy-key .copilot-local/foundry-session-ID/proxy.key
+uv run mintweir status --port PORT --existing-proxy-key .copilot-local/foundry-session-ID/proxy.key
 ```
 
 ## Deploy with Azure CLI instead
 
-The equivalent of `foundry-local-proxy deploy`, with Azure CLI and Bicep installed:
+The equivalent of `mintweir deploy`, with Azure CLI and Bicep installed:
 
 ```sh
 az group create --subscription SUB --name RG --location francecentral
-az deployment group create --subscription SUB --resource-group RG --mode Incremental --template-file foundry_local_proxy/data/main.bicep --parameters foundryName=ACCOUNT allowedPublicIp=IP location=francecentral
+az deployment group create --subscription SUB --resource-group RG --mode Incremental --template-file mintweir/data/main.bicep --parameters foundryName=ACCOUNT allowedPublicIp=IP location=francecentral
 ```
 
 Set `modelCapacity=N`, or the per-alias `modelCapacities` object in a parameters file, to include

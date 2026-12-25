@@ -4,8 +4,8 @@ import math
 from typing import Any, override
 import unittest
 
-from foundry_local_proxy import foundry_estimate as estimate_module
-from foundry_local_proxy.foundry_estimate import (
+from mintweir import foundry_estimate as estimate_module
+from mintweir.foundry_estimate import (
     EstimatorSettings,
     TokenEstimator,
     measure_body,

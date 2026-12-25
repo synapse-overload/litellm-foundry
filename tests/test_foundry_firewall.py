@@ -9,9 +9,9 @@ from typing import Any, override
 import unittest
 from unittest import mock
 
-from foundry_local_proxy import foundry, foundry_account, foundry_deploy, paths
-from foundry_local_proxy import foundry_azure as transport
-from foundry_local_proxy import foundry_firewall as firewall
+from mintweir import foundry, foundry_account, foundry_deploy, paths
+from mintweir import foundry_azure as transport
+from mintweir import foundry_firewall as firewall
 
 SUB, GROUP, NAME = (
     "12345678-1234-1234-1234-123456789abc",

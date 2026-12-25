@@ -40,7 +40,7 @@ AZURE_CLI_TIMEOUT = 60
 
 SIGN_IN_ADVICE = (
     "Not signed in to Azure, or the sign-in is no longer accepted. "
-    "Run 'foundry-local-proxy login'."
+    "Run 'mintweir login'."
 )
 
 
@@ -83,9 +83,7 @@ def _read_login() -> dict[str, str] | None:
         or any(not isinstance(value, str) for value in data.values())
         or data["method"] not in METHODS
     ):
-        raise FoundryError(
-            "Cannot read the saved Azure sign-in; run 'foundry-local-proxy login'."
-        )
+        raise FoundryError("Cannot read the saved Azure sign-in; run 'mintweir login'.")
     return data
 
 

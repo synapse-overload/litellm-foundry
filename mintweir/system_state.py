@@ -1,6 +1,6 @@
 """The state of a system-wide installation, and who may read each part of it.
 
-The packages keep it in ``/var/lib/foundry-local-proxy``. Root owns all of it, so
+The packages keep it in ``/var/lib/mintweir``. Root owns all of it, so
 that the service cannot change its own configuration. The service account reads
 the model key, and members of a group read the key of the local proxy. The Azure
 sign-in, which can manage the whole account, stays with root.
@@ -13,10 +13,10 @@ import sys
 
 from . import paths
 
-STATE = Path("/var/lib/foundry-local-proxy")
-SERVICE = "foundry-local-proxy.service"
-SERVICE_GROUP = "foundry-local-proxy"
-CLIENT_GROUP = "foundry-proxy-users"
+STATE = Path("/var/lib/mintweir")
+SERVICE = "mintweir.service"
+SERVICE_GROUP = "mintweir"
+CLIENT_GROUP = "mintweir-users"
 
 # systemd documents this directory as the way to tell that it is running.
 SYSTEMD_RUNNING = Path("/run/systemd/system")

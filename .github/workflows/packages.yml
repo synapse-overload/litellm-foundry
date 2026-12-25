@@ -8,7 +8,7 @@ on:
   pull_request:
     paths:
       - packaging/**
-      - foundry_local_proxy/**
+      - mintweir/**
       - pyproject.toml
       - uv.lock
       - .github/workflows/packages.yml
@@ -91,6 +91,6 @@ jobs:
         run: |
           cd dist
           # The tag has to name the version in pyproject.toml, which was built.
-          test -f "foundry-local-proxy_${TAG#v}-1_amd64.deb"
+          test -f "mintweir_${TAG#v}-1_amd64.deb"
           sha256sum -- * > SHA256SUMS
           gh release create "$TAG" --draft --verify-tag --generate-notes --title "$TAG" ./*

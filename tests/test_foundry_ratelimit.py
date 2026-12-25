@@ -3,8 +3,8 @@ from datetime import UTC, datetime
 from email.utils import format_datetime
 import unittest
 
-from foundry_local_proxy import foundry_ratelimit as ratelimit
-from foundry_local_proxy.foundry_ratelimit import RateLimitHeaders, ThrottleKind
+from mintweir import foundry_ratelimit as ratelimit
+from mintweir.foundry_ratelimit import RateLimitHeaders, ThrottleKind
 
 WALL = 1_800_000_000.0
 

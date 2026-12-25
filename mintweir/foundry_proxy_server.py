@@ -85,7 +85,7 @@ def install_status_route() -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    from foundry_local_proxy.foundry_backoff import admission_status
+    from mintweir.foundry_backoff import admission_status
 
     app = proxy_server.app
     app.add_api_route(
@@ -105,7 +105,7 @@ def flush_telemetry(signum: int, frame: object) -> None:
     uvicorn shuts down on SIGTERM and then raises it again. By default that ends
     the process at once, before ``main`` can stop the writer.
     """
-    from foundry_local_proxy import telemetry_writer
+    from mintweir import telemetry_writer
 
     # Stopping is bounded. A second signal must not enter it again, because the
     # writer's lock would then wait for this same thread.
@@ -125,8 +125,8 @@ def main() -> None:
     from litellm.proxy.proxy_cli import run_server
     from litellm.responses import streaming_iterator
 
-    from foundry_local_proxy import foundry_redirects, foundry_websockets
-    from foundry_local_proxy.foundry_backoff import (
+    from mintweir import foundry_redirects, foundry_websockets
+    from mintweir.foundry_backoff import (
         handler,
         with_backoff,
         with_estimate_mark,
@@ -157,7 +157,7 @@ def main() -> None:
     streaming_iterator._estimate_usage_safely = with_estimate_mark(
         streaming_iterator._estimate_usage_safely
     )
-    from foundry_local_proxy import telemetry_writer
+    from mintweir import telemetry_writer
 
     telemetry_writer.start()
     signal.signal(signal.SIGTERM, flush_telemetry)
