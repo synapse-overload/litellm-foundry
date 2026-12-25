@@ -553,6 +553,21 @@ class CertaintyTests(unittest.TestCase):
                 self.assertGreaterEqual(estimate.input_tokens, 9_000)
                 self.assertEqual(estimate.input_lower_bound(), 0)
 
+    def test_a_schema_inside_an_item_may_use_type_in_its_own_way(self):
+        long = "schema " * 4_000  # 7,000 tokens for the stand-in tokenizer.
+        properties = {
+            "a list of types": {"query": {"type": ["string", "null"]}},
+            "a property named type": {"type": {"type": "string"}},
+        }
+        for name, fields in properties.items():
+            schema = {"type": "object", "description": long, "properties": fields}
+            tools = [{"name": "t", "input_schema": schema}]
+            body = {"input": [{"type": "mcp_list_tools", "tools": tools}]}
+            with self.subTest(name):
+                estimate = self.estimate(body)
+                self.assertGreaterEqual(estimate.input_tokens, 7_000)
+                self.assertEqual(estimate.input_lower_bound(), 0)
+
     def test_text_the_model_reads_is_relied_on_wherever_it_stands(self):
         text = "x" * 40_000  # 10,000 tokens.
         bodies = {

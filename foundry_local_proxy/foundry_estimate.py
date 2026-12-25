@@ -345,6 +345,10 @@ def _walk_item(
 ) -> None:
     """Measure one message, content part, tool call or reasoning item."""
     kind = item.get("type")
+    if not (kind is None or isinstance(kind, str)):
+        # Not an item: in a JSON schema, such as an MCP tool's, "type" may be a
+        # list of types, or a property of that name.
+        kind = ""
     if "role" in item or kind in ("message", "function_call", "function_call_output"):
         measure.items += 1
 
