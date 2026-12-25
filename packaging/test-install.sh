@@ -37,7 +37,11 @@ wait_until_ready() {
     waited=0
     until foundry-local-proxy check >/dev/null 2>&1; do
         waited=$((waited + 1))
-        [ "$waited" -lt 90 ] || fail "the proxy did not become ready"
+        if [ "$waited" -ge 90 ]; then
+            foundry-local-proxy check >&2 || true
+            [ ! -e "$work/log" ] || tail -n 50 "$work/log" >&2
+            fail "the proxy did not become ready"
+        fi
         sleep 1
     done
 }
@@ -72,8 +76,9 @@ if with_systemd; then
     [ "$(ps -o user= -p "$(systemctl show -P MainPID foundry-local-proxy)" | cut -c1-7)" = foundry ] ||
         fail "the service does not run under its own account"
 else
-    # As the service account, whose access the unit would also have.
-    runuser -u foundry-local-proxy -G foundry-proxy-users -- \
+    # With the account and groups of the unit. Without -g, the first group after
+    # -G would replace the account's own, which may read the model key.
+    runuser -u foundry-local-proxy -g foundry-local-proxy -G foundry-proxy-users -- \
         env HOME=/tmp foundry-local-proxy start >"$work/log" 2>&1 &
 fi
 wait_until_ready
