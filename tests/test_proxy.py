@@ -1006,11 +1006,15 @@ class ProxyTests(unittest.TestCase):
             ("litellm_settings", "fallbacks", [{"astra": ["sol"]}]),
         ):
             candidate = yaml.safe_load(yaml.safe_dump(tracked))
-            if isinstance(candidate[section].get(key), dict) and isinstance(
-                value, dict
-            ):
-                value = {**candidate[section][key], **value}
-            candidate[section][key] = value
+            settings = candidate[section]
+            current = settings.get(key)
+
+            # Merge mappings so the policy's other entries stay as tracked.
+            if isinstance(current, dict) and isinstance(value, dict):
+                settings[key] = {**current, **value}
+            else:
+                settings[key] = value
+
             path.write_text(yaml.safe_dump(candidate), encoding="utf-8")
             with (
                 self.subTest(section=section, key=key),
