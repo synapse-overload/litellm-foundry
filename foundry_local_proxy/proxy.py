@@ -23,7 +23,7 @@ from typing import Any
 
 import yaml
 
-from . import paths, telemetry_replay, telemetry_report
+from . import paths, settings, telemetry_replay, telemetry_report
 from .foundry_deployments import effective_config
 from .foundry_models import pinned_model
 from .foundry_proxy_server import STATUS_PATH
@@ -746,7 +746,12 @@ def _parser() -> argparse.ArgumentParser:
         )
     for command in (setup, serve, probe, report):
         command.add_argument(
-            "--port", type=int, default=4000, help="loopback port (default: 4000)"
+            "--port",
+            type=int,
+            help=(
+                "loopback port (default: the one saved by 'foundry setup', or "
+                f"{settings.DEFAULT_PORT})"
+            ),
         )
     for command in commands.choices.values():
         paths.add_state_argument(command)
@@ -769,7 +774,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         paths.apply_arguments(args)
-    except ValueError as error:
+        if getattr(args, "port", 0) is None:
+            args.port = settings.saved_port()
+    except (OSError, ValueError) as error:
         parser.error(str(error))
 
     lowest_port = 0 if args.command == "launch" else 1

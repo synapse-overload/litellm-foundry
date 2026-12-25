@@ -47,6 +47,13 @@ class FoundryError(Exception):
     """An operation failed, with a message that is safe to show to the user."""
 
 
+class SignInRequired(FoundryError):
+    """No sign-in is configured, or Azure no longer accepts it."""
+
+    def __init__(self) -> None:
+        super().__init__(SIGN_IN_ADVICE)
+
+
 def tenant_value(value: str) -> str:
     """Check a tenant ID or domain, which becomes part of the sign-in address."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", value):

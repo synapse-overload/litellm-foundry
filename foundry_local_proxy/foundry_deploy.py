@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import time
 from typing import Any
 
 from . import (
@@ -18,6 +19,10 @@ DEFAULT_LOCATION = "francecentral"
 
 # The name Bicep gives to the first file that a template loads.
 MODELS_VARIABLE = "$fxv#0"
+
+# The template creates resources of these providers.
+RESOURCE_PROVIDERS = ("Microsoft.CognitiveServices", "Microsoft.Network")
+REGISTRATION_POLLS = 120
 
 
 def capacity_value(value: str) -> int:
@@ -40,6 +45,7 @@ def deploy(args: argparse.Namespace) -> None:
     # Before the journal records a request, so that a mistake in the models file
     # does not leave a deployment behind that Azure never received.
     template = deployment_template()
+    register_providers(target.subscription)
 
     journal = foundry_firewall.deployment(
         paths.state_root(),
@@ -88,6 +94,49 @@ def deploy(args: argparse.Namespace) -> None:
 
     print(f"Deployed Foundry target: {target}\nPermitted public IP: {public_ip}")
     print("Use 'foundry target' with the deployed account flags to select it.")
+
+
+def register_providers(subscription: str) -> None:
+    """Enable the resource providers the template needs, once per subscription.
+
+    Someone who may only deploy to one resource group cannot read their state.
+    Then the deployment itself shows whether anything is missing.
+    """
+    for provider in RESOURCE_PROVIDERS:
+        path = f"/subscriptions/{subscription}/providers/{provider}"
+        try:
+            state = _registration_state(path)
+        except foundry_azure.AzureError:
+            continue
+        if state == "Registered":
+            continue
+
+        print(f"Registering {provider} for the subscription...", flush=True)
+        foundry_azure.request(
+            "POST",
+            f"{path}/register",
+            foundry_azure.RESOURCES_API,
+            action=f"register {provider}; ask a subscription owner to do it",
+        )
+        _wait_until_registered(path, provider)
+
+
+def _registration_state(path: str) -> Any:
+    response = foundry_azure.request(
+        "GET",
+        path,
+        foundry_azure.RESOURCES_API,
+        action="read the resource provider",
+    )
+    return response.get("registrationState") if isinstance(response, dict) else None
+
+
+def _wait_until_registered(path: str, provider: str) -> None:
+    for _ in range(REGISTRATION_POLLS):
+        if _registration_state(path) == "Registered":
+            return
+        time.sleep(foundry_azure.POLL_SECONDS)
+    raise FoundryError(f"Azure is still registering {provider}; try again later.")
 
 
 def deployment_target_exists(target: foundry_account.Target) -> tuple[bool, bool]:

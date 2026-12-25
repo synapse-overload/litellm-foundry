@@ -305,6 +305,16 @@ def load_snapshot(root: Path, endpoint: str) -> dict[str, Any] | None:
     return snapshot
 
 
+def check_snapshot_text(text: str, endpoint: str) -> None:
+    """Raise ValueError unless ``text`` is a usable snapshot for the endpoint."""
+    try:
+        _check_snapshot(json.loads(text), endpoint)
+    except KeyError, TypeError, AttributeError, ValueError:
+        raise ValueError(
+            "the snapshot is invalid, outdated, or for another endpoint."
+        ) from None
+
+
 def _check_snapshot(snapshot: Any, endpoint: str) -> None:
     """Raise if the snapshot is malformed or belongs to another endpoint."""
     if (

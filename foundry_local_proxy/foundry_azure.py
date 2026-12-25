@@ -97,7 +97,7 @@ def request(
         response = _send(message, _subscription(path), retries)
         content = response.read()
     except ClientAuthenticationError:
-        raise FoundryError(foundry_login.SIGN_IN_ADVICE) from None
+        raise foundry_login.SignInRequired from None
     except TransportError:
         raise FoundryError(
             f"Could not reach Azure to {action}; check the network connection."
@@ -238,6 +238,11 @@ def _pipeline(subscription: str | None) -> Pipeline[HttpRequest, HttpResponse]:
         BearerTokenCredentialPolicy(credential, foundry_login.SCOPE),
     ]
     return Pipeline(RequestsTransport(), policies)
+
+
+def forget_sign_in() -> None:
+    """Use the sign-in that was just saved instead of the one used so far."""
+    _pipeline.cache_clear()
 
 
 # --- Errors -------------------------------------------------------------------

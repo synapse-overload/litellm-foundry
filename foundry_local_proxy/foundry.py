@@ -10,6 +10,7 @@ from . import (
     foundry_keys,
     foundry_login,
     foundry_quotas,
+    foundry_setup,
     foundry_sync,
     paths,
 )
@@ -26,6 +27,7 @@ def firewall(args: argparse.Namespace) -> None:
         target.name,
         public_ip=args.public_ip,
         old_ip=args.old_ip,
+        keep_existing=args.keep_existing,
     )
     print(f"Confirmed firewall IP for {target}: {ip}")
 
@@ -45,6 +47,9 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
 
     # Creation order is the order in --help.
+    setup_parser = commands.add_parser(
+        "setup", help="configure the proxy on this machine, step by step or by flags"
+    )
     login_parser = commands.add_parser("login", help="sign in to Azure")
     logout_parser = commands.add_parser(
         "logout", help="remove the Azure sign-in saved by login"
@@ -70,8 +75,14 @@ def parser() -> argparse.ArgumentParser:
     firewall_parser.add_argument(
         "--public-ip", help="new public IPv4 (default: discover via ipify.org)"
     )
-    firewall_parser.add_argument(
+    previous = firewall_parser.add_mutually_exclusive_group()
+    previous.add_argument(
         "--old-ip", help="existing host rule to explicitly adopt if none is managed"
+    )
+    previous.add_argument(
+        "--keep-existing",
+        action="store_true",
+        help="add a rule for this machine next to those of other machines",
     )
     sync = commands.add_parser(
         "sync-deployments", help="read Azure deployment metadata for the local proxy"
@@ -83,6 +94,7 @@ def parser() -> argparse.ArgumentParser:
     # Every command that acts on one account takes the same flags. "quotas" only
     # needs a subscription.
     for command in (
+        setup_parser,
         deployment,
         selection,
         credentials_parser,
@@ -96,11 +108,13 @@ def parser() -> argparse.ArgumentParser:
     for command in commands.choices.values():
         paths.add_state_argument(command)
 
+    foundry_setup.add_arguments(setup_parser)
     _add_login_arguments(login_parser)
     _add_deploy_arguments(deployment)
     _add_key_arguments(credentials_parser, rotation)
     _add_quota_arguments(quota_parser)
 
+    setup_parser.set_defaults(handler=foundry_setup.setup)
     login_parser.set_defaults(handler=foundry_login.login)
     logout_parser.set_defaults(handler=foundry_login.logout)
     deployment.set_defaults(handler=foundry_deploy.deploy)

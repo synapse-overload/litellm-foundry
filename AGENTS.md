@@ -19,6 +19,8 @@ commands that manage the Azure account behind it. See [README.md](README.md).
 | `foundry_local_proxy/foundry_account.py` | selected account and Azure identity, shared by the commands |
 | `foundry_local_proxy/foundry_{deploy,keys,quotas,sync}.py` | one command group each |
 | `foundry_local_proxy/foundry_firewall.py` | IP rule replacement and the deployment journal |
+| `foundry_local_proxy/foundry_setup.py`, `foundry_local_proxy/foundry_setup_screens.py` | the `setup` command: flags and what it configures; its terminal questions |
+| `foundry_local_proxy/settings.py` | the port that setup saves |
 | `foundry_local_proxy/foundry_azure.py` | the only place that sends Azure management requests: retries, paging, errors |
 | `foundry_local_proxy/foundry_login.py` | Azure sign-in: saved, service principal or Azure CLI; the `login` and `logout` commands |
 | `foundry_local_proxy/foundry_diagnostics.py` | reasons and recovery steps for deploy and preflight failures |

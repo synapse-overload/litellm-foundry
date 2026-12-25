@@ -116,6 +116,7 @@ class FirewallTests(unittest.TestCase):
         self.enterContext(
             mock.patch.object(transport, "request", side_effect=self.azure)
         )
+        self.enterContext(mock.patch.object(foundry_deploy, "register_providers"))
 
     def update(self, **kwargs):
         return firewall.update(self.root, SUB, GROUP, NAME, **kwargs)
@@ -169,6 +170,31 @@ class FirewallTests(unittest.TestCase):
 
         with self.assertRaises(foundry.FoundryError):
             self.update(public_ip=OLD, old_ip="4.2.2.2")
+
+    def test_a_second_machine_can_add_its_rule_next_to_the_others(self):
+        before = copy.deepcopy(self.azure.acl["ipRules"])
+
+        self.update(public_ip=NEW, keep_existing=True)
+
+        self.assertEqual(self.azure.acl["ipRules"], [*before, {"value": NEW}])
+
+        # From then on only this machine's own rule is replaced.
+        self.update(public_ip="4.4.4.4", keep_existing=True)
+
+        self.assertEqual(self.azure.acl["ipRules"], [*before, {"value": "4.4.4.4"}])
+
+    def test_addresses_already_admitted_are_recognized(self):
+        account = foundry_account.Target(SUB, GROUP, NAME)
+
+        for address, expected in ((OLD, True), ("9.9.9.7", True), (NEW, False)):
+            self.assertIs(firewall.is_allowed(account, address), expected)
+
+        self.azure.acl["defaultAction"] = "Allow"
+        self.assertTrue(firewall.is_allowed(account, NEW))
+
+        self.azure.acl = {"ipRules": []}
+        with self.assertRaises(foundry.FoundryError):
+            firewall.is_allowed(account, NEW)
 
     def test_empty_acl_and_existing_new_rule(self):
         self.azure.acl["ipRules"] = None

@@ -632,6 +632,7 @@ dependencies = [
     { name = "azure-identity" },
     { name = "litellm", extra = ["proxy"] },
     { name = "msal" },
+    { name = "prompt-toolkit" },
     { name = "pyyaml" },
     { name = "tomlkit" },
 ]
@@ -652,6 +653,7 @@ requires-dist = [
     { name = "azure-identity", specifier = ">=1.27.1,<2" },
     { name = "litellm", extras = ["proxy"], specifier = "==1.113.3" },
     { name = "msal", specifier = ">=1.39,<2" },
+    { name = "prompt-toolkit", specifier = ">=3.0.52,<4" },
     { name = "pyyaml", specifier = ">=6.0.5,<7" },
     { name = "tomlkit", specifier = ">=0.15,<1" },
 ]
