@@ -11,7 +11,8 @@ from typing import Any
 from . import paths
 from .private_files import _reject_links, atomic_write
 
-DEFAULT_PORT = 4000
+# High enough to stay clear of the ports that other software commonly uses.
+DEFAULT_PORT = 55555
 
 
 def settings_path() -> Path:

@@ -34,15 +34,15 @@ Packages exist for Debian 13, Ubuntu 24.04 and 26.04, Fedora 45 and openSUSE Lea
 and arm64 (such as a Raspberry Pi with a 64-bit system). They contain everything, including Python.
 On Windows, macOS and other systems, [run the proxy from its source code](docs/run-from-source.md).
 
-Download two files from the [latest release](https://github.com/synapse-overload/mintweir/releases/latest)
-into an empty directory, `mintweir` and `mintweir-runtime`, both for your system:
+Download **both** files for your system. These links always lead to the
+[latest release](https://github.com/synapse-overload/mintweir/releases/latest):
 
 | System | x86-64 | arm64 |
 | --- | --- | --- |
-| Debian, Ubuntu | `…_amd64.deb` | `…_arm64.deb` |
-| Fedora, openSUSE | `….x86_64.rpm` | `….aarch64.rpm` |
+| Debian, Ubuntu | [mintweir_amd64.deb](https://github.com/synapse-overload/mintweir/releases/latest/download/mintweir_amd64.deb)<br>[mintweir-runtime_amd64.deb](https://github.com/synapse-overload/mintweir/releases/latest/download/mintweir-runtime_amd64.deb) | [mintweir_arm64.deb](https://github.com/synapse-overload/mintweir/releases/latest/download/mintweir_arm64.deb)<br>[mintweir-runtime_arm64.deb](https://github.com/synapse-overload/mintweir/releases/latest/download/mintweir-runtime_arm64.deb) |
+| Fedora, openSUSE | [mintweir.x86_64.rpm](https://github.com/synapse-overload/mintweir/releases/latest/download/mintweir.x86_64.rpm)<br>[mintweir-runtime.x86_64.rpm](https://github.com/synapse-overload/mintweir/releases/latest/download/mintweir-runtime.x86_64.rpm) | [mintweir.aarch64.rpm](https://github.com/synapse-overload/mintweir/releases/latest/download/mintweir.aarch64.rpm)<br>[mintweir-runtime.aarch64.rpm](https://github.com/synapse-overload/mintweir/releases/latest/download/mintweir-runtime.aarch64.rpm) |
 
-Then install both from that directory:
+Then install them from the directory they are in:
 
 ```sh
 sudo apt install ./mintweir*.deb                           # Debian, Ubuntu
@@ -50,8 +50,24 @@ sudo dnf install ./mintweir*.rpm                           # Fedora
 sudo zypper install --allow-unsigned-rpm ./mintweir*.rpm   # openSUSE
 ```
 
-The packages are not signed. To check a download, run `sha256sum --check --ignore-missing SHA256SUMS`
-with the `SHA256SUMS` file of the same release.
+**In a terminal,** this downloads the right files for the machine into the current directory. On Debian
+and Ubuntu:
+
+```sh
+url=https://github.com/synapse-overload/mintweir/releases/latest/download arch=$(dpkg --print-architecture)
+curl -fL --remote-name-all "$url/mintweir_$arch.deb" "$url/mintweir-runtime_$arch.deb"
+```
+
+On Fedora and openSUSE:
+
+```sh
+url=https://github.com/synapse-overload/mintweir/releases/latest/download arch=$(uname -m)
+curl -fL --remote-name-all "$url/mintweir.$arch.rpm" "$url/mintweir-runtime.$arch.rpm"
+```
+
+The packages are not signed. To check a download, get
+[SHA256SUMS](https://github.com/synapse-overload/mintweir/releases/latest/download/SHA256SUMS) too and run
+`sha256sum --check --ignore-missing SHA256SUMS`.
 
 This adds the `mintweir` command and a system service, which starts with the machine once
 it is [set up](#set-up-a-machine).
@@ -136,7 +152,7 @@ For scripts, containers and images, after `login` or with a
 once:
 
 ```sh
-sudo mintweir setup --non-interactive --subscription SUB --resource-group RG --name ACCOUNT --port 4000 --firewall update
+sudo mintweir setup --non-interactive --subscription SUB --resource-group RG --name ACCOUNT --port 55555 --firewall update
 ```
 
 `--firewall update` adds this machine's public address and leaves other rules alone; with
@@ -146,7 +162,7 @@ sudo mintweir setup --non-interactive --subscription SUB --resource-group RG --n
 directory of a machine that has synced the account, `/var/lib/mintweir/.local/foundry-deployments`:
 
 ```sh
-sudo mintweir setup --endpoint https://ACCOUNT.openai.azure.com --key-file FILE --snapshot SNAPSHOT.json --port 4000
+sudo mintweir setup --endpoint https://ACCOUNT.openai.azure.com --key-file FILE --snapshot SNAPSHOT.json --port 55555
 ```
 
 `--key-file -` reads the Azure key from standard input. There is no flag for the key itself,
@@ -180,7 +196,7 @@ edit the provider list concurrently.
 
 When a deployment changes in Azure, [sync the deployments](#sync-deployments-from-azure).
 
-**Another port:** the commands use the port saved by `setup`, or else `4000`. To talk to another
+**Another port:** the commands use the port saved by `setup`, or else `55555`. To talk to another
 proxy, add `--port` to `configure`, `check` and `status`.
 
 **Reusing an existing local key:** `--existing-proxy-key FILE` makes `start` serve with the

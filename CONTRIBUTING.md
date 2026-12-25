@@ -94,7 +94,11 @@ proxy's state.
 1. Raise `version` in `pyproject.toml`, run `uv lock`, and merge that.
 2. Tag the merge commit `vVERSION` and push the tag. The `Packages` workflow builds everything again
    and attaches it, with checksums, to a **draft** release. A `v` tag cannot be moved or deleted.
-3. Test the draft's packages as above, then publish the release on GitHub.
+3. Test the draft's packages: if the same code passed the tests above, one deb and one RPM system are
+   enough. Then publish the release on GitHub.
+
+The release's files have no version in their names, because the README links to them through
+`releases/latest/download/`. Do not rename them.
 
 ## Source control and local checks
 
