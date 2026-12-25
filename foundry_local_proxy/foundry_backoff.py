@@ -508,6 +508,7 @@ class FoundryBackoff(CustomLogger):
         last_unavailable = False
 
         while True:
+            reservation: Reservation | None = None
             try:
                 with trace.waiting() if trace else nullcontext():
                     reservation = await deployment.admit(
@@ -525,10 +526,14 @@ class FoundryBackoff(CustomLogger):
             except AdmissionRejected as rejected:
                 if not errors:
                     raise AdmissionError(rejected) from None
-                # After an upstream 429, the client should see Azure's error,
-                # with the time this proxy needs if that is longer.
+                # After an upstream error, the client should see that error, with
+                # the time this proxy needs if that is longer.
                 setattr(errors[-1], _LOCAL_DELAY, rejected.retry_after_ms)
-                raise errors[-1] from None
+
+            if reservation is None:
+                # Raised in the handler above, it would lose the causes that prove
+                # a 503 to be Azure's own, and with them its retry headers.
+                raise errors[-1]
 
             if errors:
                 # Counted here, where the request is actually sent again.
