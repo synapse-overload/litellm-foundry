@@ -1,5 +1,4 @@
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -9,6 +8,8 @@ import tempfile
 from typing import Any, override
 import unittest
 from unittest import mock
+
+import yaml
 
 from foundry_local_proxy import (
     foundry,
@@ -279,11 +280,7 @@ class FoundryTests(unittest.TestCase):
         self.assertIn("will not resize", output)
         self.assertEqual(az.call_count, 3)
 
-    # The only Azure command that needs PyYAML, so plain Python 3.13 skips it.
-    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML is not installed")
     def test_render_config_exports_yaml_from_explicit_account_without_keys(self):
-        import yaml
-
         deployments = [
             {
                 "name": "new-route",

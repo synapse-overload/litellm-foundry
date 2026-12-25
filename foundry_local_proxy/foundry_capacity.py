@@ -2,33 +2,19 @@
 
 from collections.abc import Callable
 from math import floor, isfinite
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import urlsplit
 
-if TYPE_CHECKING or __package__:
-    from .foundry_azure import AzureError, FoundryError
-    from .foundry_diagnostics import (
-        Finding,
-        Problem,
-        Reason,
-        describe,
-        findings,
-        recovery_steps,
-    )
-    from .foundry_models import pinned_models
-else:
-    # Run directly from the package directory, without the package.
-    from foundry_azure import AzureError, FoundryError
-    from foundry_diagnostics import (
-        Finding,
-        Problem,
-        Reason,
-        describe,
-        findings,
-        recovery_steps,
-    )
-    from foundry_models import pinned_models
-
+from .foundry_azure import AzureError, FoundryError
+from .foundry_diagnostics import (
+    Finding,
+    Problem,
+    Reason,
+    describe,
+    findings,
+    recovery_steps,
+)
+from .foundry_models import pinned_models
 
 SKU = "GlobalStandard"
 FORMAT = "OpenAI"

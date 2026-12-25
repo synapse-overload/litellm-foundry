@@ -10,16 +10,11 @@ import math
 from pathlib import Path
 import re
 import time
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
-if TYPE_CHECKING or __package__:
-    from . import paths
-    from .foundry_outcomes import FailureClass, Outcome, known_label
-    from .private_files import atomic_write
-else:
-    from foundry_outcomes import FailureClass, Outcome, known_label
-    import paths
-    from private_files import atomic_write
+from . import paths
+from .foundry_outcomes import FailureClass, Outcome, known_label
+from .private_files import atomic_write
 
 type Record = dict[str, object]
 

@@ -3,30 +3,17 @@
 import argparse
 from contextlib import AbstractContextManager
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING or __package__:
-    from . import foundry_account
-    from .foundry_azure import FoundryError
-    from .private_files import atomic_write, exclusive_lock
-    from .upstream_credentials import (
-        LEGACY_FILES,
-        responses_endpoint,
-        saved_credentials,
-        valid_key,
-    )
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_account
-    from foundry_azure import FoundryError
-    from private_files import atomic_write, exclusive_lock
-    from upstream_credentials import (
-        LEGACY_FILES,
-        responses_endpoint,
-        saved_credentials,
-        valid_key,
-    )
-
+from . import foundry_account
+from .foundry_azure import FoundryError
+from .private_files import atomic_write, exclusive_lock
+from .upstream_credentials import (
+    LEGACY_FILES,
+    responses_endpoint,
+    saved_credentials,
+    valid_key,
+)
 
 # The two interchangeable keys every Azure account has.
 SLOTS = ("key1", "key2")
@@ -57,7 +44,7 @@ def legacy_credentials() -> dict[str, Any]:
     directory = foundry_account.credentials_path().parent
     try:
         return saved_credentials(directory, LEGACY_FILES) or {}
-    except (OSError, ValueError):
+    except OSError, ValueError:
         raise FoundryError("Cannot read local legacy Foundry credentials.") from None
 
 

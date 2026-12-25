@@ -33,9 +33,7 @@ dev = [
 exclude-newer = "7 days"
 
 [tool.ruff]
-# The project runs on Python 3.15, but the Azure commands also run on plain 3.13
-# (see the README). Targeting 3.13 stops ruff from introducing newer syntax.
-target-version = "py313"
+target-version = "py315"
 line-length = 88
 # Vendored third-party skills are kept exactly as published.
 extend-exclude = [".agents"]
@@ -84,7 +82,7 @@ exclude_also = ['if __name__ == "__main__":']
 files = ["foundry_local_proxy", "tests"]
 # Name modules from the project root, so that the "tests.*" override matches.
 explicit_package_bases = true
-python_version = "3.13"
+python_version = "3.15"
 strict = true
 # Beyond strict: report code that can never run, a name a branch may leave
 # unassigned, conditions whose outcome the types already decide, and calls a

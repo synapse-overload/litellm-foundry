@@ -10,14 +10,10 @@ import json
 from pathlib import Path
 import re
 import shlex
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import urlsplit
 
-if TYPE_CHECKING or __package__:
-    from .private_files import _reject_links
-else:
-    # Run directly from the package directory, without the package.
-    from private_files import _reject_links
+from .private_files import _reject_links
 
 BASE_VAR = "AZURE_OPENAI_BASE_URL"
 KEY_VAR = "AZURE_OPENAI_API_KEY"

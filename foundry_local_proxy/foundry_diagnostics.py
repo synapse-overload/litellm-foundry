@@ -17,13 +17,9 @@ verified offline, so no link is generated. The advice gives navigation steps.
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, override
+from typing import override
 
-if TYPE_CHECKING or __package__:
-    from .foundry_azure import AzureError, ErrorEntry, FoundryError
-else:
-    # Run directly from the package directory, without the package.
-    from foundry_azure import AzureError, ErrorEntry, FoundryError
+from .foundry_azure import AzureError, ErrorEntry, FoundryError
 
 
 class Reason(Enum):

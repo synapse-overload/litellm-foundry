@@ -3,28 +3,16 @@
 import argparse
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING or __package__:
-    from . import (
-        foundry_account,
-        foundry_azure,
-        foundry_capacity,
-        foundry_diagnostics,
-        foundry_firewall,
-        paths,
-    )
-    from .foundry_azure import FoundryError
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_account
-    import foundry_azure
-    from foundry_azure import FoundryError
-    import foundry_capacity
-    import foundry_diagnostics
-    import foundry_firewall
-    import paths
-
+from . import (
+    foundry_account,
+    foundry_azure,
+    foundry_capacity,
+    foundry_diagnostics,
+    foundry_firewall,
+    paths,
+)
+from .foundry_azure import FoundryError
 
 DEFAULT_LOCATION = "francecentral"
 DEPLOYMENT_PARAMETERS_SCHEMA = (

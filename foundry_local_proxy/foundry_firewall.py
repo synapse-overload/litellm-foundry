@@ -18,19 +18,12 @@ import ipaddress
 import json
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import uuid4
 
-if TYPE_CHECKING or __package__:
-    from . import foundry_azure as foundry
-    from . import private_files
-    from .foundry_account import Target, account_az
-else:
-    # Run directly from the package directory, without the package.
-    from foundry_account import Target, account_az
-    import foundry_azure as foundry
-    import private_files
-
+from . import foundry_azure as foundry
+from . import private_files
+from .foundry_account import Target, account_az
 
 # Version 1 records did not say who added a rule, so they never authorize removal.
 STATE_VERSIONS = (1, 2, 3)
@@ -138,7 +131,7 @@ def _load(path: Path, target: list[str]) -> State | None:
         _check_state(data, target)
     except FileNotFoundError:
         return None
-    except (ValueError, TypeError, KeyError, foundry.FoundryError):
+    except ValueError, TypeError, KeyError, foundry.FoundryError:
         raise foundry.FoundryError(
             "Invalid firewall state; refusing to guess managed IP."
         ) from None
@@ -227,7 +220,7 @@ def _rules(account: Target, *, require_public_access: bool = False) -> Rules:
             )
 
         return _parse_rules(acl)
-    except (KeyError, TypeError, ValueError):
+    except KeyError, TypeError, ValueError:
         raise foundry.FoundryError(
             "Unexpected account network ACLs; refusing to modify them."
         ) from None

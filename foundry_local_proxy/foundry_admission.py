@@ -17,22 +17,14 @@ import json
 import logging
 import math
 import time
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import Any, Literal, Protocol
 import uuid
 
-if TYPE_CHECKING or __package__:
-    from . import telemetry
-    from .foundry_budget import Assumption, Charge, DeploymentBudget, Forecast
-    from .foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
-    from .foundry_outcomes import Observation, Seen
-    from .foundry_ratelimit import RateLimitHeaders, retry_headers
-else:
-    from foundry_budget import Assumption, Charge, DeploymentBudget, Forecast
-    from foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
-    from foundry_outcomes import Observation, Seen
-    from foundry_ratelimit import RateLimitHeaders, retry_headers
-    import telemetry
-
+from . import telemetry
+from .foundry_budget import Assumption, Charge, DeploymentBudget, Forecast
+from .foundry_estimate import Estimate, EstimatorSettings, TokenEstimator
+from .foundry_outcomes import Observation, Seen
+from .foundry_ratelimit import RateLimitHeaders, retry_headers
 
 log = logging.getLogger("foundry.admission")
 # The server entry point adds a stderr handler; a library only adds this one.
@@ -95,7 +87,7 @@ class AdmissionSettings:
     reservation_lease_seconds: float = 1800.0
 
     @classmethod
-    def from_mapping(cls, values: Mapping[str, object]) -> "AdmissionSettings":
+    def from_mapping(cls, values: Mapping[str, object]) -> AdmissionSettings:
         """Validate settings read from YAML; raise ValueError naming the key."""
         known = {item.name for item in fields(cls)}
         if unknown := [key for key in values if key not in known]:
@@ -274,7 +266,7 @@ UsageOrigin = Literal["azure", "litellm", "missing"]
 class Reservation:
     """Capacity held for one admitted request until its usage is known."""
 
-    deployment: "Deployment"
+    deployment: Deployment
     charge: Charge
     estimate: Estimate
     call_id: str | None
@@ -324,7 +316,7 @@ class _Waiter:
     call_id: str | None
     enqueued_at: float
     deadline: float
-    future: "asyncio.Future[Reservation]"
+    future: asyncio.Future[Reservation]
     # When the request first asked to start; a retry keeps it, for fairness.
     since: float = 0.0
     # Set once the request could not start at once; only then did it wait.
@@ -336,7 +328,7 @@ class Preparation:
     """A request whose body is being counted, before it can join the queue."""
 
     deadline: float
-    future: "asyncio.Future[Any]"
+    future: asyncio.Future[Any]
     # True until a worker takes the body; the request holds a queue slot then.
     waiting: bool = True
 
@@ -366,7 +358,7 @@ class Deployment:
         tpm: int | None,
         rpm: int | None,
         settings: AdmissionSettings,
-        controller: "AdmissionController",
+        controller: AdmissionController,
     ) -> None:
         self.name = name
         self.settings = settings
@@ -744,7 +736,7 @@ class Deployment:
         tpm = self.budget.effective_tpm(now)
         return None if tpm is None else tpm / 60
 
-    def _backfill(self, head: _Waiter, line: "_Line", forecast: Forecast) -> None:
+    def _backfill(self, head: _Waiter, line: _Line, forecast: Forecast) -> None:
         """Start the waiters that can go now without delaying the head.
 
         One walk over the line is enough. Grants only use capacity up, so a

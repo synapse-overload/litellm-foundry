@@ -80,11 +80,6 @@ The earliest commits predate this rule.
 
 - Prefer readable over compact: blank lines between steps, named intermediate
   values, small functions, and docstrings that say why.
-- The Azure commands must keep running on plain Python 3.13
-  (`python -m foundry_local_proxy.foundry`), although the project itself uses 3.15. Ruff and
-  mypy target 3.13, and `tests/test_python_compatibility.py` checks the syntax.
-- Modules that can also run as plain files guard their imports with
-  `if TYPE_CHECKING or __package__:`.
 - Tests never call Azure. Patch `foundry_local_proxy.foundry_azure.az`, and patch
   `foundry_local_proxy.paths.state_root` to redirect files to a temporary directory.
 - Never print or log keys, or the output of Azure CLI credential commands.

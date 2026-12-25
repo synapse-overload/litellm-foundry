@@ -259,7 +259,7 @@ def ipv4(value: Any, *, public: bool = False) -> str:
 
     try:
         address = ipaddress.IPv4Address(value.strip())
-    except (AttributeError, ValueError):
+    except AttributeError, ValueError:
         raise FoundryError(message) from None
 
     routable = address.is_global and not (address.is_multicast or address.is_reserved)
@@ -279,7 +279,7 @@ def egress_ip(value: str | None = None) -> str:
         try:
             with urllib.request.urlopen("https://api.ipify.org", timeout=10) as reply:
                 value = reply.read(128).decode("ascii")
-        except (OSError, UnicodeError):
+        except OSError, UnicodeError:
             raise FoundryError(
                 "Could not discover public IP; specify --public-ip."
             ) from None

@@ -3,19 +3,11 @@
 import argparse
 from collections.abc import Callable
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING or __package__:
-    from . import foundry_account, foundry_deployments, paths
-    from .foundry_azure import FoundryError
-    from .private_files import exclusive_lock
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_account
-    from foundry_azure import FoundryError
-    import foundry_deployments
-    import paths
-    from private_files import exclusive_lock
+from . import foundry_account, foundry_deployments, paths
+from .foundry_azure import FoundryError
+from .private_files import exclusive_lock
 
 
 def sync_deployments(

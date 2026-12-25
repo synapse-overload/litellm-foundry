@@ -12,13 +12,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 from itertools import accumulate
 import math
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
-if TYPE_CHECKING or __package__:
-    from .foundry_ratelimit import RateLimitHeaders
-else:
-    from foundry_ratelimit import RateLimitHeaders
-
+from .foundry_ratelimit import RateLimitHeaders
 
 # Azure's TPM and RPM limits are per minute. A sliding window of this length
 # that stays within a limit also stays within it in every fixed minute.
@@ -286,7 +282,7 @@ class DeploymentBudget:
 
     # --- Admission ------------------------------------------------------------
 
-    def forecast(self, now: float, likely_output: float = 0.0) -> "Forecast":
+    def forecast(self, now: float, likely_output: float = 0.0) -> Forecast:
         """Prepare the windows at ``now`` for any number of questions."""
         return Forecast(self, now, likely_output)
 

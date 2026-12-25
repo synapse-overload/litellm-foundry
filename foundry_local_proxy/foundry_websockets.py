@@ -37,10 +37,10 @@ _PARAMETERS = ["self", "exc"]
 class RefuseWebSockets:
     """ASGI middleware that rejects a WebSocket handshake and passes the rest on."""
 
-    def __init__(self, app: "ASGIApp") -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
-    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "websocket":
             await self.app(scope, receive, send)
             return
@@ -79,7 +79,7 @@ def refuse_redirects() -> None:
     connect.process_redirect = refuse_redirect  # type: ignore[method-assign]
 
 
-def install(app: "FastAPI") -> None:
+def install(app: FastAPI) -> None:
     """Apply both controls before the server starts; raise RuntimeError if unsafe."""
     refuse_redirects()
     # The last middleware added is the outermost, so nothing of LiteLLM's runs first.

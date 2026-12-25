@@ -3,17 +3,10 @@
 import argparse
 import json
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING or __package__:
-    from . import foundry_account, foundry_azure
-    from .foundry_azure import FoundryError
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_account
-    import foundry_azure
-    from foundry_azure import FoundryError
-
+from . import foundry_account, foundry_azure
+from .foundry_azure import FoundryError
 
 # A meter's label names its unit; the first phrase found wins.
 QUOTA_UNITS = (

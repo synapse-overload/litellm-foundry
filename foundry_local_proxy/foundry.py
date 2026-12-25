@@ -1,31 +1,18 @@
-#!/usr/bin/env python3
 """Select a Foundry account, deploy, manage keys, or inspect deployments and quotas."""
 
 import argparse
 import sys
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING or __package__:
-    from . import (
-        foundry_account,
-        foundry_deploy,
-        foundry_firewall,
-        foundry_keys,
-        foundry_quotas,
-        foundry_sync,
-        paths,
-    )
-    from .foundry_azure import FoundryError
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_account
-    from foundry_azure import FoundryError
-    import foundry_deploy
-    import foundry_firewall
-    import foundry_keys
-    import foundry_quotas
-    import foundry_sync
-    import paths
+from . import (
+    foundry_account,
+    foundry_deploy,
+    foundry_firewall,
+    foundry_keys,
+    foundry_quotas,
+    foundry_sync,
+    paths,
+)
+from .foundry_azure import FoundryError
 
 
 def firewall(args: argparse.Namespace) -> None:

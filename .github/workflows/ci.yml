@@ -66,34 +66,6 @@ jobs:
           path: htmlcov/
           retention-days: 14
 
-  python313:
-    # The README promises that the Azure commands run on plain Python 3.13 with
-    # no packages installed. Parsing the syntax cannot catch a newer standard
-    # library call or a third-party import, so run their tests there.
-    name: Azure commands on Python 3.13
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.14.0"
-          checksum: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
-          enable-cache: false
-      - run: uv python install 3.13
-      - name: Run the Azure command tests without the project's packages
-        env:
-          PYTHONPATH: tests
-        run: >-
-          uv run --no-project --isolated --managed-python --python 3.13
-          python -m unittest test_foundry test_foundry_firewall test_python_compatibility
-      - name: Start the command line
-        run: >-
-          uv run --no-project --isolated --managed-python --python 3.13
-          python -m foundry_local_proxy.foundry --help
-
   wheel:
     # In a checkout every file is present, which hides one that the wheel lacks.
     # Install the wheel with the locked dependencies and run it from elsewhere.

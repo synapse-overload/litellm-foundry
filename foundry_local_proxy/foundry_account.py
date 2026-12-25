@@ -6,20 +6,12 @@ from pathlib import Path
 import re
 import secrets
 import string
-from typing import TYPE_CHECKING, Any, override
+from typing import Any, override
 from uuid import UUID
 
-if TYPE_CHECKING or __package__:
-    from . import foundry_azure, paths
-    from .foundry_azure import FoundryError
-    from .upstream_credentials import SAVED_FILE, saved_credentials
-else:
-    # Run directly from the package directory, without the package.
-    import foundry_azure
-    from foundry_azure import FoundryError
-    import paths
-    from upstream_credentials import SAVED_FILE, saved_credentials
-
+from . import foundry_azure, paths
+from .foundry_azure import FoundryError
+from .upstream_credentials import SAVED_FILE, saved_credentials
 
 DEFAULT_GROUP = "rg-litellm-foundry"
 GENERATED_NAME_PREFIX = "litellm-foundry-"
@@ -68,7 +60,7 @@ def read_json_credentials() -> dict[str, Any] | None:
     path = credentials_path()
     try:
         return saved_credentials(path.parent, [path.name])
-    except (OSError, ValueError):
+    except OSError, ValueError:
         raise FoundryError(
             "Cannot read local Foundry credentials; check that the private file "
             "holds a JSON object and is not a link."
@@ -160,7 +152,7 @@ def _resolve_subscription(requested: str | None, saved: Target | None) -> str:
     result = foundry_azure.az(["account", "show", "--query", "id"], subscription)
     try:
         return str(UUID(result))
-    except (TypeError, ValueError, AttributeError):
+    except TypeError, ValueError, AttributeError:
         raise FoundryError("Could not resolve the Azure subscription ID.") from None
 
 

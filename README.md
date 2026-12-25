@@ -290,9 +290,6 @@ need no reconfiguration.
 | **Deploy an account and four models at their largest preflighted capacity** | `uv run foundry deploy --subscription SUB --resource-group RG --name ACCOUNT --location francecentral --max-quota` |
 | Export key-free LiteLLM YAML from the current Azure deployments | `uv run foundry render-config` |
 
-Azure commands other than `render-config` also run with plain Python 3.13+
-(`python -m foundry_local_proxy.foundry`).
-
 **Quotas:** omit `--region` for discovery, or repeat `--region` or `--model` to filter. Without
 a selected account, pass `--subscription`.
 

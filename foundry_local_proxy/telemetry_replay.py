@@ -5,17 +5,11 @@ from collections import defaultdict
 import heapq
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
-if TYPE_CHECKING or __package__:
-    from . import paths
-    from .foundry_budget import Charge, DeploymentBudget
-    from .telemetry_report import Event, _load, _number, _percentiles
-else:
-    from foundry_budget import Charge, DeploymentBudget
-    import paths
-    from telemetry_report import Event, _load, _number, _percentiles
-
+from . import paths
+from .foundry_budget import Charge, DeploymentBudget
+from .telemetry_report import Event, _load, _number, _percentiles
 
 # What a record says about its tokens, in the order of the last fields of Request.
 _TOKEN_FIELDS = (
