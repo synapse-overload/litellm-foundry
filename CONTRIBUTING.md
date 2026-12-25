@@ -19,7 +19,7 @@ documents above.
 
 ## The system-wide installation
 
-The deb and RPM packages will install the files in `packaging/systemd`. They run the proxy as a
+The deb and RPM packages install the files in `packaging/systemd`. They run the proxy as a
 system service, from `/var/lib/foundry-local-proxy`, under its own account.
 
 | File in the state directory | Who can read it, besides root |
@@ -40,6 +40,32 @@ system service, from `/var/lib/foundry-local-proxy`, under its own account.
 
 `systemd-analyze security --offline=true packaging/systemd/foundry-local-proxy.service` rates the
 unit's sandbox.
+
+## The packages
+
+`packaging/build.py` builds a deb and an RPM of each package, for the architecture it runs on. It
+needs [nfpm](https://nfpm.goreleaser.com) and writes to `dist`:
+
+```sh
+uv run packaging/build.py --nfpm PATH_TO_NFPM
+```
+
+| Package | Contents | Changes |
+| --- | --- | --- |
+| `foundry-local-proxy-runtime`, about 200 MB | Python and the locked dependencies, in `/usr/lib/foundry-local-proxy` | when `uv.lock` or the build script changes |
+| `foundry-local-proxy`, under 1 MB | the proxy, its command and its service | with every release |
+
+- **The proxy requires the exact runtime it was built with**, because it relies on internals of one
+  LiteLLM version. The runtime's version is LiteLLM's, followed by the time of its last change.
+- **Modules are compiled during the build**, because the service cannot write next to them.
+- **`litellm-enterprise` is never included.** Its license forbids distributing it. `pyproject.toml`
+  excludes it, and the build fails if it appears.
+- **Supported:** x86-64 and arm64, with glibc 2.34 or later: Debian 12, Ubuntu 22.04, RHEL 9 and
+  Fedora, or later.
+
+The `Packages` workflow installs them on those systems with `packaging/test-install.sh`, with and
+without systemd. Run that script only on a system you can throw away: it adds users and removes
+the proxy's state.
 
 ## Source control and local checks
 

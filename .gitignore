@@ -23,6 +23,7 @@ __pycache__/
 /*.log
 /*quotas.txt
 /tmp*/
+/dist/
 
 # Local work notes kept by coding agents
 /work/

@@ -19,6 +19,7 @@ from unittest import mock
 from foundry_local_proxy import (
     cli,
     foundry,
+    foundry_deployments,
     foundry_setup,
     paths,
     private_files,
@@ -303,6 +304,25 @@ class PackagedFileTests(unittest.TestCase):
         accounts = self.text("sysusers")
         self.assertIn(f"\nu {system_state.SERVICE_GROUP} ", accounts)
         self.assertIn(f"\ng {system_state.CLIENT_GROUP} ", accounts)
+
+    def test_the_packages_agree_with_the_code(self):
+        build = (PACKAGING.parent / "build.py").read_text(encoding="utf-8")
+        project = (PACKAGING.parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+        install = (PACKAGING.parent / "test-install.sh").read_text(encoding="utf-8")
+
+        (python,) = re.findall(r'(?m)^PYTHON = "(.+)"$', build)
+        self.assertIn(f'requires-python = ">={python},', project)
+        self.assertIn('exclude-dependencies = ["litellm-enterprise"', project)
+        self.assertIn(f'{{"schema": {foundry_deployments.SNAPSHOT_SCHEMA},', install)
+
+    def test_the_command_uses_the_shared_state(self):
+        script = (PACKAGING.parent / "foundry-local-proxy.sh").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn(
+            f"{{{paths.STATE_VARIABLE}:={system_state.STATE.as_posix()}}}", script
+        )
 
 
 if __name__ == "__main__":
