@@ -239,6 +239,38 @@ def read_account(target: Target) -> Any:
     )
 
 
+def list_accounts(subscription: str) -> list[Target]:
+    """Return the subscription's accounts that can hold model deployments."""
+    rows = foundry_azure.listing(
+        f"/subscriptions/{subscription}/providers/Microsoft.CognitiveServices/accounts",
+        foundry_azure.COGNITIVE_SERVICES_API,
+        action="list the Foundry accounts",
+    )
+
+    accounts = []
+    for row in rows:
+        group = re.search(r"/resourceGroups/([^/]+)/", str(row.get("id")), re.I)
+        if group and row.get("kind") in ("AIServices", "OpenAI"):
+            name = str(row.get("name")).lower()
+            accounts.append(Target(subscription, group[1], name))
+    return sorted(accounts, key=lambda account: (account.name, account.resource_group))
+
+
+def list_subscriptions() -> list[tuple[str, str]]:
+    """Return the (ID, name) of each enabled subscription this sign-in can use."""
+    rows = foundry_azure.listing(
+        "/subscriptions",
+        foundry_azure.SUBSCRIPTIONS_API,
+        action="list the subscriptions",
+    )
+    enabled = [
+        (str(row["subscriptionId"]), str(row.get("displayName")))
+        for row in rows
+        if row.get("subscriptionId") and row.get("state", "Enabled") == "Enabled"
+    ]
+    return sorted(enabled, key=lambda subscription: subscription[1].casefold())
+
+
 def read_deployments(target: Target) -> list[dict[str, Any]]:
     """Return Azure's description of each model deployment in the account."""
     return foundry_azure.listing(

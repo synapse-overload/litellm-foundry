@@ -80,18 +80,19 @@ def local_slot(
 
 
 def publish_credentials(
-    target: foundry_account.Target, endpoint: str, key: str
+    target: foundry_account.Target | None, endpoint: str, key: str
 ) -> None:
-    """Save the selected account, its endpoint and one key together."""
-    data = {
-        "target": {
+    """Save the selected account, its endpoint and one key together.
+
+    Without a target, the commands that manage an account have none selected.
+    """
+    data: dict[str, Any] = {"endpoint": endpoint, "api_key": key}
+    if target is not None:
+        data["target"] = {
             "subscription": target.subscription,
             "resource_group": target.resource_group,
             "name": target.name,
-        },
-        "endpoint": endpoint,
-        "api_key": key,
-    }
+        }
     try:
         atomic_write(foundry_account.credentials_path(), json.dumps(data) + "\n")
     except OSError:

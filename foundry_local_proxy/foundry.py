@@ -10,6 +10,7 @@ from . import (
     foundry_keys,
     foundry_login,
     foundry_quotas,
+    foundry_setup,
     foundry_sync,
     paths,
 )
@@ -46,6 +47,9 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
 
     # Creation order is the order in --help.
+    setup_parser = commands.add_parser(
+        "setup", help="configure the proxy on this machine, step by step or by flags"
+    )
     login_parser = commands.add_parser("login", help="sign in to Azure")
     logout_parser = commands.add_parser(
         "logout", help="remove the Azure sign-in saved by login"
@@ -90,6 +94,7 @@ def parser() -> argparse.ArgumentParser:
     # Every command that acts on one account takes the same flags. "quotas" only
     # needs a subscription.
     for command in (
+        setup_parser,
         deployment,
         selection,
         credentials_parser,
@@ -103,11 +108,13 @@ def parser() -> argparse.ArgumentParser:
     for command in commands.choices.values():
         paths.add_state_argument(command)
 
+    foundry_setup.add_arguments(setup_parser)
     _add_login_arguments(login_parser)
     _add_deploy_arguments(deployment)
     _add_key_arguments(credentials_parser, rotation)
     _add_quota_arguments(quota_parser)
 
+    setup_parser.set_defaults(handler=foundry_setup.setup)
     login_parser.set_defaults(handler=foundry_login.login)
     logout_parser.set_defaults(handler=foundry_login.logout)
     deployment.set_defaults(handler=foundry_deploy.deploy)

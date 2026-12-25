@@ -97,14 +97,14 @@ Linux/WSL: a `.venv` is not portable between operating systems.
 
 ```text
 uv sync --locked
-uv run foundry sync-deployments
+uv run foundry setup
 uv run proxy configure
 uv run proxy
 ```
 
-The first sync needs an [Azure sign-in](#sign-in-to-azure) and a [selected account](#optional-azure-operations)
-(or explicit target flags for legacy credentials). After that, configuration and startup
-work offline.
+[`foundry setup`](#set-up-a-machine) signs in to Azure, selects the account and saves what the
+proxy needs. After that, configuration and startup work offline. When a deployment changes, run
+[`foundry sync-deployments`](#sync-deployments-from-azure).
 
 `configure` adds the available proxy models to your normal `~/.copilot/providers.json`,
 without any keys. It does not sign in, deploy, change defaults or rewrite an active session.
@@ -128,7 +128,8 @@ need the proxy. To start one session on a specific deployment, use
 
 **Running alongside another proxy:** use `--port 4001` (or another free port)
 on every `proxy` subcommand that talks to it or points a client at it:
-`configure`, `start`, `check` and `status`. The default is `127.0.0.1:4000`.
+`configure`, `start`, `check` and `status`. The default is the port saved by `foundry setup`,
+or else `127.0.0.1:4000`.
 
 **Reusing an existing local key:** `--existing-proxy-key FILE` makes `start` serve with the
 key that an already-open session's provider reads, without creating or replacing it.
@@ -278,6 +279,40 @@ or revealing a key. To switch accounts in the same group, `--name NEW_RESOURCE` 
 otherwise pass the full target. Then restart the proxy. With the same model aliases, clients
 need no reconfiguration.
 
+### Set up a machine
+
+`uv run foundry setup` asks for what it cannot find out itself, usually only the port:
+
+1. how to [sign in to Azure](#sign-in-to-azure), if you are not signed in;
+2. the subscription and the account, if there is more than one;
+3. the port on which the proxy listens;
+4. whether to admit this machine in the account's firewall, if it is not admitted yet.
+
+It shows a summary before it changes anything. Then it saves the account's key, its deployments
+and limits, the port and a new local proxy key in the [state directory](#where-files-are-kept).
+You can run it again at any time; an existing local proxy key is kept.
+
+**Without questions**, for scripts, containers and images, after `foundry login` or with a service
+principal. Every flag is required, and all missing ones are listed at once:
+
+```sh
+uv run foundry setup --non-interactive --subscription SUB --resource-group RG --name ACCOUNT --port 4000 --firewall update
+```
+
+`--firewall update` adds this machine's public address and leaves other rules alone; with
+`--old-ip IP` it replaces that address. `--firewall keep` changes nothing in Azure.
+
+**Without an Azure sign-in on that machine**, copy the snapshot from the
+`.local/foundry-deployments` directory of a machine that has synced the account:
+
+```sh
+uv run foundry setup --endpoint https://ACCOUNT.openai.azure.com --key-file FILE --snapshot SNAPSHOT.json --port 4000
+```
+
+`--key-file -` reads the Azure key from standard input. There is no flag for the key itself,
+because other users of the machine could see it. The account's firewall must already admit the
+machine.
+
 ### Sign in to Azure
 
 The `foundry` commands that contact Azure need a sign-in; the proxy itself does not, because it
@@ -417,7 +452,7 @@ profile.
 
 | What | Flag | Environment variable | Default |
 | --- | --- | --- | --- |
-| **State:** keys, the Azure sign-in, the selected account, snapshots, firewall journals, telemetry | `--state-dir DIR` on every command | `FOUNDRY_PROXY_STATE_DIR` | see below |
+| **State:** keys, the Azure sign-in, the selected account, the port, snapshots, firewall journals, telemetry | `--state-dir DIR` on every command | `FOUNDRY_PROXY_STATE_DIR` | see below |
 | **Runtime:** the generated LiteLLM configuration, deleted on exit | `--runtime-dir DIR` on `proxy start` | `FOUNDRY_PROXY_RUNTIME_DIR` | the system's temporary directory |
 | **Copilot's provider list** | `proxy configure --providers-file FILE` | `COPILOT_PROVIDERS_CONFIG`, `COPILOT_HOME` | `~/.copilot` |
 | **Codex profile and catalog** | | `CODEX_HOME` | `~/.codex` |
