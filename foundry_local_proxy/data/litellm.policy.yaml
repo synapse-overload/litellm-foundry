@@ -6,7 +6,7 @@
 #     my-deployment: {tpm: 80000, rpm: 80}
 #
 # Optional admission control settings; the values shown are the defaults.
-# See README.md ("How rate limiting works") and docs/admission-control.md.
+# See docs/rate-limiting.md, and docs/admission-control.md for the reasons.
 # foundry_admission:
 #   max_wait_seconds: 180          # from arrival to dispatch, counting and
 #                                  # retries included; 0: now or not at all

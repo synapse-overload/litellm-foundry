@@ -1,0 +1,47 @@
+# Developing the proxy
+
+This is for changing the code. To use the proxy, read the [README](README.md).
+
+## Where things are documented
+
+| Document | Contents |
+| --- | --- |
+| [AGENTS.md](AGENTS.md) | module layout, commit format, code conventions and what must never be committed, for people and coding agents alike |
+| [docs/litellm-primer.md](docs/litellm-primer.md) | the LiteLLM concepts used here, and how the proxy uses or overrides each; start here |
+| [docs/admission-control.md](docs/admission-control.md) | why admission control works the way it does, and the evidence for it |
+| [docs/litellm-contract.md](docs/litellm-contract.md) | what the proxy assumes about the pinned LiteLLM, and the checks before upgrading it |
+| [.agents/skills/README.md](.agents/skills/README.md) | the skills and the reviewer role shared by the coding agents |
+| [SECURITY.md](SECURITY.md) | how to report a vulnerability privately |
+
+The README and [docs/rate-limiting.md](docs/rate-limiting.md) are for users. Update them in the
+same change that alters what a user sees or types; put reasons, evidence and internals in the
+documents above.
+
+## Source control and local checks
+
+Commit the Bicep template, Python package, LiteLLM configuration, and `uv.lock`.
+Credentials, virtual environments, session histories, quota exports, and
+generated ARM templates stay local.
+
+```text
+uv run pytest --cov
+uv run ruff check
+uv run ruff format --diff
+uv run mypy --platform linux
+uv run mypy --platform win32
+```
+
+- **[Coverage](https://coverage.readthedocs.io/):** `pytest --cov` runs the whole suite with
+  branch coverage, child processes included, and fails below the `fail_under` floor in
+  `pyproject.toml`. Python reports a broken call only when that line runs, so a dependency
+  upgrade can break an untested path unnoticed. Raise the floor as tests are added. After a full
+  run, `uv run coverage html` writes a line-by-line report to `htmlcov/index.html`; CI shows the
+  table on the test job's summary page and keeps the report as the `coverage-html` artifact.
+- **One module:** `uv run pytest tests/test_proxy.py`, without coverage.
+- **[Ruff](https://docs.astral.sh/ruff/):** the two commands above change nothing.
+  `uv run ruff check --fix` applies the safe fixes, and `uv run ruff format` reformats.
+- **[mypy](https://mypy.readthedocs.io/)** runs once for Linux and once for Windows.
+
+All are configured in [`pyproject.toml`](pyproject.toml). Ruff and mypy target Python 3.13 rather
+than the project's 3.15 (3.15.2 or newer in that series), so that the Azure commands keep running
+on plain 3.13. CI also runs their tests on a bare Python 3.13, with no packages installed.
