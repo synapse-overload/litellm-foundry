@@ -32,8 +32,6 @@ dev = [
 
 [tool.uv]
 exclude-newer = "7 days"
-# Permit the pinned proxy release and its split packages through the cooldown.
-exclude-newer-package = { litellm = "2026-12-13T00:00:00Z", litellm-proxy = "2026-12-13T00:00:00Z", litellm-proxy-extras = "2026-12-13T00:00:00Z", litellm-enterprise = "2026-12-13T00:00:00Z", meteorjson = "2026-12-13T00:00:00Z" }
 
 [tool.ruff]
 # The project runs on Python 3.15, but the Azure commands also run on plain 3.13
