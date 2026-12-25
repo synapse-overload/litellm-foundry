@@ -74,8 +74,20 @@ for image in debian:13 ubuntu:24.04 ubuntu:26.04 fedora:45 opensuse/leap:16.1; d
 done
 ```
 
-`packaging/test-install.sh` also tests the service on a machine that runs systemd. Run it only on
-a system you can throw away: it adds users and removes the proxy's state.
+Those containers have no systemd. To test the service too, start it in one, wait until it is up, and
+run the script there. systemd needs `SYS_ADMIN` to switch to the service's account:
+
+```sh
+podman run --detach --name mintweir-test --systemd=always --cap-add SYS_ADMIN \
+    --volume "$PWD:/src:ro" docker.io/debian:13 \
+    sh -c 'apt-get update && apt-get install -y systemd dbus procps; exec /usr/lib/systemd/systemd'
+until podman exec mintweir-test test -d /run/systemd/system; do sleep 1; done
+podman exec mintweir-test /src/packaging/test-install.sh /src/dist
+podman rm --force mintweir-test
+```
+
+Run `packaging/test-install.sh` only on a system you can throw away: it adds users and removes the
+proxy's state.
 
 ### Release
 
